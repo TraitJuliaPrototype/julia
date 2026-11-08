@@ -1792,9 +1792,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
                 src = _uncompressed_ir(callee, src)
             end
             if !isa(src, CodeInfo)
-                # inferred again under the policy it was compiled in (compiler §2.3)
-                newcallee = typeinf_ext(callee.owner === nothing ? interp_for_policy(workqueue.interp, ci_policy_facts(callee)) : workqueue.interp,
-                                        callee.def, source_mode) # always SOURCE_MODE_ABI
+                newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
                 if newcallee isa CodeInstance
                     callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
                     push!(workqueue, newcallee)
@@ -1859,9 +1857,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             # and this is either the primary world, or not applicable in the primary world
             # then we want to compile and emit this
             if item.def.primary_world <= world
-                # under the policy of the method as the queue reaches it (compiler §2.3)
-                ci = typeinf_ext(item.def isa Method ? interp_for_policy(interp, mi_policy_facts_at(item, code_policy(interp) == 1)) : interp,
-                                 item, SOURCE_MODE_GET_SOURCE)
+                ci = typeinf_ext(interp, item, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(workqueue, ci)
             end
             markinspected!(workqueue, item)
@@ -1890,9 +1886,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             else
                 src = get(interp.codegen, callee, nothing)
                 if src === nothing
-                    # inferred again under the policy it was compiled in (compiler §2.3)
-                    newcallee = typeinf_ext(callee.owner === nothing ? interp_for_policy(interp, ci_policy_facts(callee)) : interp,
-                                            mi, SOURCE_MODE_GET_SOURCE)
+                    newcallee = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
                     if newcallee isa CodeInstance
                         @assert use_const_api(newcallee) || haskey(interp.codegen, newcallee)
                         push!(workqueue, newcallee)
