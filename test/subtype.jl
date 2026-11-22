@@ -3686,4 +3686,38 @@ member!(HX, HBad)
         ccall(:jl_set_member_hook, Cvoid, (Any,), nothing)
     end
 end
+
+# a strict mode a library sets: a membership that makes methods ambiguous is refused at its
+# declaration, and leaves no entry in force
+sf(::HX) = 1
+sf(::HY) = 2
+
+@testset "a strict mode" begin
+    old = ccall(:jl_set_strict_memberships, Cint, (Cint,), 1)
+    try
+        @test_throws ErrorException member!(HY, HS)       # sf's two methods would tie at HS
+        @test Base.invokelatest(() -> !(HS <: HY) && sf(HS()) == 1)
+        member!(HY, HM)                                   # no method is ambiguous at HM
+        @test Base.invokelatest(() -> HM <: HY)
+        @test ccall(:jl_membership_method_sig, Any, (Any, Any), HS, HY) ==
+              Tuple{typeof(Core.implements), Type{HY}, Type{HS}}
+    finally
+        ccall(:jl_set_strict_memberships, Cint, (Cint,), old)
+    end
+end
+
+# what a membership would replay, for a library's check before it: the patterns bounded by the set at the
+# member, as the walk replays them
+@set RsX
+struct RsS end
+struct RsP{T} end
+member!(RsX, let Z = TypeVar(:Z, RsX); UnionAll(Z, RsP{Z}) end)
+rsh(::RsX) = :set
+rsh(::Any) = :any
+
+@testset "what a membership would replay names the patterns bounded by the set" begin
+    rs = ccall(:jl_membership_replay_sigs, Any, (Any, Any), RsS, RsX)::Vector{Any}
+    sigs = [rs[i+1] for i in 1:2:length(rs)-1 if rs[i] === which(rsh, Tuple{RsX})]
+    @test any(s -> s isa Type && Tuple{typeof(rsh), RsP{RsS}} <: s, sigs)
+end
 end # module SetsAndMemberships
