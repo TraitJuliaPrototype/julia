@@ -386,6 +386,9 @@ typedef struct _jl_method_t {
     // Override the conclusions of inter-procedural effect analysis,
     // forcing the conclusion to always true.
     _jl_purity_overrides_t purity;
+    // 1: the signature has a variable's lower bound at a covariant place, under which a membership can change
+    // the types (`jl_method_sig_lower_bounds`); set where the method enters its table
+    uint8_t sig_lower_bound;
     // the method's policy, bits 0-1: 0 as its module says, 1 a boundary (compiled in the policy
     // of the code that reaches it), 2 always compiled by facts; fully typed mode, bits 2-3: 4 warn,
     // 8 enforce
