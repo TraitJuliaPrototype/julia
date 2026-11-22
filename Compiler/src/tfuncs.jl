@@ -910,6 +910,10 @@ end
                     negative_fold_blocked(v, t, sv) && return Bool
                     return Const(false)
                 end
+            elseif is_all_type(typeintersect(v, t))
+                # an intersection folds as a negative where it is final: no type of the world is in it
+                negative_fold_blocked(v, t, sv) && return Bool
+                return Const(false)
             end
         end
     end
@@ -2652,6 +2656,23 @@ const _EFFECTS_KNOWN_BUILTINS = Any[
 
 Compute the effects of a builtin function call. `argtypes` should not include `f` itself.
 """
+# Whether a store's type test names an open set: the value's type or the type of the place stored into (a field's for
+# `setfield!` and its kin, an element's for `memoryrefset!` and its kin)
+function store_test_names_open_set(𝕃::AbstractLattice, @nospecialize(f), argtypes::Vector{Any})
+    if (f === setfield! || f === swapfield! || f === replacefield! || f === modifyfield! || f === setfieldonce!) &&
+       length(argtypes) >= 2
+        i = f === replacefield! ? 4 : 3
+        names_open_set(_getfield_tfunc(𝕃, argtypes[1], argtypes[2], true)) && return true
+        return f !== modifyfield! && length(argtypes) >= i && names_open_set(argtypes[i])
+    elseif (f === memoryrefset! || f === Core.memoryrefswap! || f === Core.memoryrefreplace! ||
+            f === Core.memoryrefmodify! || f === Core.memoryrefsetonce!) && length(argtypes) >= 1
+        i = f === Core.memoryrefreplace! ? 3 : 2
+        names_open_set(memoryref_elemtype(argtypes[1])) && return true
+        return f !== Core.memoryrefmodify! && length(argtypes) >= i && names_open_set(argtypes[i])
+    end
+    return false
+end
+
 function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes::Vector{Any}, @nospecialize(rt))
     if isa(f, IntrinsicFunction)
         return intrinsic_effects(f, argtypes)
@@ -2716,6 +2737,16 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
             effect_free = ALWAYS_FALSE
         end
         nothrow = builtin_nothrow(𝕃, f, argtypes, rt)
+        # an answer about a set that inference did not fold changes with the world, and nothing records it: it is
+        # not consistent, so no concrete evaluation runs it at compile time
+        if consistent !== ALWAYS_FALSE && (f === isa || f === (<:) || f === typeassert) &&
+           (f === typeassert ? !nothrow : !isa(rt, Const)) && names_open_set(argtypes, 1)
+            consistent = ALWAYS_FALSE
+        end
+        # so is a store's type test about a set that inference did not prove: whether it throws changes with the world
+        if consistent !== ALWAYS_FALSE && !nothrow && store_test_names_open_set(𝕃, f, argtypes)
+            consistent = ALWAYS_FALSE
+        end
         if contains_is(_INACCESSIBLEMEM_BUILTINS, f)
             inaccessiblememonly = ALWAYS_TRUE
         elseif contains_is(_ARGMEM_BUILTINS, f)
@@ -3255,6 +3286,9 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
             end
             if rt !== Bool
                 info = VirtualMethodMatchInfo(matches.info)
+            elseif choice_rests_on_memberships(applicable, fully_covering(matches))
+                # answered when it runs by the world's memberships: not consistent
+                return Future(CallMeta(rt, Union{}, Effects(EFFECTS_TOTAL; consistent = ALWAYS_FALSE), info))
             end
         end
     end
@@ -3287,8 +3321,19 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
     match, valid_worlds = findsup(types, method_table(interp))
     update_valid_age!(sv, valid_worlds)
     if match === nothing
+        # "no method covers `types`" is a negative about a set where a method that meets `types` rests on
+        # memberships, or `types` names a set: a membership can make the method cover it, while the call's
+        # matches stay the same. It folds only with the absence edges of the pairs it rests on,
+        # those of the matches the lookup dropped at a final pair. Elsewhere it is not folded.
+        lookup = findall(types, method_table(interp))
+        if lookup === nothing || names_open_set(types) ||
+           any(i -> sig_rests_on_memberships(lookup[i].method.sig), 1:length(lookup))
+            return CallMeta(Bool, Any, Effects(EFFECTS_TOTAL; consistent = ALWAYS_FALSE), NoCallInfo())
+        end
+        valid_worlds = intersect(valid_worlds, lookup.valid_worlds)
+        update_valid_age!(sv, valid_worlds)
         rt = Const(false)
-        vresults = MethodLookupResult(Any[], valid_worlds, true)
+        vresults = MethodLookupResult(Any[], valid_worlds, true, lookup.cells)
         mt = Core.methodtable
         vinfo = MethodMatchInfo(vresults, mt, types, false) # XXX: this should actually be an info with invoke-type edge
     else
