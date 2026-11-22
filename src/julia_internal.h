@@ -960,6 +960,7 @@ extern jl_genericmemory_t *jl_set_entries JL_GLOBALLY_ROOTED; // the entries at 
 extern jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED; // the sets' candidates (datatype.c)
 extern jl_value_t *jl_split_table_miss_func JL_GLOBALLY_ROOTED; // the split tables' miss (gf.c)
 JL_DLLEXPORT void jl_invalidate_code_instances_new_world(jl_svec_t *cis);
+int jl_chain_has_set_bounded_pattern(jl_datatype_t *S); // datatype.c: a type in a pattern bounded by a set
 // whether the TypeName `from` reaches `to` along declared supertypes and the entries live in `world`
 // (0: every entry)
 int jl_typename_reaches(jl_typename_t *from, jl_typename_t *to, size_t world) JL_NOTSAFEPOINT;
