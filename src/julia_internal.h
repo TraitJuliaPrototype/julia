@@ -1017,6 +1017,30 @@ extern _Atomic(jl_svec_t*) jl_activated_entries JL_GLOBALLY_ROOTED; // the entri
 void jl_activate_memberships(jl_array_t *list, size_t world);
 void jl_memberships_activated(jl_array_t *list, size_t world);
 void jl_membership_method_retire(jl_method_t *m, size_t world);
+// the library's hooks (gf.c): definition, expansion, image, module end, deletion, the member hook with
+// its states, and strict mode's findings (datatype.c)
+extern jl_value_t *jl_member_hook JL_GLOBALLY_ROOTED;
+extern jl_genericmemory_t *jl_member_states JL_GLOBALLY_ROOTED; // the checks' states
+extern jl_array_t *jl_member_pending JL_GLOBALLY_ROOTED;
+extern jl_array_t *jl_member_failed_users JL_GLOBALLY_ROOTED;
+extern jl_mutex_t jl_member_state_lock;
+void jl_member_checks_activated(jl_array_t *checks);
+jl_array_t *jl_member_checks_passed_here(void);
+JL_DLLEXPORT void jl_member_states_forget(jl_value_t *member, jl_typename_t *setname);
+extern jl_value_t *jl_method_definition_hook JL_GLOBALLY_ROOTED;
+extern jl_value_t *jl_method_expansion_hook JL_GLOBALLY_ROOTED;
+extern jl_value_t *jl_image_methods_hook JL_GLOBALLY_ROOTED;
+extern jl_value_t *jl_module_end_hook JL_GLOBALLY_ROOTED;
+extern jl_value_t *jl_method_deletion_hook JL_GLOBALLY_ROOTED;
+void jl_call_definition_hook(jl_method_t *m, int after);
+jl_svec_t *jl_call_expansion_hook(jl_svec_t *argdata, jl_code_info_t *code, jl_module_t *module);
+jl_array_t *jl_call_image_methods_hook(jl_array_t *ms, const char *pkgname);
+void jl_call_module_end_hook(jl_module_t *m);
+void jl_call_deletion_hook(jl_method_t *m);
+extern jl_array_t *jl_activation_ambiguities JL_GLOBALLY_ROOTED;
+// the report's findings, each svec(method at X, X, tied signatures, member, joint signature)
+JL_DLLEXPORT void jl_membership_ambiguities(jl_value_t *member, jl_value_t *set_instance,
+                                            size_t entry_min_world, jl_array_t *found);
 JL_DLLEXPORT size_t jl_membership_stat(int which);
 // what a membership ends of the deep class, kept as a definition's is (gf.c)
 JL_DLLEXPORT int jl_deep_ending_push(const char *kind, jl_value_t *cause);
