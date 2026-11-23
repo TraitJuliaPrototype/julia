@@ -3779,7 +3779,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_method_type =
         jl_new_datatype(jl_symbol("Method"), core,
                         jl_any_type, jl_emptysvec,
-                        jl_perm_symsvec(35,
+                        jl_perm_symsvec(36,
                             "name",
                             "module",
                             "file",
@@ -3814,8 +3814,9 @@ void jl_init_types(void) JL_GC_DISABLED
                             "max_varargs",
                             "purity",
                             "declared_result", // !const
+                            "sig_lower_bound",
                             "facts"),
-                        jl_svec(35,
+                        jl_svec(36,
                             jl_symbol_type,
                             jl_module_type,
                             jl_symbol_type,
@@ -3850,6 +3851,7 @@ void jl_init_types(void) JL_GC_DISABLED
                             jl_uint8_type,
                             jl_uint16_type,
                             jl_any_type,   // declared_result
+                            jl_uint8_type, // sig_lower_bound
                             jl_uint8_type),
                         jl_emptysvec,
                         0, 1, 10);
