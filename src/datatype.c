@@ -991,8 +991,8 @@ static jl_value_t *ambiguity_message(const char *head, jl_value_t *member, jl_va
     return msg;
 }
 
-// Once `world` is published: the walk and the ambiguity report for each activated entry, as at a
-// declaration, still under the world counter's lock. Under strict mode in a session the ambiguities
+// The walk and the ambiguity report for each activated entry, as at a declaration, under the world
+// counter's lock, in the entries' `world` before the counter advances to it. Under strict mode in a session the ambiguities
 // are kept as messages for the library, in place of the warning.
 void jl_memberships_activated(jl_array_t *list, size_t world)
 {
