@@ -4065,8 +4065,10 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
 // in force from entry_min_world), every method whose signature names a set the member joins (at any
 // depth) is re-resolved as if its signature, with the member in place of the set, were inserted now:
 // the replay mode of invalidate_intersecting. Called under world_counter_lock with the entry published
-// and the counter already advanced to entry_min_world: the walk runs at world == counter, so ml_matches
-// accepts it, and the conservative path uses jl_method_invalidate_core, which reads no counter. The
+// at entry_min_world and, at a declaration, the counter not yet advanced to it, as at a method's
+// insertion: no task enters the new world while code the membership ends is still valid there. The walk
+// asks no lookup through ml_matches, and the conservative path uses jl_method_invalidate_core, which
+// reads no counter. The
 // declaration sets the query world to entry_min_world for the region, so the entry is visible to the
 // replay's intersections. The region throws nothing: a throw would leave world_counter_lock held.
 
