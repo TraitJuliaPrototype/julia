@@ -1222,13 +1222,15 @@ JL_DLLEXPORT jl_value_t *jl_declare_membership(jl_value_t *member, jl_value_t *s
         jl_method_table_activate(mentry);
         jl_set_membership_query_world(mqm);
     }
-    jl_atomic_store_release(&jl_world_counter, min_world);
-    // what the membership changes of dispatch, then the ambiguities it creates, at the entry's world
+    // what the membership changes of dispatch, then the ambiguities it creates, at the entry's world, before the
+    // counter advances to it: as at a method's insertion, no task enters the new world while code the membership
+    // ends is still valid there
     size_t mq = jl_set_membership_query_world(min_world);
     jl_membership_dispatch_walk(member, set_instance, min_world);
     jl_deep_ending_pop(pushed);
     jl_membership_ambiguity_report(member, set_instance, min_world);
     jl_set_membership_query_world(mq);
+    jl_atomic_store_release(&jl_world_counter, min_world);
     JL_UNLOCK(&world_counter_lock);
     JL_GC_POP();
     return entry;
