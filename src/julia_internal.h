@@ -998,6 +998,15 @@ JL_DLLEXPORT int jl_type_has_memberships(jl_value_t *t) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_type_has_kind(jl_value_t *t) JL_NOTSAFEPOINT;
 void jl_sig_lower_bounds(jl_value_t *t, arraylist_t *out, int depth) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_sig_lower_bounds_have_memberships(jl_value_t *sig) JL_NOTSAFEPOINT;
+// Whether a lookup's entry `func` at `sig` has a variable's lower bound at a covariant place that holds
+// membership entries: a method not marked where it entered its table (`Method.sig_lower_bound`) has none,
+// and nothing is walked.
+STATIC_INLINE int jl_method_sig_lower_bounds(jl_value_t *func, jl_value_t *sig) JL_NOTSAFEPOINT
+{
+    if (func != NULL && jl_is_method(func) && !((jl_method_t*)func)->sig_lower_bound)
+        return 0;
+    return jl_sig_lower_bounds_have_memberships(sig);
+}
 // x <: y at an explicit world (subtype.c)
 int jl_membership_holds_at(jl_value_t *x, jl_value_t *y, size_t world);
 // what a membership changes of dispatch (gf.c): replays, for every method at the set or a set the
