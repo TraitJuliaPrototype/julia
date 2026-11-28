@@ -2509,8 +2509,13 @@ static int lower_bound_meets(jl_value_t *b, jl_value_t *member)
     if (jl_has_free_typevars(b))
         return 1;
     jl_value_t *bu = jl_unwrap_unionall(b);
-    if (jl_is_uniontype(bu))
-        return lower_bound_meets(((jl_uniontype_t*)bu)->a, member) || lower_bound_meets(((jl_uniontype_t*)bu)->b, member);
+    if (jl_is_uniontype(bu)) {
+        // a union's components are rooted by the union, which the caller roots
+        jl_value_t *ua = ((jl_uniontype_t*)bu)->a, *ub = ((jl_uniontype_t*)bu)->b;
+        JL_GC_PROMISE_ROOTED(ua);
+        JL_GC_PROMISE_ROOTED(ub);
+        return lower_bound_meets(ua, member) || lower_bound_meets(ub, member);
+    }
     if (jl_is_datatype(bu) && jl_nparams(bu) > 0)
         return 1;
     return !jl_has_empty_intersection(b, member);
@@ -4921,15 +4926,12 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
                 for (size_t k = 0; k < jl_array_nrows(more); k++)
                     if (!in_list(sets, jl_array_ptr_ref(more, k)))
                         jl_array_ptr_1d_push(sets, jl_array_ptr_ref(more, k));
+                // the walk's sets grew, and an entry may have moved: the round starts again
                 added = 1;
-                tab = jl_set_entries;
-                if (tab == NULL || t >= tab->length)
-                    break;
-                list = jl_genericmemory_ptr_ref(tab, t);
-                if (list == NULL || !jl_is_array(list))
-                    break;
+                goto next_round;
             }
         }
+    next_round:;
     }
     JL_GC_POP();
 }
@@ -8578,7 +8580,7 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
     size_t i, j, len = jl_array_nrows(env.t);
     if (len > 0)
         len = drop_unmet_matches((jl_array_t*)env.t, len, cells_out);
-    if (env.drops != NULL && jl_array_nrows(env.drops) > 0) {
+    if (cells_out != NULL && env.drops != NULL && jl_array_nrows(env.drops) > 0) { // drops only where `cells_out` is given
         // the drops' cells beside the unmet matches' (compiler §4.8)
         jl_value_t *dc = NULL, *nw = NULL;
         JL_GC_PUSH2(&dc, &nw);
