@@ -43,6 +43,24 @@ ccall(:jl_set_module_facts_never, Core.Nothing, (Core.Any,), Compiler)
 # the scope option owner_only, bit 64; its submodules inherit it); public: the interface other
 # interpreters and lattices extend
 ccall(:jl_set_module_trait_option, Core.Nothing, (Core.Any, Core.Int32, Core.Int32), Compiler, Core.Int32(64), Core.Int32(1))
+# E-548: the compiler's IR and lattice types that live in Core for bootstrapping (exported only through
+# Core.IR, the compiler's interface): their constructors are the compiler's own (with E547_OWNER_ONLY_TYPES)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :Const)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PartialStruct)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PartialOpaque)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :InterConditional)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :SSAValue)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :Argument)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :SlotNumber)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :GotoNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :GotoIfNot)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :ReturnNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PhiNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PhiCNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :UpsilonNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PiNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :NewvarNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :EnterNode)
 public InferenceParams, OptimizationParams, get_inference_world, get_inference_cache, cache_owner, codegen_cache,
     method_table, typeinf_lattice, ipo_lattice, optimizer_lattice, may_optimize, may_compress, may_discard_trees,
     bail_out_toplevel_call, bail_out_call, bail_out_apply, add_remark!, abstract_call_gf_by_type,

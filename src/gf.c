@@ -6608,9 +6608,10 @@ static int dp_enabled(void) JL_NOTSAFEPOINT
         int on = e && e[0] == '1';
         static _Atomic(int) dp_registered = 0;
         int expected = 0;
-        if (on && jl_atomic_cmpswap(&dp_registered, &expected, 1))
+        if (on && jl_atomic_cmpswap(&dp_registered, &expected, 1)) {
             atexit(jl_dispatch_profile_print_cycles); // runs after the counts (atexit's order is reversed)
             atexit(jl_dispatch_profile_print);
+        }
         dp_on = on;
     }
     return dp_on;

@@ -53,6 +53,8 @@ function is_owner_only_type(@nospecialize(F))
     T isa DataType || return false
     tn = T.name
     m = tn.module
+    # a type its owner declared owner-only (jl_set_owner_only on the type's binding)
+    ccall(:jl_binding_owner_only_p, Cint, (Any, Any), m, tn.name) != 0 && return true
     (ccall(:jl_get_module_trait_options, Cint, (Any,), m) & Cint(64)) != 0 || return false
     return ccall(:jl_module_public_p, Cint, (Any, Any), m, tn.name) == 0
 end
