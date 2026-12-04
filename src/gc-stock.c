@@ -2905,6 +2905,10 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
         gc_try_claim_and_push(mq, v, NULL);
         gc_heap_snapshot_record_array_edge_index((jl_value_t*)jl_anytuple_type_type, (jl_value_t*)v, i);
     }
+    for (size_t i = 0; i < N_CALL_CACHE; i++) { // the call site's memo (gf.c)
+        jl_svec_t *m = jl_atomic_load_relaxed(&site_memo[i]);
+        gc_try_claim_and_push(mq, m, NULL);
+    }
     gc_try_claim_and_push(mq, _jl_debug_method_invalidation, NULL);
     gc_try_claim_and_push(mq, jl_deep_endings, NULL); // what definitions ended, by class (gf.c)
     gc_try_claim_and_push(mq, jl_deep_ending_kind, NULL); // and the cause being recorded (gf.c)
