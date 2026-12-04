@@ -7605,9 +7605,13 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
     LOOP_BODY(3);
 #undef LOOP_BODY
     if (nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled()) {
-        jl_svec_t *memo = jl_atomic_load_acquire(&site_memo[cache_idx[0]]);
-        if (memo != NULL && jl_svec_len(memo) == nargs + 2 && jl_svecref(memo, 2) == dispatch_key(F) &&
-                jl_unbox_long(jl_svecref(memo, 1)) == (long)dispatch_kind_mask(F, args, nargs)) {
+      // four ways, the call cache's four slots for this site: a polymorphic site keeps up to four
+      long kmask = (long)dispatch_kind_mask(F, args, nargs);
+      jl_value_t *fkey = dispatch_key(F);
+      for (int way = 0; way < 4; way++) {
+        jl_svec_t *memo = jl_atomic_load_acquire(&site_memo[cache_idx[way]]);
+        if (memo != NULL && jl_svec_len(memo) == nargs + 2 && jl_svecref(memo, 2) == fkey &&
+                jl_unbox_long(jl_svecref(memo, 1)) == kmask) {
             size_t k;
             for (k = 1; k < nargs; k++)
                 if (jl_svecref(memo, k + 2) != dispatch_key(args[k - 1]))
@@ -7638,6 +7642,7 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
                 }
             }
         }
+      }
         entry = NULL;
     }
     i = 4;
@@ -7706,7 +7711,9 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
             jl_svecset(memo, 2, dispatch_key(F));
             for (size_t k = 1; k < nargs; k++)
                 jl_svecset(memo, k + 2, dispatch_key(args[k - 1]));
-            jl_atomic_store_release(&site_memo[cache_idx[0]], memo);
+            int which = jl_atomic_load_relaxed(&pick_which[cache_idx[1]]) + 1;   // rotate over the four ways
+            jl_atomic_store_relaxed(&pick_which[cache_idx[1]], which);
+            jl_atomic_store_release(&site_memo[cache_idx[which & 3]], memo);
             JL_GC_POP();
         }
     }
