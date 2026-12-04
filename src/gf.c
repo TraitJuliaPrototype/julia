@@ -7699,7 +7699,9 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
         }
         else if (entry != NULL && (jl_is_kind(FT) || // a constructor: the cache above never matches a callee that is a type
                                    !(entry->isleafsig && entry->simplesig == (void*)jl_nothing && entry->guardsigs == jl_emptysvec)) &&
-                 nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled()) {
+                 nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled() &&
+                 // a site's first miss writes a memo, then every eighth: a megamorphic site stops paying for one
+                 ((uint8_t)(jl_atomic_fetch_add_relaxed(&pick_which[cache_idx[2]], 1) & 7) == 0)) {
             // the call site's memo (above): the keys of this call's arguments, and the entry found for them
             jl_svec_t *memo = NULL;
             jl_value_t *mask = NULL;
