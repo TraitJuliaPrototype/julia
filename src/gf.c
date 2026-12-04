@@ -438,6 +438,12 @@ STATIC_INLINE int mi_policy_facts_at(jl_method_instance_t *mi, int reach) JL_NOT
         return jl_compile_by_facts_all();
     return reach == JL_REACH_FACTS;
 }
+// E-547: forget the policy cached in a method instance's flags (an image's instances carry the
+// policy of the process that wrote it)
+JL_DLLEXPORT void jl_mi_policy_clear(jl_method_instance_t *mi) JL_NOTSAFEPOINT
+{
+    jl_atomic_fetch_and_relaxed(&mi->flags, (uint8_t)~MI_FLAG_POLICY_MASK);
+}
 JL_DLLEXPORT int jl_mi_policy_at(jl_method_instance_t *mi, int reach) JL_NOTSAFEPOINT
 {
     return mi_policy_facts_at(mi, reach);
