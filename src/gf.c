@@ -6596,11 +6596,13 @@ STATIC_INLINE jl_value_t *dispatch_key(jl_value_t *v) JL_NOTSAFEPOINT
     return jl_is_kind(t) ? v : t;
 }
 static int site_memo_off = -1;
+static int site_memo_verify = 0;
 STATIC_INLINE int site_memo_enabled(void) JL_NOTSAFEPOINT
 {
     if (__unlikely(site_memo_off < 0)) {
-        const char *e = getenv("JULIA_SITE_MEMO");      // "0" turns it off, for measuring
+        const char *e = getenv("JULIA_SITE_MEMO");      // "0" turns it off, for measuring; "2" verifies each hit
         site_memo_off = e != NULL && e[0] == '0';
+        site_memo_verify = e != NULL && e[0] == '2';
     }
     return !site_memo_off;
 }
@@ -7600,8 +7602,27 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
                     break;
             if (k == nargs) {
                 entry = (jl_typemap_entry_t*)jl_svecref(memo, 0);
-                if (world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world))
+                if (world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) {
+                    if (__unlikely(site_memo_verify)) {
+                        jl_tupletype_t *vt = arg_type_tuple(F, args, nargs);
+                        JL_GC_PUSH2(&vt, &entry);
+                        jl_method_instance_t *want = jl_mt_assoc_by_type(jl_method_table, jl_method_table->cache, vt, world);
+                        if (want != entry->func.linfo) {
+                            jl_safe_printf("site memo MISMATCH at world %zu: call ", world);
+                            jl_static_show(JL_STDERR, (jl_value_t*)vt);
+                            jl_safe_printf("\n  memo entry sig ");
+                            jl_static_show(JL_STDERR, (jl_value_t*)entry->sig);
+                            jl_safe_printf(" worlds %zu:%zu leaf %d guards %d simplesig %d\n  lookup gives ", jl_atomic_load_relaxed(&entry->min_world),
+                                           jl_atomic_load_relaxed(&entry->max_world), (int)entry->isleafsig, (int)jl_svec_len(entry->guardsigs),
+                                           entry->simplesig != (void*)jl_nothing);
+                            jl_static_show(JL_STDERR, want ? want->specTypes : jl_nothing);
+                            jl_safe_printf("\n");
+                            abort();
+                        }
+                        JL_GC_POP();
+                    }
                     goto have_entry;
+                }
             }
         }
         entry = NULL;
