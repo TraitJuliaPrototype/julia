@@ -764,13 +764,20 @@ static int compiler_by_facts(void) JL_NOTSAFEPOINT
 {
     if (compiler_by_facts_v < 0) {
         const char *e = getenv("JULIA_COMPILER_BY_FACTS");
-        compiler_by_facts_v = e != NULL && e[0] == '1' && e[1] == '\0';
+        compiler_by_facts_v = e != NULL && (e[0] == '1' || e[0] == '2') && e[1] == '\0' ? e[0] - '0' : 0;
     }
-    return compiler_by_facts_v && facts_all();
+    return compiler_by_facts_v != 0 && facts_all();
 }
 JL_DLLEXPORT int jl_compiler_by_facts(void) JL_NOTSAFEPOINT
 {
     return compiler_by_facts();
+}
+// E-547: JULIA_COMPILER_BY_FACTS=2, the build mode: the compiler's methods are neutral where code is
+// compiled, but a dynamic call into the compiler runs its plain code, so the compiler that writes an
+// image stays plain while the image's facts code of the compiler is made
+JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT
+{
+    return compiler_by_facts() && compiler_by_facts_v == 2;
 }
 JL_DLLEXPORT int jl_compile_by_facts_all(void) JL_NOTSAFEPOINT
 {

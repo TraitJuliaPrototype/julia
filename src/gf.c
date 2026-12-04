@@ -6433,11 +6433,26 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
     return v;
 }
 
+JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT;
+// E-547: whether `m` is the compiler's module or one inside it
+static int in_compiler_module(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    while (1) {
+        if (m->facts == 2)
+            return 1;
+        if (m->parent == m || m == jl_base_module || m == jl_main_module || m == jl_core_module)
+            return 0;
+        m = m->parent;
+    }
+}
 // Runs the code of `mfunc` of the policy it has where `reach` reaches it (compiler §2.3, §2.4).
 STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world, int reach)
 {
     jl_code_instance_t *codeinst = NULL;
     int facts = mi_policy_facts_at(mfunc, reach);
+    if (__unlikely(facts) && jl_is_method(mfunc->def.value) && in_compiler_module(mfunc->def.method->module) &&
+        jl_compiler_by_facts_build())
+        facts = 0; // E-547: the build mode runs the compiler's plain code
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, facts, &codeinst);
     if (invoke) {
         jl_value_t *res = invoke(F, args, nargs, codeinst);
