@@ -6587,13 +6587,24 @@ static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
 // is the argument's type, or the argument itself where it is a type (dispatch on `Type{T}` reads the
 // value). A hit is checked against the entry's own world range, so an invalidation that ends the entry
 // ends the memo too: the leaf cache's rule (exact types to an entry), kept at the site, with no hashing.
-// One immutable svec per slot, [entry, key of the callee, keys of the arguments...], published whole.
+// One immutable svec per slot, [entry, which positions are types keyed as values (a bitmask, boxed),
+// key of the callee, keys of the arguments...], published whole. The mask tells the type `Int` keyed as
+// itself from an instance of `Int` keyed by its type.
 _Atomic(jl_svec_t*) site_memo[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
 #define SITE_MEMO_MAX_ARGS 6
 STATIC_INLINE jl_value_t *dispatch_key(jl_value_t *v) JL_NOTSAFEPOINT
 {
     jl_value_t *t = jl_typeof(v);
     return jl_is_kind(t) ? v : t;
+}
+// bit k: position k (0 the callee) holds a type, keyed as itself
+STATIC_INLINE unsigned dispatch_kind_mask(jl_value_t *F, jl_value_t **args, size_t nargs) JL_NOTSAFEPOINT
+{
+    unsigned m = jl_is_kind(jl_typeof(F)) ? 1u : 0u;
+    for (size_t k = 1; k < nargs; k++)
+        if (jl_is_kind(jl_typeof(args[k - 1])))
+            m |= 1u << k;
+    return m;
 }
 static int site_memo_off = -1;
 static int site_memo_verify = 0;
@@ -7595,10 +7606,11 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
 #undef LOOP_BODY
     if (nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled()) {
         jl_svec_t *memo = jl_atomic_load_acquire(&site_memo[cache_idx[0]]);
-        if (memo != NULL && jl_svec_len(memo) == nargs + 1 && jl_svecref(memo, 1) == dispatch_key(F)) {
+        if (memo != NULL && jl_svec_len(memo) == nargs + 2 && jl_svecref(memo, 2) == dispatch_key(F) &&
+                jl_unbox_long(jl_svecref(memo, 1)) == (long)dispatch_kind_mask(F, args, nargs)) {
             size_t k;
             for (k = 1; k < nargs; k++)
-                if (jl_svecref(memo, k + 1) != dispatch_key(args[k - 1]))
+                if (jl_svecref(memo, k + 2) != dispatch_key(args[k - 1]))
                     break;
             if (k == nargs) {
                 entry = (jl_typemap_entry_t*)jl_svecref(memo, 0);
@@ -7683,12 +7695,16 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
                                    !(entry->isleafsig && entry->simplesig == (void*)jl_nothing && entry->guardsigs == jl_emptysvec)) &&
                  nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled()) {
             // the call site's memo (above): the keys of this call's arguments, and the entry found for them
-            JL_GC_PUSH1(&entry);
-            jl_svec_t *memo = jl_alloc_svec_uninit(nargs + 1);
+            jl_svec_t *memo = NULL;
+            jl_value_t *mask = NULL;
+            JL_GC_PUSH3(&entry, &memo, &mask);
+            mask = jl_box_long((long)dispatch_kind_mask(F, args, nargs));
+            memo = jl_alloc_svec_uninit(nargs + 2);
             jl_svecset(memo, 0, (jl_value_t*)entry);
-            jl_svecset(memo, 1, dispatch_key(F));
+            jl_svecset(memo, 1, mask);
+            jl_svecset(memo, 2, dispatch_key(F));
             for (size_t k = 1; k < nargs; k++)
-                jl_svecset(memo, k + 1, dispatch_key(args[k - 1]));
+                jl_svecset(memo, k + 2, dispatch_key(args[k - 1]));
             jl_atomic_store_release(&site_memo[cache_idx[0]], memo);
             JL_GC_POP();
         }
