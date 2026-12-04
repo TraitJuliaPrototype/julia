@@ -6450,8 +6450,8 @@ STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t 
 {
     jl_code_instance_t *codeinst = NULL;
     int facts = mi_policy_facts_at(mfunc, reach);
-    if (__unlikely(facts) && jl_is_method(mfunc->def.value) && in_compiler_module(mfunc->def.method->module) &&
-        jl_compiler_by_facts_build())
+    if (__unlikely(facts) && jl_compiler_by_facts_build() && jl_is_method(mfunc->def.value) &&
+        in_compiler_module(mfunc->def.method->module))
         facts = 0; // E-547: the build mode runs the compiler's plain code
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, facts, &codeinst);
     if (invoke) {
@@ -6590,13 +6590,17 @@ static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
 #define DP_SLOTS 4096
 #define DP_SITES 16384
 enum { DP_SITE = 0, DP_LEAF = 1, DP_ASSOC = 2, DP_FULL = 3 };
-typedef struct { _Atomic(jl_method_t*) m; _Atomic(uint64_t) n[4]; } dp_slot_t;
-typedef struct { _Atomic(void*) ip; _Atomic(jl_method_t*) m; _Atomic(uint64_t) n; } dp_site_t;
+typedef struct { _Atomic(jl_method_t*) m; _Atomic(uint64_t) n[4]; _Atomic(uint64_t) cyc; } dp_slot_t;
+typedef struct { _Atomic(void*) ip; _Atomic(jl_method_t*) m; _Atomic(uint64_t) n; _Atomic(uint64_t) cyc; } dp_site_t;
 static dp_slot_t dp_table[DP_SLOTS];
 static dp_site_t dp_sites[DP_SITES];
 static int dp_on = -1;
 static _Thread_local void *dp_ip = NULL;          // the dynamic call's return address (jl_apply_generic)
+// E-548: the cycles each lookup takes, added to the slot and the site the lookup counted
+static _Thread_local dp_slot_t *dp_last_slot = NULL;
+static _Thread_local dp_site_t *dp_last_site = NULL;
 JL_DLLEXPORT void jl_dispatch_profile_print(void);
+JL_DLLEXPORT void jl_dispatch_profile_print_cycles(void);
 static int dp_enabled(void) JL_NOTSAFEPOINT
 {
     if (dp_on < 0) {
@@ -6605,6 +6609,7 @@ static int dp_enabled(void) JL_NOTSAFEPOINT
         static _Atomic(int) dp_registered = 0;
         int expected = 0;
         if (on && jl_atomic_cmpswap(&dp_registered, &expected, 1))
+            atexit(jl_dispatch_profile_print_cycles); // runs after the counts (atexit's order is reversed)
             atexit(jl_dispatch_profile_print);
         dp_on = on;
     }
@@ -6625,6 +6630,7 @@ static void dp_count_site(void *ip, jl_method_t *m) JL_NOTSAFEPOINT
         }
         if (cur == ip && jl_atomic_load_relaxed(&s->m) == m) {
             jl_atomic_fetch_add_relaxed(&s->n, 1);
+            dp_last_site = s;
             return;
         }
     }
@@ -6646,6 +6652,7 @@ static void dp_count(jl_method_instance_t *mfunc, int path) JL_NOTSAFEPOINT
         }
         if (cur == m) {
             jl_atomic_fetch_add_relaxed(&s->n[path], 1);
+            dp_last_slot = s;
             if (dp_ip != NULL)
                 dp_count_site(dp_ip, m);
             return;
@@ -6657,8 +6664,12 @@ JL_DLLEXPORT void jl_dispatch_profile_reset(void)
     for (size_t i = 0; i < DP_SLOTS; i++)
         for (int p = 0; p < 4; p++)
             jl_atomic_store_relaxed(&dp_table[i].n[p], 0);
-    for (size_t i = 0; i < DP_SITES; i++)
+    for (size_t i = 0; i < DP_SLOTS; i++)
+        jl_atomic_store_relaxed(&dp_table[i].cyc, 0);
+    for (size_t i = 0; i < DP_SITES; i++) {
         jl_atomic_store_relaxed(&dp_sites[i].n, 0);
+        jl_atomic_store_relaxed(&dp_sites[i].cyc, 0);
+    }
 }
 JL_DLLEXPORT void jl_dispatch_profile_print(void)
 {
@@ -6709,6 +6720,66 @@ JL_DLLEXPORT void jl_dispatch_profile_print(void)
             if (nf > 1)
                 jl_safe_printf(" (in %s at %s:%d)", frames[0].func_name ? frames[0].func_name : "?",
                                frames[0].file_name ? frames[0].file_name : "?", frames[0].line);
+        }
+        else {
+            jl_safe_printf("%p", jl_atomic_load_relaxed(&s->ip));
+        }
+        jl_safe_printf("  ->  %s.%s\n", m ? jl_symbol_name(m->module->name) : "?", m ? jl_symbol_name(m->name) : "?");
+        for (int k = 0; k < nf; k++) {
+            free(frames[k].func_name);
+            free(frames[k].file_name);
+        }
+        free(frames);
+    }
+}
+
+// E-548: the lookups' cycles, by callee method and by call site, the costliest first
+JL_DLLEXPORT void jl_dispatch_profile_print_cycles(void)
+{
+    static size_t idx[DP_SLOTS], sidx[DP_SITES];
+    size_t cnt = 0, scnt = 0;
+    uint64_t tot = 0, totn = 0;
+    for (size_t i = 0; i < DP_SLOTS; i++) {
+        if (jl_atomic_load_relaxed(&dp_table[i].m) == NULL)
+            continue;
+        tot += jl_atomic_load_relaxed(&dp_table[i].cyc);
+        for (int p = 0; p < 4; p++)
+            totn += jl_atomic_load_relaxed(&dp_table[i].n[p]);
+        idx[cnt++] = i;
+    }
+    for (size_t a = 0; a < cnt && a < 60; a++)
+        for (size_t b = a + 1; b < cnt; b++)
+            if (jl_atomic_load_relaxed(&dp_table[idx[b]].cyc) > jl_atomic_load_relaxed(&dp_table[idx[a]].cyc)) { size_t x = idx[a]; idx[a] = idx[b]; idx[b] = x; }
+    jl_safe_printf("\n-- lookup cycles by callee method: %llu calls, %llu Mcycles in all (calls site/leaf/assoc/full, Mcycles, share)\n",
+                   (unsigned long long)totn, (unsigned long long)(tot / 1000000));
+    for (size_t a = 0; a < cnt && a < 60; a++) {
+        dp_slot_t *s = &dp_table[idx[a]];
+        jl_method_t *m = jl_atomic_load_relaxed(&s->m);
+        uint64_t c = jl_atomic_load_relaxed(&s->cyc);
+        jl_safe_printf("%10llu  %5.1f%%  %s.%s  %s:%d   %llu/%llu/%llu/%llu\n", (unsigned long long)(c / 1000000), tot ? 100.0 * c / tot : 0.0,
+            jl_symbol_name(m->module->name), jl_symbol_name(m->name), jl_symbol_name(m->file), (int)m->line,
+            (unsigned long long)jl_atomic_load_relaxed(&s->n[0]), (unsigned long long)jl_atomic_load_relaxed(&s->n[1]),
+            (unsigned long long)jl_atomic_load_relaxed(&s->n[2]), (unsigned long long)jl_atomic_load_relaxed(&s->n[3]));
+    }
+    for (size_t i = 0; i < DP_SITES; i++)
+        if (jl_atomic_load_relaxed(&dp_sites[i].ip) != NULL)
+            sidx[scnt++] = i;
+    for (size_t a = 0; a < scnt && a < 60; a++)
+        for (size_t b = a + 1; b < scnt; b++)
+            if (jl_atomic_load_relaxed(&dp_sites[sidx[b]].cyc) > jl_atomic_load_relaxed(&dp_sites[sidx[a]].cyc)) { size_t x = sidx[a]; sidx[a] = sidx[b]; sidx[b] = x; }
+    jl_safe_printf("\n-- lookup cycles by call site (Mcycles, share, calls; the calling code, innermost frame first; the callee)\n");
+    for (size_t a = 0; a < scnt && a < 60; a++) {
+        dp_site_t *s = &dp_sites[sidx[a]];
+        jl_method_t *m = jl_atomic_load_relaxed(&s->m);
+        uint64_t c = jl_atomic_load_relaxed(&s->cyc);
+        jl_frame_t *frames = NULL;
+        int nf = jl_getFunctionInfo(&frames, (uintptr_t)jl_atomic_load_relaxed(&s->ip) - 1, 0, 0);
+        jl_safe_printf("%10llu  %5.1f%%  %10llu  ", (unsigned long long)(c / 1000000), tot ? 100.0 * c / tot : 0.0, (unsigned long long)jl_atomic_load_relaxed(&s->n));
+        if (nf > 0) {
+            jl_frame_t *f = &frames[nf - 1];
+            jl_safe_printf("%s at %s:%d", f->func_name ? f->func_name : "?", f->file_name ? f->file_name : "?", f->line);
+            if (nf > 1)
+                jl_safe_printf(" (in %s at %s:%d)", frames[0].func_name ? frames[0].func_name : "?", frames[0].file_name ? frames[0].file_name : "?", frames[0].line);
         }
         else {
             jl_safe_printf("%p", jl_atomic_load_relaxed(&s->ip));
@@ -7595,11 +7666,23 @@ have_entry:
 static NOINLINE jl_value_t *apply_generic_reach(jl_value_t *F, jl_value_t **args, uint32_t nargs, void *ip, int reach)
 {
     size_t world = jl_current_task->world_age;
-    if (__unlikely(dp_on > 0))
+    uint64_t dp_t0 = 0;
+    if (__unlikely(dp_on > 0)) {
         dp_ip = ip;
+        dp_last_slot = NULL;
+        dp_last_site = NULL;
+        dp_t0 = cycleclock();
+    }
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
                                                      jl_int32hash_fast((uint32_t)(uintptr_t)ip),
                                                      world);
+    if (__unlikely(dp_t0 != 0)) {
+        uint64_t dt = cycleclock() - dp_t0;
+        if (dp_last_slot)
+            jl_atomic_fetch_add_relaxed(&dp_last_slot->cyc, dt);
+        if (dp_last_site)
+            jl_atomic_fetch_add_relaxed(&dp_last_site->cyc, dt);
+    }
     JL_GC_PROMISE_ROOTED(mfunc);
     return _jl_invoke(F, args, nargs, mfunc, world, reach);
 }
