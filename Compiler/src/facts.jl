@@ -34,8 +34,31 @@ neither exports nor declares `public`, a closure of such a module among them, bu
 open to its members (`jl_set_open_operation`, traits §12.2); or a function its owner declared so
 (`jl_set_owner_only`), an operation too. Read where the call is inferred.
 """
+# E-547: with E547_OWNER_ONLY_TYPES=1 a constructor of a type that an owner-only module neither exports
+# nor declares public is owner-only too (read once; set at all is on)
+global owner_only_types_v::Int8 = Int8(-1)
+function owner_only_types()
+    v = owner_only_types_v
+    if v < Int8(0)
+        e = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "E547_OWNER_ONLY_TYPES")
+        v = e != C_NULL ? Int8(1) : Int8(0)
+        global owner_only_types_v = v
+    end
+    return v === Int8(1)
+end
+function is_owner_only_type(@nospecialize(F))
+    owner_only_types() || return false
+    T = F.parameters[1]
+    T isa UnionAll && (T = unwrap_unionall(T))
+    T isa DataType || return false
+    tn = T.name
+    m = tn.module
+    (ccall(:jl_get_module_trait_options, Cint, (Any,), m) & Cint(64)) != 0 || return false
+    return ccall(:jl_module_public_p, Cint, (Any, Any), m, tn.name) == 0
+end
 function is_owner_only(@nospecialize(F))
     F isa DataType || return false
+    F <: Type && F !== Union{} && length(F.parameters) == 1 && return is_owner_only_type(F)
     F <: Function || return false
     tn = F.name
     m = tn.module
