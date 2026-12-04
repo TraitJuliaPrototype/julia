@@ -1775,8 +1775,10 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             # and this is either the primary world, or not applicable in the primary world
             # then we want to compile and emit this
             if item.def.primary_world <= world
-                # under the policy of the method as the queue reaches it (compiler §2.3)
-                ci = typeinf_ext(item.def isa Method ? interp_for_policy(interp, mi_policy_facts_at(item, code_policy(interp) == 1)) : interp,
+                # under the policy of the method as the queue reaches it (compiler §2.3); E-547: under the
+                # test bed an image's list is reached as the runtime reaches it, with facts
+                reach_facts = code_policy(interp) == 1 || ccall(:jl_compile_by_facts_all, Cint, ()) != 0
+                ci = typeinf_ext(item.def isa Method ? interp_for_policy(interp, mi_policy_facts_at(item, reach_facts)) : interp,
                                  item, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(workqueue, ci)
             end
