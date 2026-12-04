@@ -7619,7 +7619,8 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
                         jl_tupletype_t *vt = arg_type_tuple(F, args, nargs);
                         JL_GC_PUSH2(&vt, &entry);
                         jl_method_instance_t *want = jl_mt_assoc_by_type(jl_method_table, jl_method_table->cache, vt, world);
-                        if (want != entry->func.linfo) {
+                        // the same method is the same dispatch (a specialization may differ: a vararg one, say)
+                        if (want == NULL || want->def.method != entry->func.linfo->def.method) {
                             jl_safe_printf("site memo MISMATCH at world %zu: call ", world);
                             jl_static_show(JL_STDERR, (jl_value_t*)vt);
                             jl_safe_printf("\n  memo entry sig ");
