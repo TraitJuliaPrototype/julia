@@ -154,7 +154,7 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     tt isa DataType || return nothing
     length(tt.parameters) >= 2 || return nothing
     # a declared field read at a value typed by its set: its declared type
-    if length(argtypes) == 3 && argtypes[1] === Const(Base.getproperty)
+    if length(argtypes) == 3 && argtypes[1] === Const(Base.getproperty) && !isvarargtype(argtypes[2])
         name = argtypes[3]
         if name isa Const && name.val isa Symbol
             dft = declared_field_type(widenconst(argtypes[2]), name.val::Symbol)
@@ -3172,6 +3172,7 @@ end
 # on: code generation emits no run-time test for the statement (compiler §4.8)
 function prove_type_test!(@nospecialize(f), argtypes::Vector{Any}, sv::AbsIntState)
     sv isa InferenceState || return nothing
+    any(isvarargtype, argtypes) && return nothing     # arguments through `_apply`, of no known number
     if f === typeassert && length(argtypes) == 3
         expected, isexact = instanceof_tfunc(argtypes[3], true)
         isexact || return nothing

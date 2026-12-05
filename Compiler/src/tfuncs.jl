@@ -2660,6 +2660,12 @@ Compute the effects of a builtin function call. `argtypes` should not include `f
 # Whether a store's type test names an open set: the value's type or the type of the place stored into (a field's for
 # `setfield!` and its kin, an element's for `memoryrefset!` and its kin; compiler §4.8)
 function store_test_names_open_set(𝕃::AbstractLattice, @nospecialize(f), argtypes::Vector{Any})
+    # a call through `_apply` whose arguments end in a `Vararg`: the place is not known, and its test may name a set
+    if any(isvarargtype, argtypes)
+        return f === setfield! || f === swapfield! || f === replacefield! || f === modifyfield! || f === setfieldonce! ||
+               f === memoryrefset! || f === Core.memoryrefswap! || f === Core.memoryrefreplace! ||
+               f === Core.memoryrefmodify! || f === Core.memoryrefsetonce!
+    end
     if (f === setfield! || f === swapfield! || f === replacefield! || f === modifyfield! || f === setfieldonce!) &&
        length(argtypes) >= 2
         i = f === replacefield! ? 4 : 3
