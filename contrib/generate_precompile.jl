@@ -280,6 +280,9 @@ if Libdl !== nothing
 end
 
 procenv = Dict{String,Any}(
+        # the traced sessions neither use nor feed the store across sessions: what an image holds depends on
+        # no depot's history
+        "JULIA_SESSION_STORE" => "0",
         "JULIA_LOAD_PATH" => "@$(Sys.iswindows() ? ";" : ":")@stdlib",
         "JULIA_DEPOT_PATH" => Sys.iswindows() ? ";" : ":",
         "TERM" => "",

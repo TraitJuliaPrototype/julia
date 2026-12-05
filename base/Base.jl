@@ -278,6 +278,7 @@ include("pkgid.jl")
 include("toml/toml.jl")
 include("linking.jl")
 include("loading.jl")
+include("sessionstore.jl")  # the store across sessions (facts §12)
 
 # BinaryPlatforms, used by Artifacts.  Needs `Sort`.
 include("binaryplatforms.jl")
@@ -418,6 +419,7 @@ function __init__()
     end
 
     CoreLogging.global_logger(CoreLogging.ConsoleLogger())
+    SessionStore.init()
     nothing
 end
 

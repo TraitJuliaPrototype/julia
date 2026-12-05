@@ -1490,6 +1490,8 @@ function run_package_callbacks(modkey::PkgId)
     m = maybe_root_module(modkey)
     m isa Module && ccall(:jl_module_set_loaded, Cvoid, (Any,), m)
     run_extension_callbacks(modkey)
+    # the store across sessions: the images of the lists whose packages are now all loaded (facts §12)
+    SessionStore.after_load()
     assert_havelock(require_lock)
     unlock(require_lock)
     try

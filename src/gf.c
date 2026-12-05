@@ -5680,6 +5680,27 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
     JL_UNLOCK(&precomp_statement_out_lock);
 }
 
+// The store across sessions (facts §12, compiler §9): the roots a session compiles at run time, into an array
+// that Base owns and roots (Base.SessionStore.ROOTS), set while the store records; NULL otherwise.
+static jl_array_t *session_roots JL_GLOBALLY_ROOTED = NULL;
+jl_mutex_t session_roots_lock;
+JL_DLLEXPORT void jl_set_session_roots(jl_value_t *a)
+{
+    assert(a == jl_nothing || jl_is_array(a));
+    JL_LOCK(&session_roots_lock);
+    session_roots = a == jl_nothing ? NULL : (jl_array_t*)a;
+    JL_UNLOCK(&session_roots_lock);
+}
+static void record_session_root(jl_code_instance_t *ci)
+{
+    if (session_roots == NULL || jl_generating_output())
+        return;
+    JL_LOCK(&session_roots_lock);
+    if (session_roots != NULL)
+        jl_array_ptr_1d_push(session_roots, (jl_value_t*)ci);
+    JL_UNLOCK(&session_roots_lock);
+}
+
 jl_mutex_t dispatch_statement_out_lock;
 
 _Atomic(uint8_t) jl_force_trace_dispatch_enabled = 0;
@@ -5971,6 +5992,7 @@ jl_code_instance_t *jl_compile_method_internal_policy(jl_method_instance_t *mi, 
         }
         else if (did_compile && codeinst->owner == jl_nothing) {
             record_precompile_statement(mi, compile_time, is_recompile);
+            record_session_root(codeinst);
         }
         JL_GC_POP();
     }
