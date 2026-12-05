@@ -237,6 +237,8 @@ throw(InterruptException())
 """
 
 julia_exepath() = joinpath(Sys.BINDIR, Base.julia_exename())
+# the setting of the image being written: its traced sessions run under it too (facts §13.2)
+facts_flag() = Base.JLOptions().compile_by_facts == 1 ? `--compile-by-facts=all` : ``
 
 Artifacts = get(Base.loaded_modules,
           Base.PkgId(Base.UUID("56f22d72-fd6d-98f1-02f0-08ddc0907c33"), "Artifacts"),
@@ -329,7 +331,7 @@ function generate_precompile_statements()
             Base.Precompilation.precompilepkgs(;fancyprint=true);
             $precompile_script
             """
-        run(pipeline(addenv(`$(julia_exepath()) -O0 --trace-compile=$tmp_proc --sysimage $sysimg
+        run(pipeline(addenv(`$(julia_exepath()) $(facts_flag()) -O0 --trace-compile=$tmp_proc --sysimage $sysimg
                 --cpu-target=native --startup-file=no --color=yes --project=$(pkgpath)`, procenv),
                  stdin=IOBuffer(s), stderr=debug_output, stdout=debug_output))
         if Sys.isunix()
@@ -344,7 +346,7 @@ function generate_precompile_statements()
                     end
                 catch # ignore EIO when the child exits
                 end
-                p = run(addenv(`$(julia_exepath()) -O0 --trace-compile=$tmp_tty --sysimage $sysimg
+                p = run(addenv(`$(julia_exepath()) $(facts_flag()) -O0 --trace-compile=$tmp_tty --sysimage $sysimg
                         --cpu-target=native --startup-file=no --color=yes $script`, procenv),
                         devnull, pts, pts; wait=false)
                 Base.close_stdio(pts)
