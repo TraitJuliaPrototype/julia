@@ -4265,7 +4265,8 @@ static int set_name_nested(jl_value_t *v, jl_typename_t *tn, int cov, int depth)
 // objects, so a shared var binds exactly once — M1's pairing fix). *clean is
 // set to 0 when the shape resists substitution (a parametric or free-var
 // position of the set's family that the walked set is not a subtype of, or a
-// nested/Vararg occurrence); the caller then takes the conservative path.
+// nested occurrence the walk cannot follow); the caller then takes the conservative path. A set
+// under a Vararg, or in several places, is replayed at m's own signature (*clean = 3).
 // can m's parameter `uw` (its free variables m's) be met by a member of the set instance `Y`?
 // Exact where both are closed; where either keeps a variable it cannot close, yes (C-72):
 // the substituted walk then over-approximates, which lowers more and never misses.
@@ -4349,10 +4350,13 @@ static jl_value_t *membership_subst_nested(jl_value_t *v, jl_array_t *sets, jl_v
         jl_vararg_t *va = (jl_vararg_t*)v;
         if (va->T != NULL) {
             // a call has the member in any of the places, beside other members: no one signature
+            // says it; the replay is at the method's own signature, as for the set in several places
             int d = 0;
             a = membership_subst_nested(va->T, sets, memb, msig, &d, fail, depth + 1, in_bound);
-            if (d > 0 || a != va->T)
-                *fail = 1;
+            if (*fail != 1 && (d > 0 || a != va->T)) {
+                *fail = 2;
+                *did += d > 0 ? d : 1;
+            }
         }
     }
     else if (jl_is_unionall(v)) {
@@ -4482,13 +4486,14 @@ static jl_value_t *membership_subst_sig(jl_method_t *m, jl_array_t *sets,
                 if (!membership_param_meets(Y, uw, msig))
                     continue; // another instance of the set: the membership does not reach m here
                 if (jl_is_vararg(p)) {
-                    // review W2-5c: substituting at a vararg position here would
-                    // write the BARE member and strip the Vararg — a malformed
-                    // dummy sig. Route to the conservative path instead (making
-                    // the driver's "set under Vararg is conservative" claim true).
-                    *clean = 0;
-                    JL_GC_POP();
-                    return NULL;
+                    // the set as a Vararg's element: a call has the member in any of its places,
+                    // which no one signature says; the replay is at the method's own signature
+                    // (below), as for the set in several places
+                    whole = 1;
+                    jl_svecset(newparams, i, p);
+                    replaced = 1;
+                    nreplaced++;
+                    break;
                 }
                 // C-72: also where m's parameter has its own variables (X{T}, C <: X{T}): the
                 // member in its place, the variables left free elsewhere, which the walk's
