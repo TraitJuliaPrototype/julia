@@ -381,7 +381,7 @@ process_sysimg_args!()
 function isready end
 
 include(strcat(DATAROOT, "julia/Compiler/src/Compiler.jl"))
-using .Compiler.ReinferUtils: ReinferUtils, invalidate_code_for_globalref!
+using .Compiler.ReinferUtils: ReinferUtils, invalidate_code_for_globalref!, invalidate_code_for_owner_only!
 
 const _return_type = Compiler.return_type
 

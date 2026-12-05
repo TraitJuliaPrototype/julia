@@ -88,18 +88,20 @@ export_affecting_partition_flags(bpart::Core.BindingPartition) =
      (bpart.kind & PARTITION_FLAG_EXPORTED) != 0,
      (bpart.kind & PARTITION_FLAG_DEPRECATED) != 0)
 
-function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt)
+# `force`: the binding's code is ended though what inference reads of the partition is unchanged: a later
+# `public` or `export` of an owner-only function (compiler §1.2), which code compiled by facts relied on.
+function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt, force::Bool=false)
     gr = b.globalref
-
-    (_, (ib, ibpart)) = walk_binding_partition(b, invalidated_bpart, new_max_world)
-    (_, (nb, nbpart)) = walk_binding_partition(b, new_bpart, new_max_world+1)
 
     # `abstract_eval_partition_load` is the maximum amount of information that inference
     # reads from a binding partition. If this information does not change - we do not need to
     # invalidate any code that inference created, because we know that the result will not change.
-    need_to_invalidate_code =
+    need_to_invalidate_code = force || begin
+        (_, (ib, ibpart)) = walk_binding_partition(b, invalidated_bpart, new_max_world)
+        (_, (nb, nbpart)) = walk_binding_partition(b, new_bpart, new_max_world+1)
         abstract_eval_partition_load(nothing, ib, ibpart) !==
         abstract_eval_partition_load(nothing, nb, nbpart)
+    end
 
     need_to_invalidate_export = export_affecting_partition_flags(invalidated_bpart) !==
                                 export_affecting_partition_flags(new_bpart)
@@ -156,9 +158,17 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
     end
     invalidated_any && ccall(:jl_maybe_log_binding_invalidation, Cvoid, (Any,), invalidated_bpart)
     for (edge, invalidated_bpart, new_bpart) in queued_bindings
-        invalidated_any |= invalidate_code_for_globalref!(edge, invalidated_bpart, new_bpart, new_max_world)
+        invalidated_any |= invalidate_code_for_globalref!(edge, invalidated_bpart, new_bpart, new_max_world, force)
     end
     return invalidated_any
+end
+
+# A `public` or `export` that ends a function's owner-only status (compiler §1.2): the code that called it
+# relied on the status through its edge to the binding, and ends as at a redefinition of the binding.
+function invalidate_code_for_owner_only!(b::Core.Binding, new_max_world::UInt)
+    isdefined(b, :partitions) || return false
+    bpart = b.partitions
+    return invalidate_code_for_globalref!(b, bpart, bpart, new_max_world, true)
 end
 invalidate_code_for_globalref!(gr::GlobalRef, invalidated_bpart::Core.BindingPartition, new_bpart::Core.BindingPartition, new_max_world::UInt) =
     invalidate_code_for_globalref!(convert(Core.Binding, gr), invalidated_bpart, new_bpart, new_max_world)

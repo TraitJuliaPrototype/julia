@@ -1577,12 +1577,32 @@ int jl_module_public_(jl_module_t *from, jl_sym_t *s, int exported, size_t new_w
             jl_errorf("cannot declare %s.%s exported; it is already declared public",
                       jl_symbol_name(from->name), jl_symbol_name(s));
     }
+    // a function or type of a module with the option `owner_only` is owner-only until it is declared public or
+    // exported (compiler §1.2): the code that relied on the status ends, through its edges to the binding
+    uint8_t flags = jl_atomic_load_relaxed(&b->flags);
+    int ends_owner_only = !(flags & BINDING_FLAG_PUBLICP) && (from->trait_options & 64) &&
+        !(flags & (BINDING_FLAG_OWNER_ONLY | BINDING_FLAG_OPEN_OPERATION)) &&
+        (b->backedges != NULL || (flags & BINDING_FLAG_ANY_IMPLICIT_EDGES));
     jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_PUBLICP);
+    int any_new = 0;
     if (was_exported != exported) {
         jl_replace_binding_locked2(b, bpart, bpart->restriction, bpart->kind | PARTITION_FLAG_EXPORTED, new_world);
-        return 1;
+        any_new = 1;
     }
-    return 0;
+    if (ends_owner_only && jl_base_module != NULL) {
+        jl_value_t *f = jl_get_global(jl_base_module, jl_symbol("invalidate_code_for_owner_only!"));
+        if (f != NULL) {
+            jl_value_t **fargs;
+            JL_GC_PUSHARGS(fargs, 3);
+            fargs[0] = f;
+            fargs[1] = (jl_value_t*)b;
+            fargs[2] = jl_box_ulong(new_world - 1);
+            if (jl_apply(fargs, 3) == jl_true)
+                any_new = 1;
+            JL_GC_POP();
+        }
+    }
+    return any_new;
 }
 
 JL_DLLEXPORT int jl_boundp(jl_module_t *m, jl_sym_t *var, int allow_import) // unlike most queries here, this is currently seq_cst
