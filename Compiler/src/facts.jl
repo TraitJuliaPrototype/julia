@@ -60,7 +60,32 @@ function is_owner_only(@nospecialize(F))
     return ccall(:jl_module_public_p, Cint, (Any, Any), m, name) == 0
 end
 
-"A call of an owner-only function: the function's type first, or after a keyword call's `NamedTuple`."
+# The module whose code an owner-only function's methods are: the function's, or a constructor's type's.
+function owner_module(@nospecialize(F))
+    if F <: Type
+        T = unwrap_unionall(F.parameters[1])
+        return T isa DataType ? T.name.module : nothing
+    end
+    return F.name.module
+end
+# Whether code compiled by facts reaches the module's code by facts (facts §3, §6.2): a module that declares
+# facts; a neutral module's under the setting `all`; the compiler's only under its experiment switch.
+function reached_by_facts(m::Module)
+    mf = ccall(:jl_get_module_facts, Cint, (Any,), m) & Cint(3)
+    mf == Cint(1) && return true
+    mf == Cint(2) && return ccall(:jl_compiler_by_facts, Cint, ()) != 0
+    return ccall(:jl_compile_by_facts_all, Cint, ()) != 0
+end
+fact_by_ownership(@nospecialize(F)) =
+    is_owner_only(F) && (m = owner_module(F); m isa Module && reached_by_facts(m))
+
+"""
+A call of an owner-only function whose code code compiled by facts reaches by facts (facts §3): the
+function's type first, or after a keyword call's `NamedTuple`. An owner-only function compiled plainly
+(Base's internals and the compiler's in the product setting) makes no call a fact by its ownership: its plain
+code at a signature that is no other fact signature is outside the deep class, so an edge to it would take
+the caller out (facts §2.2).
+"""
 function owner_only_call(@nospecialize(T))
     T <: Tuple || return false
     ps = T.parameters
@@ -68,8 +93,8 @@ function owner_only_call(@nospecialize(T))
     n >= 1 || return false
     f = ps[1]
     isvarargtype(f) && return false
-    f === typeof(Core.kwcall) && return n >= 3 && !isvarargtype(ps[3]) && is_owner_only(ps[3])
-    return is_owner_only(f)
+    f === typeof(Core.kwcall) && return n >= 3 && !isvarargtype(ps[3]) && fact_by_ownership(ps[3])
+    return fact_by_ownership(f)
 end
 
 "Concrete members followed by a `Vararg{E}` tail of a concrete member `E`, every element a concrete member."
