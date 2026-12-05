@@ -159,8 +159,9 @@ end
 function packages_of(mods::Set{Module})
     ids = Set{PkgId}()
     for m in mods
+        m === Main && return nothing                # the session's own code: no name in another process
         julia_own(m) && continue
-        (m === Main || !is_root_module(m) || !in_image(m)) && return nothing
+        (!is_root_module(m) || !in_image(m)) && return nothing
         id = PkgId(m)
         id.uuid === nothing && return nothing
         trig = get(EXT_PRIMED, id, nothing)
