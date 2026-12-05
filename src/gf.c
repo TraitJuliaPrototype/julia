@@ -6611,8 +6611,9 @@ static int site_memo_verify = 0;
 STATIC_INLINE int site_memo_enabled(void) JL_NOTSAFEPOINT
 {
     if (__unlikely(site_memo_off < 0)) {
-        const char *e = getenv("JULIA_SITE_MEMO");      // "0" turns it off, for measuring; "2" verifies each hit
-        site_memo_off = e != NULL && e[0] == '0';
+        // off by default (not taken: decisions §10, E-549); "1" turns it on, "2" verifies each hit
+        const char *e = getenv("JULIA_SITE_MEMO");
+        site_memo_off = !(e != NULL && (e[0] == '1' || e[0] == '2'));
         site_memo_verify = e != NULL && e[0] == '2';
     }
     return !site_memo_off;
