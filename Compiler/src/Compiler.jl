@@ -39,6 +39,24 @@ using Core.Intrinsics, Core.IR
 
 # the compiler's own code is never compiled by facts, under any setting (compiler §2.1)
 ccall(:jl_set_module_facts_never, Core.Nothing, (Core.Any,), Compiler)
+# the compiler's IR and lattice types, which live in Core for bootstrapping and which only the compiler
+# constructs: their constructors are the compiler's own (facts §3)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :Const)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PartialStruct)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PartialOpaque)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :InterConditional)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :SSAValue)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :Argument)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :SlotNumber)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :GotoNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :GotoIfNot)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :ReturnNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PhiNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PhiCNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :UpsilonNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PiNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :NewvarNode)
+ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :EnterNode)
 
 using Core: ABIOverride, Builtin, CodeInstance, IntrinsicFunction, MethodInstance, MethodMatch,
     MethodTable, MethodCache, PartialOpaque, SimpleVector, TypeofVararg,

@@ -34,8 +34,21 @@ neither exports nor declares `public`, a closure of such a module among them, bu
 open to its members (`jl_set_open_operation`, traits §12.2); or a function its owner declared so
 (`jl_set_owner_only`), an operation too. Read where the call is inferred.
 """
+# A constructor (facts §3): `F` is `Type{T}`; owner-only where `T`'s binding carries the owner-only flag, or
+# where `T`'s module has the scope option `owner_only` and `T` is neither exported nor `public` there
+function is_owner_only_type(@nospecialize(F))
+    T = F.parameters[1]
+    T isa UnionAll && (T = unwrap_unionall(T))
+    T isa DataType || return false
+    tn = T.name
+    m = tn.module
+    ccall(:jl_binding_owner_only_p, Cint, (Any, Any), m, tn.name) != 0 && return true
+    (ccall(:jl_get_module_trait_options, Cint, (Any,), m) & Cint(64)) != 0 || return false
+    return ccall(:jl_module_public_p, Cint, (Any, Any), m, tn.name) == 0
+end
 function is_owner_only(@nospecialize(F))
     F isa DataType || return false
+    F <: Type && F !== Union{} && length(F.parameters) == 1 && return is_owner_only_type(F)
     F <: Function || return false
     tn = F.name
     m = tn.module
