@@ -307,6 +307,8 @@ function enqueue_specializations!(all::Bool, newmethods, worklist)
     end
 end
 
+image_compile_inlineable() = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_IMAGE_COMPILE_INLINEABLE") != C_NULL
+
 function enqueue_specialization!(all::Bool, worklist, mi::Core.MethodInstance)
     # Translation of precompile_enq_specialization_ from C
     codeinst = isdefined(mi, :cache) ? mi.cache : nothing
@@ -321,7 +323,9 @@ function enqueue_specialization!(all::Bool, worklist, mi::Core.MethodInstance)
         elseif !do_compile && isdefined(codeinst, :inferred)
             inferred = codeinst.inferred
             # Check compilation options and inlining cost
-            if (all || inferred === nothing ||
+            # E-551's switch: an inlineable instance the image keeps is compiled too, so that a
+            # call from a run-time site finds machine code in the image
+            if (all || inferred === nothing || image_compile_inlineable() ||
                 ((isa(inferred, String) || isa(inferred, CodeInfo) || isa(inferred, UInt8)) &&
                  ccall(:jl_ir_inlining_cost, UInt16, (Any,), inferred) == typemax(UInt16)))
                 do_compile = true
