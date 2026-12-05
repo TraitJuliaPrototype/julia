@@ -5,6 +5,10 @@ Methods for working with Iterators.
 """
 baremodule Iterators
 
+# internals that packages extend, open to every package (facts §3)
+public
+    flatten_iteratorsize, flatten_length
+
 # small dance to make this work from Base or Intrinsics
 import Base: @__MODULE__, parentmodule
 const Base = parentmodule(@__MODULE__)

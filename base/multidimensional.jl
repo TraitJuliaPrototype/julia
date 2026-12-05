@@ -2,6 +2,9 @@
 
 ### Multidimensional iterators
 module IteratorsMD
+
+# internals that packages extend, open to every package (facts §3)
+public __inc, split
     import .Base: eltype, length, size, first, last, in, getindex, setindex!,
                   min, max, zero, oneunit, isless, eachindex,
                   convert, show, iterate, promote_rule, to_indices, copy,

@@ -11,6 +11,9 @@ information.
 """
 module Docs
 
+# internals that packages extend, open to every package (facts §3)
+public aliasof, Binding, formatdoc
+
 @nospecialize # don't specialize on any arguments of the methods declared herein
 
 """

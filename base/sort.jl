@@ -2,6 +2,9 @@
 
 module Sort
 
+# internals that packages extend, open to every package (facts §3)
+public defalg
+
 using Base.Order
 
 using Base: copymutable, midpoint, require_one_based_indexing, uinttype, tail,

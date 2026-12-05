@@ -7,6 +7,11 @@ Core._import(Base, Core, :_eval_using, :_eval_using, true)
 
 using .Core.Intrinsics, .Core.IR
 
+# Base's functions and types that it neither exports nor declares public take methods from Julia only
+# (facts §1, §3: owner-only); its submodules, created below, inherit the option. The internals packages
+# extend are declared public (public.jl and the submodules).
+ccall(:jl_set_module_trait_option, Core.Nothing, (Core.Any, Core.Int32, Core.Int32), Base, Core.Int32(64), Core.Int32(1))
+
 # to start, we're going to use a very simple definition of `include`
 # that doesn't require any function (except what we can get from the `Core` top-module)
 # start this big so that we don't have to resize before we have defined how to grow an array

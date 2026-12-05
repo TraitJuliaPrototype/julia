@@ -7,6 +7,10 @@ Module containing the broadcasting implementation.
 """
 module Broadcast
 
+# internals that packages extend, open to every package (facts §3)
+public
+    _axes, axistype, _bcs1, broadcasted, broadcast_unalias, instantiate, materialize!
+
 using .Base.Cartesian
 using .Base: Indices, OneTo, tail, to_shape, isoperator, promote_typejoin, promote_typejoin_union,
              _msk_end, unsafe_bitgetindex, bitcache_chunks, bitcache_size, dumpbitcache, unalias, negate

@@ -25,6 +25,12 @@
 
 module FastMath
 
+# internals that packages extend, open to every package (facts §3)
+public
+    add_fast, angle_fast, atan_fast, cis_fast, cmp_fast, cos_fast, div_fast, eq_fast, hypot_fast,
+    le_fast, lt_fast, max_fast, min_fast, minmax_fast, mul_fast, ne_fast, pow_fast, rem_fast,
+    sincos_fast, sin_fast, sqrt_fast, sub_fast, tan_fast
+
 export @fastmath
 
 import Core.Intrinsics: sqrt_llvm_fast, neg_float_fast,

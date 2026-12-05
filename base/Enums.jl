@@ -2,6 +2,9 @@
 
 module Enums
 
+# internals that packages extend, open to every package (facts §3)
+public _enum_hash, namemap
+
 import Core.Intrinsics.bitcast
 export Enum, @enum
 

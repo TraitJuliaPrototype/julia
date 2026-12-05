@@ -2,6 +2,10 @@
 
 module CoreLogging
 
+# internals that packages extend, open to every package (facts §3)
+public
+    catch_exceptions, handle_message, min_enabled_level, shouldlog
+
 import Base: isless, +, -, convert, show
 import Base.ScopedValues: ScopedValue, with, @with
 
