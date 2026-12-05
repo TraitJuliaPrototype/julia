@@ -1362,7 +1362,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             end
             if !fully_covering(state.matches) || any_ambig(state.matches)
                 # Account for the fact that we may encounter a MethodError with a non-covered or ambiguous signature.
-                state.all_effects = Effects(state.all_effects; nothrow=false)
+                state.all_effects = Effects(state.all_effects; nothrow=false,
+                    nodyncall = state.all_effects.nodyncall & (state.rettype === Bottom))
                 state.exctype = state.exctype ⊔ₚ MethodError
             end
             # a method chosen when the call runs, among matches at a set, answers by the world's memberships:
@@ -2015,8 +2016,8 @@ function abstract_call_method_with_const_args(interp::AbstractInterpreter,
         add_remark!(interp, sv, "[constprop] Edge cycle encountered")
         return nothing
     end
-    # try semi-concrete evaluation
-    if eligibility === :semi_concrete_eval
+    # try semi-concrete evaluation (of a callee's own policy only: its IR was inferred under it)
+    if eligibility === :semi_concrete_eval && !crosses_policy(interp, mi)
         irinterp_result = semi_concrete_eval_call(interp, mi, result, arginfo, sv)
         if irinterp_result !== nothing
             return irinterp_result
@@ -2487,6 +2488,9 @@ function const_prop_call(interp::AbstractInterpreter,
         add_remark!(interp, sv, "[constprop] Could not handle constant info in matching_cache_argtypes")
         return nothing
     end
+    # a callee of the other policy: under its own policy, in an inference of its own (compiler §2.4)
+    crosses_policy(interp, mi) &&
+        return const_prop_other_policy(interp, mi, result, argtypes, overridden_by_const, concrete_eval_result, forwarded_argtypes)
     # perform fresh constant prop'
     inf_result = InferenceResult(mi, argtypes, overridden_by_const)
     frame = InferenceState(inf_result, #=cache_mode=#:local, interp) # TODO: this should also be converted to a stackless Future

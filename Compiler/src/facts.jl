@@ -10,6 +10,9 @@ facts_mode(interp::NativeInterpreter) = interp.facts
 
 "The effects of a call compiled without an edge: unknown, and under the facts mode a run-time site."
 unedged_effects(interp::AbstractInterpreter) = facts_mode(interp) ? EFFECTS_RTSITE : Effects()
+# plain code of Julia's own inference: a call left to dispatch, which fully typed mode reads (compiler §2.7)
+unedged_effects(interp::NativeInterpreter) = interp.facts ? EFFECTS_RTSITE : EFFECTS_DYNCALL
+const EFFECTS_DYNCALL = Effects(Effects(); nodyncall=false)
 
 "The most concrete signatures a fact's union splits into, and a split's candidates (§1.2, §7.2)."
 const MAX_FACT_SPLITS = 4
@@ -244,6 +247,35 @@ interp_for_policy(interp::AbstractInterpreter, ::Bool) = interp
 interp_for_policy(interp::NativeInterpreter, facts::Bool) =
     interp.plainrt || interp.facts === facts ? interp : policy_interp(interp, facts; nested = false)
 
+"Whether a call from `interp`'s code into `mi` crosses to the other policy (compiler §2.4)."
+crosses_policy(::AbstractInterpreter, ::MethodInstance) = false
+crosses_policy(interp::NativeInterpreter, mi::MethodInstance) =
+    !interp.plainrt && mi.def isa Method && other_policy(method_policy(mi.def::Method), interp.facts)
+
+"""
+Constant propagation into a callee of the other policy (compiler §2.4): the callee is inferred again for the
+constants under its own policy, in a call stack of its own. The result is the caller's; the code edge names
+that inference's CodeInstance. Past the crossings' bound, no constant is propagated.
+"""
+function const_prop_other_policy(interp::NativeInterpreter, mi::MethodInstance, result::MethodCallResult,
+                                 argtypes::Vector{Any}, overridden_by_const::BitVector,
+                                 concrete_eval_result, forwarded_argtypes)
+    interp.crossings >= MAX_POLICY_CROSSINGS && return nothing
+    other = policy_interp(interp, !interp.facts)
+    inf_result = InferenceResult(mi, argtypes, overridden_by_const)
+    frame = InferenceState(inf_result, #=cache_mode=#:local, other)
+    frame === nothing && return nothing
+    typeinf(other, frame) || return nothing
+    (inf_result.tombstone || inf_result.result === nothing) && return nothing
+    inf_result.ci_as_edge = codeinst_as_edge(other, frame, result.edge)
+    if concrete_eval_result !== nothing && isa(forwarded_argtypes, Union{SimpleArgtypes, ConditionalSimpleArgtypes})
+        inf_result.result = concrete_eval_result.rt
+        inf_result.ipo_effects = concrete_eval_result.effects
+    end
+    push!(get_inference_cache(interp), inf_result)
+    return const_prop_result(inf_result)
+end
+
 # How many inferences of the other policy may nest: past it a call is answered as unknown, so that
 # two policies' inferences of a cycle do not recurse into each other.
 const MAX_POLICY_CROSSINGS = 4
@@ -370,7 +402,7 @@ function fully_typed_fault(interp::AbstractInterpreter, mi::MethodInstance, effe
     def = mi.def
     def isa Method || return 0
     method_fully_typed(def) == 0 && return 0
-    is_nortsite(effects) || return 1
+    (is_nortsite(effects) && is_nodyncall(effects)) || return 1
     return 0
 end
 

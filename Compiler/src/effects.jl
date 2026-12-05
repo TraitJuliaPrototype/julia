@@ -101,6 +101,9 @@ following meanings:
 - `nortcall::Bool`: this method does not call `Core.Compiler.return_type`,
   and it is guaranteed that any other methods this method might call also do not call
   `Core.Compiler.return_type`.
+- `nodyncall::Bool`: this method, or a callee of either policy, has no call left to dispatch when it runs
+  (no single target, a match that does not cover the call, a call of an unknown function); a call that only
+  throws is none. Read by fully typed mode (compiler §2.7).
 - `nortsite::Bool`: under the facts mode, this method has no call compiled without an edge
   (a run-time site), and neither have the methods it calls. Only the facts mode clears it;
   no assertion sets it. No asserted effect applies where it is clear (facts.jl).
@@ -137,6 +140,7 @@ struct Effects
     nortcall::Bool
     nortsite::Bool
     trusted::UInt8
+    nodyncall::Bool
     function Effects(
         consistent::UInt8,
         effect_free::UInt8,
@@ -148,7 +152,8 @@ struct Effects
         nonoverlayed::UInt8,
         nortcall::Bool,
         nortsite::Bool = true,
-        trusted::UInt8 = 0x00)
+        trusted::UInt8 = 0x00,
+        nodyncall::Bool = true)
         return new(
             consistent,
             effect_free,
@@ -160,7 +165,8 @@ struct Effects
             nonoverlayed,
             nortcall,
             nortsite,
-            trusted)
+            trusted,
+            nodyncall)
     end
 end
 
@@ -210,7 +216,8 @@ function Effects(effects::Effects=Effects(
     nonoverlayed::UInt8 = effects.nonoverlayed,
     nortcall::Bool = effects.nortcall,
     nortsite::Bool = effects.nortsite,
-    trusted::UInt8 = effects.trusted)
+    trusted::UInt8 = effects.trusted,
+    nodyncall::Bool = effects.nodyncall)
     return Effects(
         consistent,
         effect_free,
@@ -222,11 +229,12 @@ function Effects(effects::Effects=Effects(
         nonoverlayed,
         nortcall,
         nortsite,
-        trusted)
+        trusted,
+        nodyncall)
 end
 
 # a call compiled without an edge under the facts mode: unknown, and a run-time site (facts.jl)
-const EFFECTS_RTSITE = Effects(Effects(); nortsite=false)
+const EFFECTS_RTSITE = Effects(Effects(); nortsite=false, nodyncall=false)
 
 function is_better_effects(new::Effects, old::Effects)
     any_improved = false
@@ -305,6 +313,11 @@ function is_better_effects(new::Effects, old::Effects)
     elseif new.trusted != old.trusted
         return false
     end
+    if new.nodyncall
+        any_improved |= !old.nodyncall
+    elseif new.nodyncall != old.nodyncall
+        return false
+    end
     return any_improved
 end
 
@@ -320,7 +333,8 @@ function merge_effects(old::Effects, new::Effects)
         merge_effectbits(old.nonoverlayed, new.nonoverlayed),
         merge_effectbits(old.nortcall, new.nortcall),
         merge_effectbits(old.nortsite, new.nortsite),
-        old.trusted | new.trusted)
+        old.trusted | new.trusted,
+        merge_effectbits(old.nodyncall, new.nodyncall))
 end
 
 function merge_effectbits(old::UInt8, new::UInt8)
@@ -342,6 +356,7 @@ is_noub_if_noinbounds(effects::Effects)  = effects.noub === NOUB_IF_NOINBOUNDS
 is_nonoverlayed(effects::Effects)        = effects.nonoverlayed === ALWAYS_TRUE
 is_nortcall(effects::Effects)            = effects.nortcall
 is_nortsite(effects::Effects)            = effects.nortsite
+is_nodyncall(effects::Effects)           = effects.nodyncall
 is_trusted(effects::Effects)             = effects.trusted !== 0x00
 
 # implies `is_notaskstate` & `is_inaccessiblememonly`, but not explicitly checked here
@@ -387,7 +402,8 @@ function encode_effects(e::Effects)
            ((e.nonoverlayed        % UInt32) << 12) |
            ((e.nortcall            % UInt32) << 14) |
            (((!e.nortsite) % UInt32) << 15) |  # stored inverted: zeroed bits read as no run-time site
-           ((e.trusted             % UInt32) << 16)
+           ((e.trusted             % UInt32) << 16) |
+           (((!e.nodyncall) % UInt32) << 18)   # stored inverted, as `nortsite`
 end
 
 function decode_effects(e::UInt32)
@@ -402,7 +418,8 @@ function decode_effects(e::UInt32)
         UInt8((e >> 12) & 0x03),
         Bool((e >> 14) & 0x01),
         iszero((e >> 15) & 0x01),
-        UInt8((e >> 16) & 0x03))
+        UInt8((e >> 16) & 0x03),
+        iszero((e >> 18) & 0x01))
 end
 
 decode_statement_effects_override(ssaflag::UInt32) =

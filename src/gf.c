@@ -6887,13 +6887,26 @@ JL_DLLEXPORT void jl_set_fully_typed_hook(jl_value_t *hook)
 {
     jl_fully_typed_hook = hook == jl_nothing ? NULL : hook;
 }
+// the sites (their MethodInstance) that warned in this session: an image keeps no such state
+static jl_genericmemory_t *fully_typed_warned JL_GLOBALLY_ROOTED = NULL;
+static jl_mutex_t fully_typed_warned_lock;
 JL_DLLEXPORT void jl_not_fully_typed(jl_value_t *site)
 {
-    if (!jl_is_svec(site) || jl_svec_len(site) < 3 || jl_svecref(site, 2) != jl_false)
+    if (!jl_is_svec(site) || jl_svec_len(site) < 3)
         return;
     int enforce = jl_unbox_long(jl_svecref(site, 1)) == 2;
-    if (!enforce)
-        jl_svecset(site, 2, jl_true);
+    if (!enforce) {
+        jl_value_t *mi = jl_svecref(site, 0);
+        JL_LOCK(&fully_typed_warned_lock);
+        if (fully_typed_warned == NULL)
+            fully_typed_warned = (jl_genericmemory_t*)jl_an_empty_memory_any;
+        int seen = jl_eqtable_get(fully_typed_warned, mi, NULL) != NULL;
+        if (!seen)
+            fully_typed_warned = jl_eqtable_put(fully_typed_warned, mi, jl_true, NULL);
+        JL_UNLOCK(&fully_typed_warned_lock);
+        if (seen)
+            return;
+    }
     jl_value_t *hook = jl_fully_typed_hook;
     if (hook == NULL) {
         if (enforce)
