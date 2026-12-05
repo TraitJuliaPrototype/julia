@@ -538,6 +538,10 @@ JL_DLLEXPORT void jl_gc_scan_vm_specific_roots(RootsWorkClosure* closure)
          jl_typemap_entry_t *v = jl_atomic_load_relaxed(&call_cache[i]);
         add_node_to_roots_buffer(closure, &buf, &len, v);
     }
+    for (size_t i = 0; i < N_CALL_CACHE; i++) { // the call site's memo (gf.c)
+        jl_svec_t *m = jl_atomic_load_relaxed(&site_memo[i]);
+        add_node_to_roots_buffer(closure, &buf, &len, m);
+    }
     add_node_to_roots_buffer(closure, &buf, &len, _jl_debug_method_invalidation);
     add_node_to_roots_buffer(closure, &buf, &len, jl_deep_endings); // what definitions ended, by class (gf.c)
     add_node_to_roots_buffer(closure, &buf, &len, jl_deep_ending_kind); // and the cause being recorded (gf.c)

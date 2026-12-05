@@ -750,9 +750,34 @@ static int facts_all(void) JL_NOTSAFEPOINT
 {
     if (compile_by_facts_all < 0) {
         const char *e = getenv("JULIA_COMPILE_BY_FACTS");
-        compile_by_facts_all = e != NULL && e[0] == '1' && e[1] == '\0' && !jl_generating_output();
+        // E-547: JULIA_COMPILE_BY_FACTS_OUTPUT=1 keeps the test bed on while an image is written
+        const char *o = getenv("JULIA_COMPILE_BY_FACTS_OUTPUT");
+        int out_ok = o != NULL && o[0] == '1' && o[1] == '\0';
+        compile_by_facts_all = e != NULL && e[0] == '1' && e[1] == '\0' && (out_ok || !jl_generating_output());
     }
     return compile_by_facts_all;
+}
+// E-547: JULIA_COMPILER_BY_FACTS=1 under the test bed: the compiler's own modules are neutral, so
+// their code takes the policy of the code that reaches it (the runtime's entries reach with facts)
+static int compiler_by_facts_v = -1;
+static int compiler_by_facts(void) JL_NOTSAFEPOINT
+{
+    if (compiler_by_facts_v < 0) {
+        const char *e = getenv("JULIA_COMPILER_BY_FACTS");
+        compiler_by_facts_v = e != NULL && (e[0] == '1' || e[0] == '2') && e[1] == '\0' ? e[0] - '0' : 0;
+    }
+    return compiler_by_facts_v != 0 && facts_all();
+}
+JL_DLLEXPORT int jl_compiler_by_facts(void) JL_NOTSAFEPOINT
+{
+    return compiler_by_facts();
+}
+// E-547: JULIA_COMPILER_BY_FACTS=2, the build mode: the compiler's methods are neutral where code is
+// compiled, but a dynamic call into the compiler runs its plain code, so the compiler that writes an
+// image stays plain while the image's facts code of the compiler is made
+JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT
+{
+    return compiler_by_facts() && compiler_by_facts_v == 2;
 }
 JL_DLLEXPORT int jl_compile_by_facts_all(void) JL_NOTSAFEPOINT
 {
@@ -777,7 +802,7 @@ JL_DLLEXPORT int jl_method_policy(jl_method_t *m) JL_NOTSAFEPOINT
         return JL_POLICY_PLAIN; // a trimmed build has no facts policy (compiler §2.6)
     int8_t mf = m->module->facts;
     if (mf == 2)
-        return JL_POLICY_PLAIN;
+        return compiler_by_facts() && !method_is_builtin(m) ? JL_POLICY_CALLER : JL_POLICY_PLAIN;
     int flag = m->facts & 3;
     if (flag == 2 || jl_method_fully_typed(m) != 0)
         return JL_POLICY_FACTS; // fully typed mode is checked on the code compiled by facts (compiler §2.7)

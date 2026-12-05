@@ -39,6 +39,10 @@ using Core.Intrinsics, Core.IR
 
 # the compiler's own code is never compiled by facts, under any setting (compiler §2.1)
 ccall(:jl_set_module_facts_never, Core.Nothing, (Core.Any,), Compiler)
+# the compiler's functions it neither exports nor declares public are owner-only (facts §1, §3; the
+# scope option owner_only, bit 64, which its submodules inherit); public: the interface other
+# interpreters and lattices extend (below)
+ccall(:jl_set_module_trait_option, Core.Nothing, (Core.Any, Core.Int32, Core.Int32), Compiler, Core.Int32(64), Core.Int32(1))
 # the compiler's IR and lattice types, which live in Core for bootstrapping and which only the compiler
 # constructs: their constructors are the compiler's own (facts §3)
 ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :Const)
@@ -57,6 +61,19 @@ ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :UpsilonNode
 ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :PiNode)
 ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :NewvarNode)
 ccall(:jl_set_owner_only, Core.Nothing, (Core.Any, Core.Any), Core, :EnterNode)
+public InferenceParams, OptimizationParams, get_inference_world, get_inference_cache, cache_owner, codegen_cache,
+    method_table, typeinf_lattice, ipo_lattice, optimizer_lattice, may_optimize, may_compress, may_discard_trees,
+    bail_out_toplevel_call, bail_out_call, bail_out_apply, add_remark!, abstract_call_gf_by_type,
+    abstract_call_method, abstract_call_known, abstract_call, abstract_eval_basic_statement,
+    abstract_call_method_with_const_args, const_prop_call, concrete_eval_eligible, finish!, finishinfer!,
+    transform_result_for_cache, transform_result_for_local_cache, src_inlining_policy, optimize, typeinf,
+    typeinf_edge, retrieve_code_info, get_max_methods, infer_compilation_signature, code_cache,
+    lock_mi_inference, unlock_mi_inference, add_edges_impl, nsplit_impl, getsplit_impl, getresult_impl,
+    widenconst, widenlattice, is_valid_lattice_norec, ⊑, ⊏, ⋤, tmerge, tmeet, tmerge_field,
+    has_extended_info, widenreturn, widenreturn_noslotwrapper, handle_call!, handle_invoke_call!,
+    compute_inlining_cost, cache_result!, result_edges, ipo_dataflow_analysis!, refine_effects!,
+    update_valid_age!, abstract_eval_globalref, typeinf_ext_toplevel, return_type, is_lattice_bool,
+    ignorelimited, AbstractInterpreter, AbstractLattice, CallInfo, NativeInterpreter
 
 using Core: ABIOverride, Builtin, CodeInstance, IntrinsicFunction, MethodInstance, MethodMatch,
     MethodTable, MethodCache, PartialOpaque, SimpleVector, TypeofVararg,

@@ -438,6 +438,12 @@ STATIC_INLINE int mi_policy_facts_at(jl_method_instance_t *mi, int reach) JL_NOT
         return jl_compile_by_facts_all();
     return reach == JL_REACH_FACTS;
 }
+// E-547: forget the policy cached in a method instance's flags (an image's instances carry the
+// policy of the process that wrote it)
+JL_DLLEXPORT void jl_mi_policy_clear(jl_method_instance_t *mi) JL_NOTSAFEPOINT
+{
+    jl_atomic_fetch_and_relaxed(&mi->flags, (uint8_t)~MI_FLAG_POLICY_MASK);
+}
 JL_DLLEXPORT int jl_mi_policy_at(jl_method_instance_t *mi, int reach) JL_NOTSAFEPOINT
 {
     return mi_policy_facts_at(mi, reach);
@@ -6427,11 +6433,26 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
     return v;
 }
 
+JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT;
+// E-547: whether `m` is the compiler's module or one inside it
+static int in_compiler_module(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    while (1) {
+        if (m->facts == 2)
+            return 1;
+        if (m->parent == m || m == jl_base_module || m == jl_main_module || m == jl_core_module)
+            return 0;
+        m = m->parent;
+    }
+}
 // Runs the code of `mfunc` of the policy it has where `reach` reaches it (compiler §2.3, §2.4).
 STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world, int reach)
 {
     jl_code_instance_t *codeinst = NULL;
     int facts = mi_policy_facts_at(mfunc, reach);
+    if (__unlikely(facts) && jl_compiler_by_facts_build() && jl_is_method(mfunc->def.value) &&
+        in_compiler_module(mfunc->def.method->module))
+        facts = 0; // E-547: the build mode runs the compiler's plain code
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, facts, &codeinst);
     if (invoke) {
         jl_value_t *res = invoke(F, args, nargs, codeinst);
@@ -6560,6 +6581,43 @@ STATIC_INLINE int sig_match_fast(jl_value_t *arg1t, jl_value_t **args, jl_value_
 _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
 static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
 
+// The call site's memo (W-174): for a dynamic call whose cache entry the per-site cache above cannot
+// hold (a constructor, whose callee is a type; an entry with guard signatures; one that does not
+// specialize), the dispatch key of each argument the lookup was made for and the entry it found. A key
+// is the argument's type, or the argument itself where it is a type (dispatch on `Type{T}` reads the
+// value). A hit is checked against the entry's own world range, so an invalidation that ends the entry
+// ends the memo too: the leaf cache's rule (exact types to an entry), kept at the site, with no hashing.
+// One immutable svec per slot, [entry, which positions are types keyed as values (a bitmask, boxed),
+// key of the callee, keys of the arguments...], published whole. The mask tells the type `Int` keyed as
+// itself from an instance of `Int` keyed by its type.
+_Atomic(jl_svec_t*) site_memo[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
+#define SITE_MEMO_MAX_ARGS 6
+STATIC_INLINE jl_value_t *dispatch_key(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    jl_value_t *t = jl_typeof(v);
+    return jl_is_kind(t) ? v : t;
+}
+// bit k: position k (0 the callee) holds a type, keyed as itself
+STATIC_INLINE unsigned dispatch_kind_mask(jl_value_t *F, jl_value_t **args, size_t nargs) JL_NOTSAFEPOINT
+{
+    unsigned m = jl_is_kind(jl_typeof(F)) ? 1u : 0u;
+    for (size_t k = 1; k < nargs; k++)
+        if (jl_is_kind(jl_typeof(args[k - 1])))
+            m |= 1u << k;
+    return m;
+}
+static int site_memo_off = -1;
+static int site_memo_verify = 0;
+STATIC_INLINE int site_memo_enabled(void) JL_NOTSAFEPOINT
+{
+    if (__unlikely(site_memo_off < 0)) {
+        const char *e = getenv("JULIA_SITE_MEMO");      // "0" turns it off, for measuring; "2" verifies each hit
+        site_memo_off = e != NULL && e[0] == '0';
+        site_memo_verify = e != NULL && e[0] == '2';
+    }
+    return !site_memo_off;
+}
+
 // ---- a dispatch profiler (JULIA_DISPATCH_PROFILE=1) ----
 // Counts dynamic calls per callee method and per the path their lookup took (the per-call-site
 // cache, the leaf cache, the method cache's search, the full lookup), and per call site (the
@@ -6569,13 +6627,17 @@ static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
 #define DP_SLOTS 4096
 #define DP_SITES 16384
 enum { DP_SITE = 0, DP_LEAF = 1, DP_ASSOC = 2, DP_FULL = 3 };
-typedef struct { _Atomic(jl_method_t*) m; _Atomic(uint64_t) n[4]; } dp_slot_t;
-typedef struct { _Atomic(void*) ip; _Atomic(jl_method_t*) m; _Atomic(uint64_t) n; } dp_site_t;
+typedef struct { _Atomic(jl_method_t*) m; _Atomic(uint64_t) n[4]; _Atomic(uint64_t) cyc; } dp_slot_t;
+typedef struct { _Atomic(void*) ip; _Atomic(jl_method_t*) m; _Atomic(uint64_t) n; _Atomic(uint64_t) cyc; } dp_site_t;
 static dp_slot_t dp_table[DP_SLOTS];
 static dp_site_t dp_sites[DP_SITES];
 static int dp_on = -1;
 static _Thread_local void *dp_ip = NULL;          // the dynamic call's return address (jl_apply_generic)
+// E-548: the cycles each lookup takes, added to the slot and the site the lookup counted
+static _Thread_local dp_slot_t *dp_last_slot = NULL;
+static _Thread_local dp_site_t *dp_last_site = NULL;
 JL_DLLEXPORT void jl_dispatch_profile_print(void);
+JL_DLLEXPORT void jl_dispatch_profile_print_cycles(void);
 static int dp_enabled(void) JL_NOTSAFEPOINT
 {
     if (dp_on < 0) {
@@ -6583,8 +6645,10 @@ static int dp_enabled(void) JL_NOTSAFEPOINT
         int on = e && e[0] == '1';
         static _Atomic(int) dp_registered = 0;
         int expected = 0;
-        if (on && jl_atomic_cmpswap(&dp_registered, &expected, 1))
+        if (on && jl_atomic_cmpswap(&dp_registered, &expected, 1)) {
+            atexit(jl_dispatch_profile_print_cycles); // runs after the counts (atexit's order is reversed)
             atexit(jl_dispatch_profile_print);
+        }
         dp_on = on;
     }
     return dp_on;
@@ -6604,6 +6668,7 @@ static void dp_count_site(void *ip, jl_method_t *m) JL_NOTSAFEPOINT
         }
         if (cur == ip && jl_atomic_load_relaxed(&s->m) == m) {
             jl_atomic_fetch_add_relaxed(&s->n, 1);
+            dp_last_site = s;
             return;
         }
     }
@@ -6625,6 +6690,7 @@ static void dp_count(jl_method_instance_t *mfunc, int path) JL_NOTSAFEPOINT
         }
         if (cur == m) {
             jl_atomic_fetch_add_relaxed(&s->n[path], 1);
+            dp_last_slot = s;
             if (dp_ip != NULL)
                 dp_count_site(dp_ip, m);
             return;
@@ -6636,8 +6702,12 @@ JL_DLLEXPORT void jl_dispatch_profile_reset(void)
     for (size_t i = 0; i < DP_SLOTS; i++)
         for (int p = 0; p < 4; p++)
             jl_atomic_store_relaxed(&dp_table[i].n[p], 0);
-    for (size_t i = 0; i < DP_SITES; i++)
+    for (size_t i = 0; i < DP_SLOTS; i++)
+        jl_atomic_store_relaxed(&dp_table[i].cyc, 0);
+    for (size_t i = 0; i < DP_SITES; i++) {
         jl_atomic_store_relaxed(&dp_sites[i].n, 0);
+        jl_atomic_store_relaxed(&dp_sites[i].cyc, 0);
+    }
 }
 JL_DLLEXPORT void jl_dispatch_profile_print(void)
 {
@@ -6688,6 +6758,66 @@ JL_DLLEXPORT void jl_dispatch_profile_print(void)
             if (nf > 1)
                 jl_safe_printf(" (in %s at %s:%d)", frames[0].func_name ? frames[0].func_name : "?",
                                frames[0].file_name ? frames[0].file_name : "?", frames[0].line);
+        }
+        else {
+            jl_safe_printf("%p", jl_atomic_load_relaxed(&s->ip));
+        }
+        jl_safe_printf("  ->  %s.%s\n", m ? jl_symbol_name(m->module->name) : "?", m ? jl_symbol_name(m->name) : "?");
+        for (int k = 0; k < nf; k++) {
+            free(frames[k].func_name);
+            free(frames[k].file_name);
+        }
+        free(frames);
+    }
+}
+
+// E-548: the lookups' cycles, by callee method and by call site, the costliest first
+JL_DLLEXPORT void jl_dispatch_profile_print_cycles(void)
+{
+    static size_t idx[DP_SLOTS], sidx[DP_SITES];
+    size_t cnt = 0, scnt = 0;
+    uint64_t tot = 0, totn = 0;
+    for (size_t i = 0; i < DP_SLOTS; i++) {
+        if (jl_atomic_load_relaxed(&dp_table[i].m) == NULL)
+            continue;
+        tot += jl_atomic_load_relaxed(&dp_table[i].cyc);
+        for (int p = 0; p < 4; p++)
+            totn += jl_atomic_load_relaxed(&dp_table[i].n[p]);
+        idx[cnt++] = i;
+    }
+    for (size_t a = 0; a < cnt && a < 60; a++)
+        for (size_t b = a + 1; b < cnt; b++)
+            if (jl_atomic_load_relaxed(&dp_table[idx[b]].cyc) > jl_atomic_load_relaxed(&dp_table[idx[a]].cyc)) { size_t x = idx[a]; idx[a] = idx[b]; idx[b] = x; }
+    jl_safe_printf("\n-- lookup cycles by callee method: %llu calls, %llu Mcycles in all (calls site/leaf/assoc/full, Mcycles, share)\n",
+                   (unsigned long long)totn, (unsigned long long)(tot / 1000000));
+    for (size_t a = 0; a < cnt && a < 60; a++) {
+        dp_slot_t *s = &dp_table[idx[a]];
+        jl_method_t *m = jl_atomic_load_relaxed(&s->m);
+        uint64_t c = jl_atomic_load_relaxed(&s->cyc);
+        jl_safe_printf("%10llu  %5.1f%%  %s.%s  %s:%d   %llu/%llu/%llu/%llu\n", (unsigned long long)(c / 1000000), tot ? 100.0 * c / tot : 0.0,
+            jl_symbol_name(m->module->name), jl_symbol_name(m->name), jl_symbol_name(m->file), (int)m->line,
+            (unsigned long long)jl_atomic_load_relaxed(&s->n[0]), (unsigned long long)jl_atomic_load_relaxed(&s->n[1]),
+            (unsigned long long)jl_atomic_load_relaxed(&s->n[2]), (unsigned long long)jl_atomic_load_relaxed(&s->n[3]));
+    }
+    for (size_t i = 0; i < DP_SITES; i++)
+        if (jl_atomic_load_relaxed(&dp_sites[i].ip) != NULL)
+            sidx[scnt++] = i;
+    for (size_t a = 0; a < scnt && a < 60; a++)
+        for (size_t b = a + 1; b < scnt; b++)
+            if (jl_atomic_load_relaxed(&dp_sites[sidx[b]].cyc) > jl_atomic_load_relaxed(&dp_sites[sidx[a]].cyc)) { size_t x = sidx[a]; sidx[a] = sidx[b]; sidx[b] = x; }
+    jl_safe_printf("\n-- lookup cycles by call site (Mcycles, share, calls; the calling code, innermost frame first; the callee)\n");
+    for (size_t a = 0; a < scnt && a < 60; a++) {
+        dp_site_t *s = &dp_sites[sidx[a]];
+        jl_method_t *m = jl_atomic_load_relaxed(&s->m);
+        uint64_t c = jl_atomic_load_relaxed(&s->cyc);
+        jl_frame_t *frames = NULL;
+        int nf = jl_getFunctionInfo(&frames, (uintptr_t)jl_atomic_load_relaxed(&s->ip) - 1, 0, 0);
+        jl_safe_printf("%10llu  %5.1f%%  %10llu  ", (unsigned long long)(c / 1000000), tot ? 100.0 * c / tot : 0.0, (unsigned long long)jl_atomic_load_relaxed(&s->n));
+        if (nf > 0) {
+            jl_frame_t *f = &frames[nf - 1];
+            jl_safe_printf("%s at %s:%d", f->func_name ? f->func_name : "?", f->file_name ? f->file_name : "?", f->line);
+            if (nf > 1)
+                jl_safe_printf(" (in %s at %s:%d)", frames[0].func_name ? frames[0].func_name : "?", frames[0].file_name ? frames[0].file_name : "?", frames[0].line);
         }
         else {
             jl_safe_printf("%p", jl_atomic_load_relaxed(&s->ip));
@@ -7474,6 +7604,47 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
     LOOP_BODY(2);
     LOOP_BODY(3);
 #undef LOOP_BODY
+    if (nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled()) {
+      // four ways, the call cache's four slots for this site: a polymorphic site keeps up to four
+      long kmask = (long)dispatch_kind_mask(F, args, nargs);
+      jl_value_t *fkey = dispatch_key(F);
+      for (int way = 0; way < 4; way++) {
+        jl_svec_t *memo = jl_atomic_load_acquire(&site_memo[cache_idx[way]]);
+        if (memo != NULL && jl_svec_len(memo) == nargs + 2 && jl_svecref(memo, 2) == fkey &&
+                jl_unbox_long(jl_svecref(memo, 1)) == kmask) {
+            size_t k;
+            for (k = 1; k < nargs; k++)
+                if (jl_svecref(memo, k + 2) != dispatch_key(args[k - 1]))
+                    break;
+            if (k == nargs) {
+                entry = (jl_typemap_entry_t*)jl_svecref(memo, 0);
+                if (world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) {
+                    if (__unlikely(site_memo_verify)) {
+                        jl_tupletype_t *vt = arg_type_tuple(F, args, nargs);
+                        JL_GC_PUSH2(&vt, &entry);
+                        jl_method_instance_t *want = jl_mt_assoc_by_type(jl_method_table, jl_method_table->cache, vt, world);
+                        // the same method is the same dispatch (a specialization may differ: a vararg one, say)
+                        if (want == NULL || want->def.method != entry->func.linfo->def.method) {
+                            jl_safe_printf("site memo MISMATCH at world %zu: call ", world);
+                            jl_static_show(JL_STDERR, (jl_value_t*)vt);
+                            jl_safe_printf("\n  memo entry sig ");
+                            jl_static_show(JL_STDERR, (jl_value_t*)entry->sig);
+                            jl_safe_printf(" worlds %zu:%zu leaf %d guards %d simplesig %d\n  lookup gives ", jl_atomic_load_relaxed(&entry->min_world),
+                                           jl_atomic_load_relaxed(&entry->max_world), (int)entry->isleafsig, (int)jl_svec_len(entry->guardsigs),
+                                           entry->simplesig != (void*)jl_nothing);
+                            jl_static_show(JL_STDERR, want ? want->specTypes : jl_nothing);
+                            jl_safe_printf("\n");
+                            abort();
+                        }
+                        JL_GC_POP();
+                    }
+                    goto have_entry;
+                }
+            }
+        }
+      }
+        entry = NULL;
+    }
     i = 4;
     if (i == 4) {
         // if no method was found in the associative cache, check the full cache
@@ -7526,6 +7697,27 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
             jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
             jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
         }
+        else if (entry != NULL && (jl_is_kind(FT) || // a constructor: the cache above never matches a callee that is a type
+                                   !(entry->isleafsig && entry->simplesig == (void*)jl_nothing && entry->guardsigs == jl_emptysvec)) &&
+                 nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled() &&
+                 // a site's first miss writes a memo, then every eighth: a megamorphic site stops paying for one
+                 ((uint8_t)(jl_atomic_fetch_add_relaxed(&pick_which[cache_idx[2]], 1) & 7) == 0)) {
+            // the call site's memo (above): the keys of this call's arguments, and the entry found for them
+            jl_svec_t *memo = NULL;
+            jl_value_t *mask = NULL;
+            JL_GC_PUSH3(&entry, &memo, &mask);
+            mask = jl_box_long((long)dispatch_kind_mask(F, args, nargs));
+            memo = jl_alloc_svec_uninit(nargs + 2);
+            jl_svecset(memo, 0, (jl_value_t*)entry);
+            jl_svecset(memo, 1, mask);
+            jl_svecset(memo, 2, dispatch_key(F));
+            for (size_t k = 1; k < nargs; k++)
+                jl_svecset(memo, k + 2, dispatch_key(args[k - 1]));
+            int which = jl_atomic_load_relaxed(&pick_which[cache_idx[1]]) + 1;   // rotate over the four ways
+            jl_atomic_store_relaxed(&pick_which[cache_idx[1]], which);
+            jl_atomic_store_release(&site_memo[cache_idx[which & 3]], memo);
+            JL_GC_POP();
+        }
     }
 
     jl_method_instance_t *mfunc;
@@ -7574,11 +7766,23 @@ have_entry:
 static NOINLINE jl_value_t *apply_generic_reach(jl_value_t *F, jl_value_t **args, uint32_t nargs, void *ip, int reach)
 {
     size_t world = jl_current_task->world_age;
-    if (__unlikely(dp_on > 0))
+    uint64_t dp_t0 = 0;
+    if (__unlikely(dp_on > 0)) {
         dp_ip = ip;
+        dp_last_slot = NULL;
+        dp_last_site = NULL;
+        dp_t0 = cycleclock();
+    }
     jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
                                                      jl_int32hash_fast((uint32_t)(uintptr_t)ip),
                                                      world);
+    if (__unlikely(dp_t0 != 0)) {
+        uint64_t dt = cycleclock() - dp_t0;
+        if (dp_last_slot)
+            jl_atomic_fetch_add_relaxed(&dp_last_slot->cyc, dt);
+        if (dp_last_site)
+            jl_atomic_fetch_add_relaxed(&dp_last_site->cyc, dt);
+    }
     JL_GC_PROMISE_ROOTED(mfunc);
     return _jl_invoke(F, args, nargs, mfunc, world, reach);
 }
