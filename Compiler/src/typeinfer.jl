@@ -1759,6 +1759,19 @@ function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt
     return typeinf_ext_toplevel(interp, mi, source_mode)
 end
 
+# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`.
+function holds_plain_code(mi::MethodInstance, world::UInt)
+    isdefined(mi, :cache) || return false
+    ci = mi.cache
+    while true
+        if ci.owner === nothing && !ci_policy_facts(ci) && ci.min_world <= world <= ci.max_world
+            return true
+        end
+        isdefined(ci, :next) || return false
+        ci = ci.next
+    end
+end
+
 function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     invokelatest_queue::Union{CompilationQueue,Nothing} = nothing,
     external_linkage::Bool,
@@ -1775,12 +1788,19 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             # and this is either the primary world, or not applicable in the primary world
             # then we want to compile and emit this
             if item.def.primary_world <= world
-                # under the policy of the method as the queue reaches it (compiler §2.3); E-547: under the
-                # test bed an image's list is reached as the runtime reaches it, with facts
+                # under the policy of the method as the queue reaches it (compiler §2.3); under the setting
+                # `all` an image's list is reached as the runtime reaches it, by facts (compiler §2.5)
                 reach_facts = code_policy(interp) == 1 || ccall(:jl_compile_by_facts_all, Cint, ()) != 0
-                ci = typeinf_ext(item.def isa Method ? interp_for_policy(interp, mi_policy_facts_at(item, reach_facts)) : interp,
+                facts = item.def isa Method && mi_policy_facts_at(item, reach_facts)
+                ci = typeinf_ext(item.def isa Method ? interp_for_policy(interp, facts) : interp,
                                  item, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(workqueue, ci)
+                # and plainly too where plain code (the compiler's, under `all`) reached it in this process:
+                # an image keeps machine code for each policy of code it holds
+                if facts && holds_plain_code(item, world)
+                    ci = typeinf_ext(interp_for_policy(interp, false), item, SOURCE_MODE_GET_SOURCE)
+                    ci isa CodeInstance && push!(workqueue, ci)
+                end
             end
             markinspected!(workqueue, item)
         elseif item isa SimpleVector
