@@ -163,6 +163,7 @@ JL_DLLEXPORT void jl_init_options(void)
                         0, // gc_sweep_always_full
                         0, // compress_sysimage
                         0, // alert_on_critical_error
+                        0, // compile_by_facts
     };
     jl_options_initialized = 1;
 }
@@ -306,7 +307,11 @@ static const char opts_hidden[]  =
     " ---------------------------------------------------------------------------------------------------\n"
     // code generation options
     " --compile={yes*|no|all|min}                   Enable or disable JIT compiler, or request exhaustive\n"
-    "                                               or minimal compilation\n\n"
+    "                                               or minimal compilation\n"
+    " --compile-by-facts={no*|all}                  Compile all code but the compiler's by facts: code that\n"
+    "                                               unrelated packages' loads do not invalidate. Uses the\n"
+    "                                               system image sysfacts and caches packages apart.\n"
+    "                                               Also JULIA_COMPILE_BY_FACTS=1\n\n"
 
     // compiler output options
     " --output-o <name>                             Generate an object file (including system image data)\n"
@@ -414,6 +419,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
            opt_permalloc_pkgimg,
            opt_trim,
            opt_trace_eval,
+           opt_compile_by_facts,
            opt_experimental_features,
            opt_compress_sysimage,
     };
@@ -489,6 +495,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
         { "trim",  optional_argument, 0, opt_trim },
         { "compress-sysimage", required_argument, 0, opt_compress_sysimage },
         { "trace-eval",       optional_argument, 0, opt_trace_eval },
+        { "compile-by-facts", required_argument, 0, opt_compile_by_facts },
         { 0, 0, 0, 0 }
     };
 
@@ -501,6 +508,7 @@ JL_DLLEXPORT void jl_parse_opts(int *argcp, char ***argvp)
     const char **cmds = NULL;
     int codecov = JL_LOG_NONE;
     int malloclog = JL_LOG_NONE;
+    int facts_given = 0;
     int argc = *argcp;
     char **argv = *argvp;
     char *endptr;
@@ -1071,6 +1079,15 @@ restart_switch:
             else
                 jl_errorf("julia: invalid argument to --trim={safe|no|unsafe|unsafe-warn} (%s)", optarg);
             break;
+        case opt_compile_by_facts:
+            if (!strcmp(optarg,"all"))
+                jl_options.compile_by_facts = 1;
+            else if (!strcmp(optarg,"no"))
+                jl_options.compile_by_facts = 0;
+            else
+                jl_errorf("julia: invalid argument to --compile-by-facts={no|all} (%s)", optarg);
+            facts_given = 1;
+            break;
         case opt_trace_eval:
             if (optarg == NULL || !strcmp(optarg,"loc"))
                 jl_options.trace_eval = 1;
@@ -1102,6 +1119,11 @@ restart_switch:
     }
     jl_options.program_file = optind < argc ? strdup(argv[optind]) : "";
     parsing_args_done:
+    if (!facts_given) { // the environment's spelling of --compile-by-facts=all
+        const char *e = getenv("JULIA_COMPILE_BY_FACTS");
+        if (e != NULL && e[0] == '1' && e[1] == '\0')
+            jl_options.compile_by_facts = 1;
+    }
     if (!jl_options.use_experimental_features) {
         if (jl_options.trim != JL_TRIM_NO)
             jl_errorf("julia: --trim is an experimental feature, you must enable it with --experimental");

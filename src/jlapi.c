@@ -1221,6 +1221,30 @@ static char *absrealpath(const char *in, int nprefix)
     return out;
 }
 
+// The setting `all` (facts §13.2) with the default system image: its own image, written under the
+// setting beside the default one (`sys.<ext>` -> `sysfacts.<ext>`), where it exists. Without it every
+// session compiles Base's start by facts again.
+static void facts_sysimg(void)
+{
+    const char *img = jl_options.image_file;
+    const char *base = strrchr(img, PATHSEPSTRING[0]);
+    base = base ? base + 1 : img;
+    if (strncmp(base, "sys.", 4) != 0)
+        return;
+    size_t dirlen = base - img;
+    size_t n = strlen(img) + sizeof("facts");
+    char *p = (char*)malloc_s(n);
+    snprintf(p, n, "%.*ssysfacts.%s", (int)dirlen, img, base + 4);
+    FILE *f = fopen(p, "rb");
+    if (f != NULL) {
+        fclose(f);
+        jl_options.image_file = p;
+        return;
+    }
+    jl_safe_printf("julia: --compile-by-facts=all, but %s is missing: Base's start is compiled by facts in every session\n", p);
+    free(p);
+}
+
 static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bindir)
 {
     libsupport_init();
@@ -1279,6 +1303,8 @@ static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bi
             free(free_path);
             free_path = NULL;
         }
+        if (jl_options.compile_by_facts == 1 && !jl_options.image_file_specified && jl_options.image_file)
+            facts_sysimg();
     }
     if (jl_options.outputo)
         jl_options.outputo = absrealpath(jl_options.outputo, 0);

@@ -743,18 +743,14 @@ JL_DLLEXPORT int jl_get_module_facts(jl_module_t *m)
 {
     return m->facts;
 }
-// The test bed (compiler §2.5): with JULIA_COMPILE_BY_FACTS=1 a neutral method takes the policy of
-// the code that reaches it, and the runtime's own entries reach with facts.
+// The setting `all` (compiler §2.5, facts §13.2): with --compile-by-facts=all (or JULIA_COMPILE_BY_FACTS=1)
+// a neutral method takes the policy of the code that reaches it, and the runtime's own entries reach with
+// facts; images are written under it too, and kept apart from the product setting's (Base's loading).
 static int compile_by_facts_all = -1;
 static int facts_all(void) JL_NOTSAFEPOINT
 {
-    if (compile_by_facts_all < 0) {
-        const char *e = getenv("JULIA_COMPILE_BY_FACTS");
-        // E-547: JULIA_COMPILE_BY_FACTS_OUTPUT=1 keeps the test bed on while an image is written
-        const char *o = getenv("JULIA_COMPILE_BY_FACTS_OUTPUT");
-        int out_ok = o != NULL && o[0] == '1' && o[1] == '\0';
-        compile_by_facts_all = e != NULL && e[0] == '1' && e[1] == '\0' && (out_ok || !jl_generating_output());
-    }
+    if (compile_by_facts_all < 0)
+        compile_by_facts_all = jl_options.compile_by_facts == 1;
     return compile_by_facts_all;
 }
 // E-547: JULIA_COMPILER_BY_FACTS=1 under the test bed: the compiler's own modules are neutral, so

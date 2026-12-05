@@ -28,6 +28,12 @@ hardcoded_precompile_statements = """
 precompile(Base.unsafe_string, (Ptr{UInt8},))
 precompile(Base.unsafe_string, (Ptr{Int8},))
 
+# the start of a session under --compile-by-facts=all, which the traced workloads do not reach
+precompile(Tuple{typeof(Base.getproperty), Core.MethodInstance, Symbol})
+precompile(Tuple{typeof(Base.getindex), Type{Any}, Any, Any})
+precompile(Tuple{typeof(Base.length), Array{Union{Base.Compiler.IRInterpretationState, Base.Compiler.InferenceState}, 1}})
+precompile(Tuple{Type{Base.Multimedia.TextDisplay}, Base.IOStream})
+
 # used by REPL
 precompile(Tuple{typeof(Base.getproperty), Base.Terminals.TTYTerminal, Symbol})
 precompile(Tuple{typeof(Base.reseteof), Base.Terminals.TTYTerminal})

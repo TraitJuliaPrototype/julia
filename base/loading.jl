@@ -1227,11 +1227,12 @@ function find_source_file(path::AbstractString)
     return isfile(base_path) ? normpath(base_path) : nothing
 end
 
+# the setting `all` keeps its caches apart: its images hold code compiled by facts (facts §13.2)
 function cache_file_entry(pkg::PkgId)
     uuid = pkg.uuid
     return joinpath(
         "compiled",
-        "v$(VERSION.major).$(VERSION.minor)",
+        string("v", VERSION.major, ".", VERSION.minor, JLOptions().compile_by_facts == 1 ? "-facts" : ""),
         uuid === nothing ? ""       : pkg.name),
         uuid === nothing ? pkg.name : package_slug(uuid)
 end

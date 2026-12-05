@@ -74,6 +74,7 @@ typedef struct {
     int8_t gc_sweep_always_full;
     int8_t compress_sysimage;
     int8_t alert_on_critical_error;
+    int8_t compile_by_facts; // 1: the setting `all` (facts §13.2)
 } jl_options_t;
 
 #endif
