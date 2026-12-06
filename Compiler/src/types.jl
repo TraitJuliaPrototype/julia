@@ -489,8 +489,10 @@ function add_remark! end
 may_optimize(::AbstractInterpreter) = true
 may_compress(::AbstractInterpreter) = true
 may_discard_trees(::AbstractInterpreter) = true
-may_discard_trees(::NativeInterpreter) =
-    ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
+# a closed build's check in a session keeps its code's trees: the check reads them, and a kept check reads them again at
+# its next call instead of inferring the code again (open issue 258)
+may_discard_trees(interp::NativeInterpreter) =
+    interp.closed === nothing && ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
 precompile_keep_ir(::AbstractInterpreter) = false
 precompile_keep_ir(::NativeInterpreter) =
     ccall(:jl_get_precompile_keep_ir, Int8, ()) != 0
