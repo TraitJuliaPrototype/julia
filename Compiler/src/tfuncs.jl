@@ -3295,8 +3295,9 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
             end
             if rt !== Bool
                 info = VirtualMethodMatchInfo(matches.info)
-            elseif choice_rests_on_memberships(applicable, fully_covering(matches))
-                # answered when it runs by the world's memberships: not consistent (compiler §4.8)
+            elseif !closed_build(interp) && choice_rests_on_memberships(applicable, fully_covering(matches))
+                # answered when it runs by the world's memberships: not consistent (compiler §4.8); in a closed
+                # build the memberships are final (§7.6)
                 return Future(CallMeta(rt, Union{}, Effects(EFFECTS_TOTAL; consistent = ALWAYS_FALSE), info))
             end
         end
@@ -3333,10 +3334,11 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
         # "no method covers `types`" is a negative about a set where a method that meets `types` rests on
         # memberships, or `types` names a set: a membership can make the method cover it, while the call's
         # matches stay the same (compiler §5.5). It folds only with the absence edges of the pairs it rests on
-        # (§4.8): those of the matches the lookup dropped at a final pair. Elsewhere it is not folded.
+        # (§4.8): those of the matches the lookup dropped at a final pair. Elsewhere it is not folded. In a closed
+        # build every set's members are final (§7.6): no membership joins later, so the negative folds there.
         lookup = findall(types, method_table(interp))
-        if lookup === nothing || names_open_set(types) ||
-           any(i -> sig_rests_on_memberships(lookup[i].method.sig), 1:length(lookup))
+        if lookup === nothing || (!closed_build(interp) && (names_open_set(types) ||
+           any(i -> sig_rests_on_memberships(lookup[i].method.sig), 1:length(lookup))))
             return CallMeta(Bool, Any, Effects(EFFECTS_TOTAL; consistent = ALWAYS_FALSE), NoCallInfo())
         end
         valid_worlds = intersect(valid_worlds, lookup.valid_worlds)

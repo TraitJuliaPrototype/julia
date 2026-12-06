@@ -1395,8 +1395,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 state.exctype = state.exctype ⊔ₚ MethodError
             end
             # a method chosen when the call runs, among matches at a set, answers by the world's memberships:
-            # not consistent, so no compile-time evaluation folds the choice (compiler §4.8)
-            if state.all_effects.consistent !== ALWAYS_FALSE &&
+            # not consistent, so no compile-time evaluation folds the choice (compiler §4.8); in a closed build
+            # the memberships are final (§7.6) and the choice is consistent
+            if state.all_effects.consistent !== ALWAYS_FALSE && !closed_build(interp) &&
                choice_rests_on_memberships(applicable, fully_covering(state.matches))
                 state.all_effects = Effects(state.all_effects; consistent = ALWAYS_FALSE)
             end
