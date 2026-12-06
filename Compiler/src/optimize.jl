@@ -1052,8 +1052,18 @@ end
 
 # run the optimization work
 function optimize(interp::AbstractInterpreter, opt::OptimizationState, caller::InferenceResult)
+    ir = optimize_passes(interp, opt, caller)
+    optimize_finish!(interp, opt, caller, ir)
+    return nothing
+end
+# the passes, and the dynamic calls they leave (compiler §2.7)
+function optimize_passes(interp::AbstractInterpreter, opt::OptimizationState, caller::InferenceResult)
     @zone "CC: OPTIMIZER" ir = run_passes_ipo_safe(opt.src, opt)
     note_dynamic_calls!(ir, caller)
+    return ir
+end
+# fully typed mode's check, the effects the optimized code refines, the result
+function optimize_finish!(interp::AbstractInterpreter, opt::OptimizationState, caller::InferenceResult, ir::IRCode)
     ir = insert_fully_typed_check!(ir, interp, opt.linfo, caller)
     ipo_dataflow_analysis!(interp, opt, ir, caller)
     finishopt!(interp, opt, ir)

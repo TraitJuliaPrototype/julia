@@ -301,6 +301,39 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
     end
     time_caches = 0.0 # the total and adjusted time of every entry in the cycle are the same
     time_paused = UInt64(0)
+    if cycle_has_fully_typed(frames, cycleid)
+        # A cycle with a method in fully typed mode (compiler §2.7): its members share their effects, so a call one
+        # member's optimized code leaves to dispatch is every member's. The passes run first for all, the members'
+        # `nodyncall` is merged, and only then is each member's check placed and its code finished (no member is
+        # inlined into another here: none is finished while the others' passes run).
+        irs = Vector{Any}(undef, length(frames))
+        dyn = false
+        for frameid = length(frames):-1:cycleid
+            caller = frames[frameid]::InferenceState
+            opt = caller.result.src
+            opt isa OptimizationState || continue
+            irs[frameid] = optimize_passes(caller.interp, opt, caller.result)
+            dyn |= !is_nodyncall(caller.result.ipo_effects)
+        end
+        for frameid = length(frames):-1:cycleid
+            caller = frames[frameid]::InferenceState
+            dyn && (caller.result.ipo_effects = Effects(caller.result.ipo_effects; nodyncall = false))
+            opt = caller.result.src
+            if opt isa OptimizationState
+                optimize_finish!(caller.interp, opt, caller.result, irs[frameid]::IRCode)
+                if get(opt_cache, caller.linfo, nothing) isa CodeInstance
+                    opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
+                end
+                time_now = _time_ns()
+                caller.time_self_ns += (time_now - time_before)
+                time_before = time_now
+            end
+            time_caches += caller.time_caches
+            time_paused += caller.time_paused
+            caller.time_paused = UInt64(0)
+            caller.time_caches = 0.0
+        end
+    else
     # The members are optimized callees first (the frames after a caller), and each optimized member
     # can be inlined into the members optimized after it: a recursion through wrappers (a varargs
     # wrapper, a function barrier) keeps one call per turn, at the edge back to an earlier frame,
@@ -322,6 +355,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         time_paused += caller.time_paused
         caller.time_paused = UInt64(0)
         caller.time_caches = 0.0
+    end
     end
     empty!(opt_cache)
     cycletop = frames[cycleid]::InferenceState
@@ -2220,6 +2254,9 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
             closed_note_used!(codeinfos)
+            # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
+            # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
+            ccall(:jl_member_queue_drain, Cint, ())
             (rounds < 16 && closed_candidates_grew()) || closed_no_member_round(rounds) || break
             rounds += 1
             stale = IdSet{Any}()

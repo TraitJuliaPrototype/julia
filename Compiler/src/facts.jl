@@ -454,6 +454,17 @@ function note_dynamic_calls!(ir::IRCode, result::InferenceResult)
     return nothing
 end
 
+# whether a recursion cycle holds a method in fully typed mode, inferred by facts (compiler §2.7)
+function cycle_has_fully_typed(frames::Vector{AbsIntState}, cycleid::Int)
+    for frameid = cycleid:length(frames)
+        caller = frames[frameid]::InferenceState
+        facts_mode(caller.interp) || continue
+        def = caller.linfo.def
+        def isa Method && method_fully_typed(def) != 0 && return true
+    end
+    return false
+end
+
 "The check at the start of code that fails fully typed mode: `jl_not_fully_typed(svec(mi, level, warned, kind, rt))`."
 function insert_fully_typed_check!(ir::IRCode, interp::AbstractInterpreter, mi::MethodInstance, result::InferenceResult)
     kind = fully_typed_fault(interp, mi, result.ipo_effects, result.result)
