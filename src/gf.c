@@ -2870,6 +2870,7 @@ JL_DLLEXPORT jl_value_t *jl_debug_method_invalidation(int state)
 // reports a pirate. It is filled only where such code ends, and only while the library asks for it.
 jl_array_t *jl_deep_endings JL_GLOBALLY_ROOTED = NULL;
 static int deep_endings_on = 0;
+static int check_endings_on = 0;   // a member's check instances that end are kept (below)
 // rooted by the collectors (gc-stock.c, gc-mmtk.c): a cause is read back after allocations (the
 // invalidations it names, an outer cause restored by deep_ending_pop)
 jl_value_t *jl_deep_ending_kind JL_GLOBALLY_ROOTED = NULL;   // a Symbol, set under the world counter's lock
@@ -2922,7 +2923,7 @@ JL_DLLEXPORT void jl_note_deep_ending(jl_value_t *edge, jl_code_instance_t *ci)
 // hold the cause while it is in force, so no caller holds it in a local across the invalidations.
 static int deep_ending_push(const char *kind, jl_value_t *cause)
 {
-    if (jl_deep_ending_kind != NULL || !deep_endings_on)
+    if (jl_deep_ending_kind != NULL || !(deep_endings_on || check_endings_on))
         return 0;
     jl_deep_ending_cause = cause;
     jl_deep_ending_kind = (jl_value_t*)jl_symbol(kind);
@@ -2942,6 +2943,150 @@ JL_DLLEXPORT int jl_deep_ending_push(const char *kind, jl_value_t *cause)
 JL_DLLEXPORT void jl_deep_ending_pop(int pushed)
 {
     deep_ending_pop(pushed);
+}
+
+// A member's check instances (compiler §6.7, §10.2; traits §5.10): one CodeInstance per checked call, under the owner
+// `:member_check`, whose edge is the serving instance (or the method table's, where no single method serves). Julia
+// ends one as it ends any caller. The runtime keeps each that ends, with the kind and cause of what ended it, in a list
+// of its own, [kind, cause, code, ...], on while the library is loaded (its own switch, apart from the pirates'
+// report), and calls the library's hook after a definition and after a deletion where the list is not empty; the
+// library reads it itself after a membership and at a load. An image keeps the check instances made while it was
+// built in a list of its own (compiler §9).
+jl_array_t *jl_check_endings JL_GLOBALLY_ROOTED = NULL;
+jl_value_t *jl_check_ended_hook JL_GLOBALLY_ROOTED = NULL;
+jl_array_t *jl_member_check_cis_here JL_GLOBALLY_ROOTED = NULL;    // made in this process: what an image built here keeps
+jl_array_t *jl_member_check_cis_loaded JL_GLOBALLY_ROOTED = NULL;  // brought by images, for the library to take
+static jl_sym_t *member_check_owner = NULL;
+
+static jl_sym_t *check_owner(void)
+{
+    if (member_check_owner == NULL)
+        member_check_owner = jl_symbol("member_check");
+    return member_check_owner;
+}
+
+JL_DLLEXPORT int jl_set_check_endings(int on)
+{
+    int old = check_endings_on;
+    check_owner();
+    check_endings_on = on != 0;
+    return old;
+}
+
+JL_DLLEXPORT jl_value_t *jl_take_check_endings(void)
+{
+    JL_LOCK(&deep_endings_lock);
+    jl_value_t *r = jl_check_endings ? (jl_value_t*)jl_check_endings : jl_nothing;
+    jl_check_endings = NULL;
+    JL_UNLOCK(&deep_endings_lock);
+    return r;
+}
+
+static void note_check_ending(jl_value_t *kind, jl_value_t *cause, jl_code_instance_t *ci)
+{
+    JL_LOCK(&deep_endings_lock);
+    if (jl_check_endings == NULL)
+        jl_check_endings = jl_alloc_vec_any(0);
+    jl_array_ptr_1d_push(jl_check_endings, kind ? kind : jl_nothing);
+    jl_array_ptr_1d_push(jl_check_endings, cause ? cause : jl_nothing);
+    jl_array_ptr_1d_push(jl_check_endings, (jl_value_t*)ci);
+    JL_UNLOCK(&deep_endings_lock);
+}
+
+static int is_check_instance(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    return member_check_owner != NULL && ci->owner == (jl_value_t*)member_check_owner;
+}
+
+// image validation (Compiler's reinfer.jl): a loaded check instance that failed validation in this session
+JL_DLLEXPORT void jl_note_check_ending(jl_value_t *kind, jl_value_t *cause, jl_code_instance_t *ci)
+{
+    if (check_endings_on && jl_is_code_instance(ci) && is_check_instance(ci))
+        note_check_ending(kind, cause, ci);
+}
+
+JL_DLLEXPORT void jl_set_check_ended_hook(jl_value_t *hook)
+{
+    jl_check_ended_hook = hook == jl_nothing ? NULL : hook;
+}
+
+// after a definition or a deletion, in the latest world, outside every lock: the library's hook, where a check
+// instance ended. Its error is the definer's (a refused definition). Not nested: an ending a hook's own change makes is
+// taken at the next call.
+static _Thread_local int check_callback_running = 0;
+JL_DLLEXPORT void jl_check_ended_callback(void)
+{
+    if (jl_check_ended_hook == NULL || jl_check_endings == NULL || check_callback_running)
+        return;
+    jl_task_t *ct = jl_current_task;
+    jl_value_t *hook = jl_check_ended_hook;
+    JL_GC_PUSH1(&hook);
+    size_t last_age = ct->world_age;
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    check_callback_running = 1;
+    JL_TRY {
+        jl_apply(&hook, 1);
+    }
+    JL_CATCH {
+        check_callback_running = 0;
+        ct->world_age = last_age;
+        jl_rethrow();
+    }
+    check_callback_running = 0;
+    ct->world_age = last_age;
+    JL_GC_POP();
+}
+
+// a check instance made here, for the image built here to keep
+JL_DLLEXPORT void jl_member_check_made(jl_code_instance_t *ci)
+{
+    JL_LOCK(&deep_endings_lock);
+    if (jl_member_check_cis_here == NULL)
+        jl_member_check_cis_here = jl_alloc_vec_any(0);
+    jl_array_ptr_1d_push(jl_member_check_cis_here, (jl_value_t*)ci);
+    JL_UNLOCK(&deep_endings_lock);
+}
+
+// the image's list, written after its memberships (staticdata.c): the check instances made here that are still valid
+jl_array_t *jl_member_check_cis_to_write(void)
+{
+    jl_array_t *out = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&out);
+    JL_LOCK(&deep_endings_lock);
+    size_t n = jl_member_check_cis_here == NULL ? 0 : jl_array_nrows(jl_member_check_cis_here);
+    for (size_t i = 0; i < n; i++) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(jl_member_check_cis_here, i);
+        if (jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0)
+            jl_array_ptr_1d_push(out, (jl_value_t*)ci);
+    }
+    JL_UNLOCK(&deep_endings_lock);
+    JL_GC_POP();
+    return out;
+}
+
+// an image's list at its load, for the library
+void jl_member_check_cis_brought(jl_array_t *cis)
+{
+    JL_LOCK(&deep_endings_lock);
+    if (jl_member_check_cis_loaded == NULL)
+        jl_member_check_cis_loaded = jl_alloc_vec_any(0);
+    for (size_t i = 0; i < jl_array_nrows(cis); i++)
+        jl_array_ptr_1d_push(jl_member_check_cis_loaded, jl_array_ptr_ref(cis, i));
+    JL_UNLOCK(&deep_endings_lock);
+}
+
+JL_DLLEXPORT jl_value_t *jl_take_loaded_check_instances(void)
+{
+    JL_LOCK(&deep_endings_lock);
+    jl_value_t *r = jl_member_check_cis_loaded ? (jl_value_t*)jl_member_check_cis_loaded : jl_nothing;
+    jl_member_check_cis_loaded = NULL;
+    JL_UNLOCK(&deep_endings_lock);
+    return r;
+}
+
+JL_DLLEXPORT jl_value_t *jl_member_check_owner_sym(void)
+{
+    return (jl_value_t*)check_owner();
 }
 
 static void _invalidate_backedges(jl_method_instance_t *replaced_mi, jl_code_instance_t *replaced_ci, size_t max_world, int depth);
@@ -2972,6 +3117,9 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
         // deep-G2 code compiled by facts ended: kept for the library's report (compiler §10.2)
         if (deep_endings_on && is_deep_facts_code(replaced))
             note_deep_ending(jl_deep_ending_kind, jl_deep_ending_cause, replaced);
+        // a member's check instance that ended (traits §5.10): the library judges it again
+        if (check_endings_on && is_check_instance(replaced))
+            note_check_ending(jl_deep_ending_kind, jl_deep_ending_cause, replaced);
         // recurse to all backedges to update their valid range also
         _invalidate_backedges(replaced_mi, replaced, max_world, depth + 1);
         // TODO: should we visit all forward edges now and delete ourself from all of those lists too?
@@ -3673,6 +3821,7 @@ JL_DLLEXPORT void jl_method_table_disable(jl_method_t *method)
     JL_UNLOCK(&world_counter_lock);
     if (!enabled)
         jl_errorf("Method of %s already disabled", jl_symbol_name(method->name));
+    jl_check_ended_callback(); // a member's check the deletion ended (traits §5.10)
 }
 
 jl_typemap_entry_t *jl_method_table_add(jl_methtable_t *mt, jl_method_t *method, jl_tupletype_t *simpletype)

@@ -89,6 +89,10 @@ function scan_new_code!(internal_methods::Vector{Any}, workspace::VerifyMethodWo
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
         # validity.
         @ccall jl_promote_ci_to_current(codeinst::Any, validation_world::UInt)::Cvoid
+        # a member's check instance that failed validation (traits §5.10): the library judges the call again
+        if codeinst.owner === :member_check && codeinst.max_world != typemax(UInt)
+            @ccall jl_note_check_ending(:validation::Any, nothing::Any, codeinst::Any)::Cvoid
+        end
     end
 end
 

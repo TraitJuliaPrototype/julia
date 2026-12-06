@@ -1575,6 +1575,7 @@ static jl_method_t *method_def(jl_svec_t *argdata, jl_methtable_t *mt, jl_code_i
     jl_call_definition_hook(m, 0);
     jl_method_table_insert(mt, m, NULL);
     jl_call_definition_hook(m, 1);
+    jl_check_ended_callback(); // a member's check the definition ended (traits §5.10)
     if (jl_newmeth_tracer)
         jl_call_tracer(jl_newmeth_tracer, (jl_value_t*)m);
     JL_GC_POP();

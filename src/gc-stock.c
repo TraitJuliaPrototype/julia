@@ -2922,6 +2922,10 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_try_claim_and_push(mq, jl_member_pending, NULL);
     gc_try_claim_and_push(mq, jl_member_failed_users, NULL);
     gc_try_claim_and_push(mq, jl_member_check_tasks, NULL);
+    gc_try_claim_and_push(mq, jl_check_endings, NULL);              // a member's check instances (gf.c)
+    gc_try_claim_and_push(mq, jl_check_ended_hook, NULL);
+    gc_try_claim_and_push(mq, jl_member_check_cis_here, NULL);
+    gc_try_claim_and_push(mq, jl_member_check_cis_loaded, NULL);
     gc_try_claim_and_push(mq, jl_fully_typed_hook, NULL); // fully typed mode's hook (gf.c)
     gc_heap_snapshot_record_gc_roots(jl_member_hook, "member_hook");
     gc_try_claim_and_push(mq, jl_method_definition_hook, NULL); // the library's hooks (gf.c)

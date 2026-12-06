@@ -3509,6 +3509,17 @@ JL_DLLEXPORT void jl_create_system_image(void **_native_data, jl_array_t *workli
                 jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)en);
             }
         }
+        // the member check instances made while the image was built (compiler §9), as a pair whose home is the
+        // owner `:member_check`, before the pair of the passed checks
+        {
+            jl_array_t *cis = jl_member_check_cis_to_write();
+            JL_GC_PUSH1(&cis);
+            if (jl_array_nrows(cis) > 0) {
+                jl_array_ptr_1d_push(ext_memberships, jl_member_check_owner_sym());
+                jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)cis);
+            }
+            JL_GC_POP();
+        }
         // and the member checks that passed while the image was built (lowering §11), after a pair
         // whose home is `nothing`: [..., nothing, [member type, set, ...]]
         {
@@ -4529,6 +4540,15 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
                     JL_GC_PUSH1(&checks);
                     jl_array_del_end(ext_memberships, 2);
                     jl_member_checks_activated(checks);
+                    JL_GC_POP();
+                }
+                // the check instances the image keeps (compiler §9): the pair before it, its home `:member_check`
+                nm = jl_array_nrows(ext_memberships);
+                if (nm >= 2 && jl_array_ptr_ref(ext_memberships, nm - 2) == jl_member_check_owner_sym()) {
+                    jl_array_t *cis = (jl_array_t*)jl_array_ptr_ref(ext_memberships, nm - 1);
+                    JL_GC_PUSH1(&cis);
+                    jl_array_del_end(ext_memberships, 2);
+                    jl_member_check_cis_brought(cis);
                     JL_GC_POP();
                 }
             }
