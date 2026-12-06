@@ -406,6 +406,54 @@ function fully_typed_fault(interp::AbstractInterpreter, mi::MethodInstance, effe
     return 0
 end
 
+# A call that stays a dynamic call in the optimized code, on a path that returns (compiler §2.7): it is left to
+# dispatch when it runs, whatever inference resolved (a covering match at a signature that is no dispatch tuple runs
+# its specialization at the values' types, as Julia's optimizer decides). The effect `nodyncall` says so to the code's
+# callers, of either policy, as it does for a match that does not cover the call. An operation's call on a value known
+# only by its trait is no such call (traits §7.9), and a call on a path that only raises is not counted.
+const _DYNCALL_BUILTINS = (Core._apply_iterate, Core.invoke, Core._call_latest, Core.invoke_in_world)
+function note_dynamic_calls!(ir::IRCode, result::InferenceResult)
+    is_nodyncall(result.ipo_effects) || return nothing
+    blocks = ir.cfg.blocks
+    n = length(blocks)
+    normal = falses(n)
+    work = Int[]
+    for b in 1:n
+        term = ir[SSAValue(last(blocks[b].stmts))][:stmt]
+        if term isa ReturnNode && isdefined(term, :val)
+            normal[b] = true
+            push!(work, b)
+        end
+    end
+    while !isempty(work)
+        b = pop!(work)
+        for p in blocks[b].preds
+            (p >= 1 && !normal[p]) || continue
+            normal[p] = true
+            push!(work, p)
+        end
+    end
+    for b in 1:n
+        normal[b] || continue
+        for i in blocks[b].stmts
+            inst = ir[SSAValue(i)]
+            stmt = inst[:stmt]
+            isexpr(stmt, :call) || continue
+            inst[:type] === Bottom && continue
+            info = inst[:info]
+            (info isa DeclaredResultInfo || info isa SplitCallInfo) && continue
+            f = singleton_type(argextype(stmt.args[1], ir))
+            if f isa Builtin
+                any(g -> g === f, _DYNCALL_BUILTINS) || continue
+                f === Core.invoke && info isa InvokeCallInfo && continue
+            end
+            result.ipo_effects = Effects(result.ipo_effects; nodyncall = false)
+            return nothing
+        end
+    end
+    return nothing
+end
+
 "The check at the start of code that fails fully typed mode: `jl_not_fully_typed(svec(mi, level, warned, kind, rt))`."
 function insert_fully_typed_check!(ir::IRCode, interp::AbstractInterpreter, mi::MethodInstance, result::InferenceResult)
     kind = fully_typed_fault(interp, mi, result.ipo_effects, result.result)

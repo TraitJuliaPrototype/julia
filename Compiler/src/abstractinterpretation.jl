@@ -1098,7 +1098,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     𝕃ₚ, 𝕃ᵢ = ipo_lattice(interp), typeinf_lattice(interp)
     ⊑ₚ, ⊔ₚ, ⊔ᵢ  = partialorder(𝕃ₚ), join(𝕃ₚ), join(𝕃ᵢ)
     argtypes = arginfo.argtypes
-    if si.saw_latestworld
+    # (in a closed build the latest world is the build's: a call after `:latestworld` is any call, compiler §7.6)
+    if si.saw_latestworld && !closed_build(interp)
         add_remark!(interp, sv, "Cannot infer call, because we previously saw :latestworld")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
@@ -3908,6 +3909,11 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     # the definition-time check (compiler §6.7): the library's hook records the call; no other
     # interpreter reaches this, and the test folds for each of them
     isa(interp, DefinitionCheckInterpreter) && Core.invokelatest(interp.hook, interp, f, argtypes, sv)
+    # a closed build (compiler §7.6): nothing is defined after it, so the latest world is the build's and
+    # `invokelatest(f, args…)` is the call `f(args…)`; the inliner makes the statement that call
+    if f === Core.invokelatest && la >= 2 && closed_build(interp)
+        return abstract_call(interp, ArgInfo(fargs === nothing ? nothing : fargs[2:end], argtypes[2:end]), si, sv)
+    end
     𝕃ᵢ = typeinf_lattice(interp)
     if isa(f, Builtin)
         if f === _apply_iterate

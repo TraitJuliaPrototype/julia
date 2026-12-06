@@ -1483,6 +1483,13 @@ function process_simple!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, flag
         end
     end
 
+    # a closed build's `invokelatest(f, args…)` is the call `f(args…)` (compiler §7.6), as inference took it
+    if sig.f === Core.invokelatest && length(stmt.args) >= 2 && closed_build(state.interp) &&
+       !(inst[:info] isa NoCallInfo)
+        popfirst!(stmt.args)
+        sig = call_sig(ir, stmt)
+        sig === nothing && return nothing
+    end
     if is_builtin(optimizer_lattice(state.interp), sig)
         let f = sig.f
             if (f !== Core.invoke &&
