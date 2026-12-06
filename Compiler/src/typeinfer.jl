@@ -2235,14 +2235,30 @@ at, with its members of that type; `rounds` the number of rounds. The session's 
 check's code has an owner of its own, a fresh object. `overlay` holds the methods the build replaces
 in Base: the check infers and verifies with them laid over the session's.
 """
-function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing)
-    owner = ClosedCheck(overlay)
+function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
+                      keep::Union{Nothing,ClosedCheck} = nothing)
+    # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
+    # any code is, by the definitions after it, and the code that read the program's members is inferred again
+    owner = keep === nothing ? ClosedCheck(overlay) : keep
     inf_params = InferenceParams(; force_enable_inference = true)
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     codeinfos = []
     try
         empty!(CLOSED_OPERATION_INSTANCES)
         closed_used_reset!()
+        if keep !== nothing
+            # the code that met an operation's call or a split, with its callers (through their backedges): the
+            # members it read are the program's, counted again in this call
+            for mi in owner.opinsts
+                isdefined(mi, :cache) || continue
+                ci = mi.cache
+                while true
+                    ci.owner === owner && closed_end_code!(ci, world)
+                    isdefined(ci, :next) || break
+                    ci = ci.next
+                end
+            end
+        end
         rounds = 0
         while true
             empty!(CLOSED_CANDIDATE_COUNTS)
@@ -2253,6 +2269,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             append!(workqueue, mis)
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
+            keep === nothing || union!(owner.opinsts, CLOSED_OPERATION_INSTANCES)
             closed_note_used!(codeinfos)
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
@@ -2277,9 +2294,11 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         errors, parents = Core._call_in_world(_verify_trim_world_age[], TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         return errors, parents, members, rounds + 1
     finally
-        # the check's code ends with the check
-        for item in codeinfos
-            item isa CodeInstance && item.owner === owner && closed_end_code!(item, world)
+        # the check's code ends with the check, unless it is kept
+        if keep === nothing
+            for item in codeinfos
+                item isa CodeInstance && item.owner === owner && closed_end_code!(item, world)
+            end
         end
         empty!(CLOSED_OPERATION_INSTANCES)
         closed_used_reset!()

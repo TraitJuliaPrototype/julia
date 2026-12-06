@@ -412,7 +412,11 @@ the methods the build replaces in Base, as an overlay method table, or `nothing`
 """
 mutable struct ClosedCheck
     overlay::Union{Nothing,MethodTable}
+    # a check kept between calls (`closed_check(...; keep)`): the instances whose inference met an operation's call
+    # or a split, so read the program's members; inferred again at each call (open issue 258)
+    opinsts::IdSet{MethodInstance}
 end
+ClosedCheck(@nospecialize(overlay)) = ClosedCheck(overlay, IdSet{MethodInstance}())
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();
