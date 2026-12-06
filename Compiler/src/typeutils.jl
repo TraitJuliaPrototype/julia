@@ -64,8 +64,8 @@ function negative_fold_blocked(@nospecialize(a), @nospecialize(b))::Bool
     return ccall(:jl_could_join, Cint, (Any, Any), a, b) != 0 ||
            ccall(:jl_could_join, Cint, (Any, Any), b, a) != 0
 end
-# A final negative folds (compiler §4.8): the pair is a concrete type and a set closed after load whose
-# declarers have finished loading. The frame records the pair's final cell, whose opening invalidates
+# A final negative folds (compiler §4.8): the pair is a concrete type and a set (or an abstract type whose
+# intersection with the set is unmet). The frame records the pair's final cell, whose opening invalidates
 # the code. Without a frame to record it in, the negative stays blocked.
 function negative_fold_blocked(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})::Bool
     negative_fold_blocked(a, b) || return false

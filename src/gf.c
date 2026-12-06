@@ -415,16 +415,42 @@ static int mi_policy_uncached(jl_method_instance_t *mi) JL_NOTSAFEPOINT
     return jl_compile_by_facts_all() ? JL_POLICY_FACTS : JL_POLICY_PLAIN;
 }
 // The same, cached in the method instance's flags at its first use: dispatch asks it at every call.
-// A module's option set after one of its methods was first called does not change that method's
-// policy (C-49).
+// The module is marked, so that a later change of its option clears the caches (jl_module_policy_changed).
 STATIC_INLINE int mi_policy(jl_method_instance_t *mi) JL_NOTSAFEPOINT
 {
     uint8_t c = (jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_POLICY_MASK) >> MI_FLAG_POLICY_SHIFT;
     if (__likely(c != 0))
         return c - 1;
     int p = mi_policy_uncached(mi);
+    if (jl_is_method(mi->def.value))
+        jl_atomic_store_relaxed(&((jl_method_t*)mi->def.value)->module->policy_read, 1);
     jl_atomic_fetch_or_relaxed(&mi->flags, (uint8_t)((p + 1) << MI_FLAG_POLICY_SHIFT));
     return p;
+}
+
+// A module's option changed (compiler §2.1): the policies cached on its methods' instances are cleared, so the
+// next call reads the new one
+static int clear_policy_visitor(jl_typemap_entry_t *def, void *closure)
+{
+    jl_method_t *method = def->func.method;
+    if (method->module != (jl_module_t*)closure)
+        return 1;
+    jl_value_t *specializations = jl_atomic_load_relaxed(&method->specializations);
+    if (jl_is_svec(specializations)) {
+        for (size_t i = 0; i < jl_svec_len(specializations); i++) {
+            jl_value_t *mi = jl_svecref(specializations, i);
+            if (mi != jl_nothing)
+                jl_atomic_fetch_and_relaxed(&((jl_method_instance_t*)mi)->flags, (uint8_t)~MI_FLAG_POLICY_MASK);
+        }
+    }
+    else if (specializations != NULL && jl_is_method_instance(specializations)) {
+        jl_atomic_fetch_and_relaxed(&((jl_method_instance_t*)specializations)->flags, (uint8_t)~MI_FLAG_POLICY_MASK);
+    }
+    return 1;
+}
+void jl_module_policy_changed(jl_module_t *m)
+{
+    jl_typemap_visitor(jl_atomic_load_relaxed(&jl_method_table->defs), clear_policy_visitor, (void*)m);
 }
 // Whether the code of `mi` reached with `reach` is compiled by facts (compiler §2.3): its own
 // policy, or for a method that takes the policy of the code reaching it, that code's; the runtime's
@@ -8411,8 +8437,8 @@ typedef struct {
 //  * -1: too many matches for lim, other outputs are undefined
 //  *  0: the child(ren) have been added to the output
 //  * 1+: the children are part of this SCC (up to this depth)
-// A match met only as an intersection that no type of the query's world is in, at a final pair (a set
-// closed after load, compiler §4.8, §5.4): no value reaches it, and none will without a membership that
+// A match met only as an intersection that no type of the query's world is in, at a final pair (compiler
+// §4.8, §5.4): no value reaches it, and none will without a membership that
 // opens the pair's cell. It is dropped whatever its specificity, before the matches are sorted and
 // their ambiguity computed, and the pair's final cells go to `cells_out`, so a caller that relies on the
 // drop records them. At an open set nothing is dropped: a later membership may meet the intersection.

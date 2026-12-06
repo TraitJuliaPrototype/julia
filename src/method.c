@@ -1860,6 +1860,9 @@ int nroots_with_key(jl_method_t *m, uint64_t key)
     return nwithkey;
 }
 
+extern JL_DLLEXPORT _Atomic(int) jl_lineno;
+extern JL_DLLEXPORT _Atomic(const char *) jl_filename;
+
 // A membership's method (W-141): `implements(::Type{X}, ::Type{S})` with the signature `sig`, in the
 // declarer's module, not yet in the table. Its body is the template's (`Core._implements_body`).
 jl_method_t *jl_new_membership_method(jl_module_t *module, jl_value_t *sig)
@@ -1888,8 +1891,11 @@ jl_method_t *jl_new_membership_method(jl_module_t *module, jl_value_t *sig)
     m->name = jl_symbol("implements");
     m->isva = 0;
     m->nargs = 3;
-    m->file = tm->file;
-    m->line = tm->line;
+    // the declaration's file and line (compiler §7.2): the toplevel statement being evaluated, which orders the
+    // set's candidates and shows where the membership was declared
+    const char *fn = jl_atomic_load_relaxed(&jl_filename);
+    m->file = fn != NULL ? jl_symbol(fn) : tm->file;
+    m->line = fn != NULL ? jl_atomic_load_relaxed(&jl_lineno) : tm->line;
     jl_method_set_source(m, src);
     JL_GC_POP();
     return m;

@@ -471,6 +471,12 @@ function add_entrypoint(types::Type)
     return true
 end
 
+# Add a method instance as an entrypoint: the specialization itself.
+function add_entrypoint(mi::MethodInstance)
+    mi in _entrypoint_mis || push!(_entrypoint_mis, mi)
+    return true
+end
+
 # This corresponds to jl_add_ccallable_entrypoints
 function add_ccallable_entrypoints!()
     # Collect all methods with ccallable annotations

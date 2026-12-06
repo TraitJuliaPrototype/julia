@@ -525,11 +525,21 @@ end
 
 """
     Base.Experimental.entrypoint(f, argtypes::Tuple)
+    Base.Experimental.entrypoint(mi::Core.MethodInstance)
 
-Mark a method for inclusion when the `--trim` option is specified.
+Mark a method for inclusion when the `--trim` option is specified. A `MethodInstance` names the
+specialization itself, where it is not the one its signature would name (an instance compiled at a
+signature of its own).
 """
 function entrypoint(@nospecialize(f), @nospecialize(argtypes::Tuple))
     entrypoint(Tuple{Core.Typeof(f), argtypes...})
+end
+
+function entrypoint(mi::Core.MethodInstance)
+    if ccall(:jl_generating_output, Cint, ()) != 0
+        Base.Compiler.add_entrypoint(mi)
+    end
+    nothing
 end
 
 function entrypoint(@nospecialize(argt::Type))

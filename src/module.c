@@ -523,8 +523,8 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent)
     m->max_methods = -1;
     // a submodule takes its parent's policy and options (compiler §2.1)
     m->facts = parent != NULL && parent != m ? parent->facts : 0;
+    jl_atomic_store_relaxed(&m->policy_read, 0);
     m->trait_options = parent != NULL && parent != m ? parent->trait_options : 0;
-    m->loaded = 0;
     m->file = jl_empty_sym;
     m->line = 0;
     m->hash = parent == NULL ? bitmix(name->hash, jl_module_type->hash) :
@@ -730,9 +730,16 @@ JL_DLLEXPORT int jl_get_module_infer(jl_module_t *m)
 }
 
 // The facts policy (compiler §2.1): 0 plain, 1 facts, 2 never by facts (the compiler's own modules).
+// A change of the option after a method of the module ran clears the policies cached on its methods' instances:
+// code compiled from then follows the new option; code compiled before keeps its own, as Julia's other compiler
+// options do.
+void jl_module_policy_changed(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_facts(jl_module_t *self, int value)
 {
+    int8_t old = self->facts;
     self->facts = value == 2 ? 2 : value != 0;
+    if (self->facts != old && jl_atomic_load_relaxed(&self->policy_read))
+        jl_module_policy_changed(self);
 }
 // the compiler's own modules: never compiled by facts (callable before Base's C types exist)
 JL_DLLEXPORT void jl_set_module_facts_never(jl_module_t *self)

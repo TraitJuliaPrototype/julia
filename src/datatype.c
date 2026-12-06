@@ -82,7 +82,7 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     jl_atomic_store_relaxed(&tn->linearcache, jl_emptysvec);
     tn->names = NULL;
     tn->hash = bitmix(bitmix(module ? module->build_id.lo : 0, name->hash), 0xa1ada1da);
-    tn->closed_after_load = 0;
+    tn->_unused2 = 0;
     tn->open_set = 0;
     tn->erases = 0;
     tn->_unused = 0;
@@ -208,37 +208,86 @@ static jl_value_t *publish_entry(jl_typename_t *tn, jl_typename_t *setname, jl_v
 
 // The candidates of each set (compiler §7.2): its concrete members in declaration order, a set's
 // TypeName to a Vector{Any} of types. A list is replaced, never mutated, on each registration.
-// Whether any set is closed after load: until one is, no negative is final, and Base's build skips its
-// walk for code that relied on one (base/sysimg.jl)
-static _Atomic(int) any_closed_after_load = 0;
-JL_DLLEXPORT int jl_any_closed_after_load(void) JL_NOTSAFEPOINT
-{
-    return jl_atomic_load_relaxed(&any_closed_after_load);
-}
 
 jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED = NULL;
 static jl_mutex_t candidates_lock;
 
-static void register_candidate(jl_typename_t *set, jl_value_t *T)
+// The order of a set's candidates (compiler §7.2): by their declarers' packages, by name, and within a package
+// in the order of declaration, so that no load order changes it. A candidate whose entry names no module goes after
+// the others; ties keep the order of registration.
+static jl_module_t *candidate_package(jl_value_t *declarer) JL_NOTSAFEPOINT
 {
-    jl_array_t *nw = NULL;
-    JL_GC_PUSH1(&nw);
-    JL_LOCK(&candidates_lock);
-    if (jl_set_candidates == NULL)
-        jl_set_candidates = jl_alloc_memory_any(16);
-    jl_array_t *old = (jl_array_t*)jl_eqtable_get(jl_set_candidates, (jl_value_t*)set, NULL);
-    size_t n = old ? jl_array_nrows(old) : 0;
-    int seen = 0;
-    for (size_t i = 0; i < n && !seen; i++)
-        seen = jl_array_ptr_ref(old, i) == T;
-    if (!seen) {
-        nw = jl_alloc_vec_any(n + 1);
-        for (size_t i = 0; i < n; i++)
-            jl_array_ptr_set(nw, i, jl_array_ptr_ref(old, i));
-        jl_array_ptr_set(nw, n, T);
-        jl_set_candidates = jl_eqtable_put(jl_set_candidates, (jl_value_t*)set, (jl_value_t*)nw, NULL);
+    if (declarer == NULL || !jl_is_module(declarer))
+        return NULL;
+    jl_module_t *m = (jl_module_t*)declarer;
+    while (m->parent != NULL && m->parent != m)
+        m = m->parent;
+    return m;
+}
+static int candidate_before(jl_value_t *da, jl_value_t *db) JL_NOTSAFEPOINT
+{
+    jl_module_t *a = candidate_package(da), *b = candidate_package(db);
+    if (a == NULL || b == NULL)
+        return a != NULL && b == NULL;
+    return strcmp(jl_symbol_name(a->name), jl_symbol_name(b->name)) < 0;
+}
+
+// the declarer of the entry in force that makes the concrete type T a member of `set`, on T's chain
+static jl_value_t *candidate_declarer(jl_typename_t *set, jl_value_t *T)
+{
+    if (!jl_is_datatype(T))
+        return NULL;
+    for (jl_datatype_t *d = (jl_datatype_t*)T; d != NULL && d != jl_any_type; d = d->super) {
+        jl_svec_t *list = jl_typename_memberships(d->name);
+        for (size_t i = 0; i < jl_svec_len(list); i++) {
+            jl_membership_t *en = (jl_membership_t*)jl_svecref(list, i);
+            if (en->set == set && jl_atomic_load_relaxed(&en->max_world) == ~(uint64_t)0 &&
+                (en->member == T || jl_subtype(T, en->member)))
+                return en->declarer;
+        }
     }
-    JL_UNLOCK(&candidates_lock);
+    return NULL;
+}
+
+// `declarer` is the entry's, or NULL to find it on T's chain (a pattern's member at its first use)
+static void register_candidate(jl_typename_t *set, jl_value_t *T, jl_value_t *declarer)
+{
+    jl_array_t *old = NULL, *nw = NULL;
+    JL_GC_PUSH3(&old, &nw, &declarer);
+    if (declarer == NULL)
+        declarer = candidate_declarer(set, T);
+    for (;;) {
+        JL_LOCK(&candidates_lock);
+        if (jl_set_candidates == NULL)
+            jl_set_candidates = jl_alloc_memory_any(16);
+        old = (jl_array_t*)jl_eqtable_get(jl_set_candidates, (jl_value_t*)set, NULL);
+        JL_UNLOCK(&candidates_lock);
+        size_t n = old ? jl_array_nrows(old) : 0;
+        int seen = 0;
+        for (size_t i = 0; i < n && !seen; i++)
+            seen = jl_array_ptr_ref(old, i) == T;
+        if (seen)
+            break;
+        // after every candidate that is not after T: the lookups run outside the lock
+        size_t at = n;
+        while (at > 0 && candidate_before(declarer, candidate_declarer(set, jl_array_ptr_ref(old, at - 1))))
+            at--;
+        nw = jl_alloc_vec_any(n + 1);
+        for (size_t i = 0, j = 0; i <= n; i++) {
+            if (i == at)
+                jl_array_ptr_set(nw, i, T);
+            else
+                jl_array_ptr_set(nw, i, jl_array_ptr_ref(old, j++));
+        }
+        JL_LOCK(&candidates_lock);
+        jl_array_t *cur = (jl_array_t*)jl_eqtable_get(jl_set_candidates, (jl_value_t*)set, NULL);
+        int same = cur == old;
+        if (same)
+            jl_set_candidates = jl_eqtable_put(jl_set_candidates, (jl_value_t*)set, (jl_value_t*)nw, NULL);
+        JL_UNLOCK(&candidates_lock);
+        if (same)
+            break;
+    }
     JL_GC_POP();
 }
 
@@ -382,10 +431,10 @@ JL_DLLEXPORT void jl_register_candidate(jl_value_t *set, jl_value_t *T)
     if (has_contract(set))
         jl_errorf("the candidates of %s are its contract's", jl_symbol_name(((jl_datatype_t*)uw)->name->name));
     if (jl_is_datatype(uw) && ((jl_datatype_t*)uw)->name->open_set && jl_is_concrete_type(T))
-        register_candidate(((jl_datatype_t*)uw)->name, T);
+        register_candidate(((jl_datatype_t*)uw)->name, T, NULL);
 }
 
-// the set's candidates now, in declaration order (a list never mutated; empty where none)
+// the set's candidates now, by declarer's package and declaration (a list never mutated; empty where none)
 // Whether a set's members can be listed (compiler §7.6): an open set whose every entry in force names
 // a concrete type. A pattern's members, an abstract type's and a subset's join the candidates at their
 // first use, which a closed build cannot wait for.
@@ -578,52 +627,6 @@ JL_DLLEXPORT jl_value_t *jl_membership_final_cell(jl_value_t *member, jl_value_t
     return membership_absence(member, set);
 }
 
-// A module is loaded once its package has finished loading (compiler §4.8): it, or a module it is
-// nested in, carries the bit Base's loader sets after the package's `__init__`. Main never does.
-static int module_loaded(jl_module_t *m) JL_NOTSAFEPOINT
-{
-    while (m != NULL) {
-        if (m->loaded)
-            return 1;
-        if (m->parent == m)
-            return 0;
-        m = m->parent;
-    }
-    return 0;
-}
-JL_DLLEXPORT void jl_module_set_loaded(jl_module_t *m)
-{
-    m->loaded = 1;
-}
-JL_DLLEXPORT int jl_module_is_loaded(jl_module_t *m)
-{
-    return module_loaded(m);
-}
-
-// whether every TypeName in `t` belongs to a loaded module: the type's declarers (compiler §4.8)
-static int type_declarers_loaded(jl_value_t *t, int depth)
-{
-    if (depth > 8)
-        return 0;
-    if (jl_is_datatype(t)) {
-        jl_datatype_t *dt = (jl_datatype_t*)t;
-        if (!module_loaded(dt->name->module))
-            return 0;
-        for (size_t i = 0; i < jl_nparams(dt); i++) {
-            jl_value_t *p = jl_tparam(dt, i);
-            if ((jl_is_datatype(p) || jl_is_uniontype(p) || jl_is_unionall(p)) && !type_declarers_loaded(p, depth + 1))
-                return 0;
-        }
-        return 1;
-    }
-    if (jl_is_uniontype(t))
-        return type_declarers_loaded(((jl_uniontype_t*)t)->a, depth + 1) &&
-               type_declarers_loaded(((jl_uniontype_t*)t)->b, depth + 1);
-    if (jl_is_unionall(t))
-        return type_declarers_loaded(((jl_unionall_t*)t)->body, depth + 1);
-    return 1; // a value parameter
-}
-
 // Whether a type on `S`'s chain holds a pattern's entry whose variable is bounded by a type in which an open set
 // occurs (`Compiled{Z} where Z <: X`, the library's entries for the kept forms): `S` is in that pattern's set where
 // its parameter is under the bound, which a membership of the parameter changes (compiler §4.8, §6.9).
@@ -643,16 +646,16 @@ int jl_chain_has_set_bounded_pattern(jl_datatype_t *S)
     return 0;
 }
 
-// Is "S is not a member of X" final (compiler §4.8)? X is a set closed after load, S a concrete type
-// that is not a member of X in the query world, and the declarers have finished loading: X's module and
-// the module of every TypeName in S. Code that relies on it records the pair's final cell.
+// Is "S is not a member of X" relied on (compiler §4.8)? X is a set, S a concrete type (or an abstract type
+// whose intersection with X is unmet) that is not a member of X in the query world. Code that relies on it
+// records the pair's final cell, which a later membership of the pair opens.
 JL_DLLEXPORT int jl_membership_final(jl_value_t *S, jl_value_t *X)
 {
     jl_value_t *xu = jl_unwrap_unionall(X);
     if (!jl_is_datatype(xu) || jl_is_all_type(xu))
         return 0;
     jl_typename_t *xn = ((jl_datatype_t*)xu)->name;
-    if (!xn->open_set || !xn->closed_after_load)
+    if (!xn->open_set)
         return 0;
     if (abstract_member(S)) {
         // an abstract type (open issue 169): no subtype of it is in X while their intersection has no
@@ -675,8 +678,7 @@ JL_DLLEXPORT int jl_membership_final(jl_value_t *S, jl_value_t *X)
 }
 
 // The final cells of a negative `a` vs `b` that the compiler would fold (compiler §4.8): `nothing`
-// unless each direction in which one could join the other is a final pair of a concrete type and a set
-// closed after load.
+// unless each direction in which one could join the other is a pair relied on (jl_membership_final).
 JL_DLLEXPORT jl_value_t *jl_membership_final_cells(jl_value_t *a, jl_value_t *b)
 {
     int join_ab = jl_could_join(a, b), join_ba = jl_could_join(b, a);
@@ -794,7 +796,7 @@ void jl_activate_memberships(jl_array_t *list, size_t world)
     for (size_t i = 0; i + 1 < n; i += 2) {
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) == ~(uint64_t)0 && jl_is_concrete_type(en->member))
-            register_candidate(en->set, en->member);
+            register_candidate(en->set, en->member, en->declarer);
     }
     JL_GC_POP();
 }
@@ -1011,7 +1013,7 @@ static jl_value_t *final_pair_component(jl_value_t *c JL_PROPAGATES_ROOT)
 
 // The final cells on which a method match's signature `spec` is unreachable (compiler §4.8; open issue
 // 169): `nothing` unless it has an argument no type of the world is in and each such argument is an
-// intersection of two components whose negative is final, `All{S, X}` with X a set closed after load.
+// intersection of two components whose negative is final, `All{S, X}` with X a set.
 JL_DLLEXPORT jl_value_t *jl_unmet_final_cells(jl_value_t *spec)
 {
     jl_value_t *ti = jl_unwrap_unionall(spec);
@@ -1408,7 +1410,7 @@ JL_DLLEXPORT jl_value_t *jl_declare_membership(jl_value_t *member, jl_value_t *s
         }
     }
     if (jl_is_concrete_type(member))
-        register_candidate(setname, member);
+        register_candidate(setname, member, ((jl_membership_t*)entry)->declarer);
     // an argument, rooted by the caller: the analyzer moves its root to the svec register_candidate
     // stores it in, and releases it with that frame
     JL_GC_PROMISE_ROOTED(member);
@@ -1528,10 +1530,6 @@ JL_DLLEXPORT void jl_set_open_set(jl_value_t *T)
         jl_errorf("%s is published already: a set is open from its declaration", jl_symbol_name(tn->name));
     tn->open_set = 1;
     dt->has_open_set = 1;
-    // every set is closed after load (compiler §4.8; W-140, stage 1): a non-membership is final once
-    // the pair's declarers have loaded, and a membership declared later invalidates as a method does
-    tn->closed_after_load = 1;
-    jl_atomic_store_relaxed(&any_closed_after_load, 1);
     jl_svec_t *cache = jl_atomic_load_relaxed(&tn->cache);
     for (size_t i = 0; i < jl_svec_len(cache); i++) {
         jl_value_t *t = jl_svecref(cache, i);
@@ -1635,20 +1633,6 @@ JL_DLLEXPORT int jl_set_erases(jl_value_t *T)
     return jl_is_datatype(uw) && ((jl_datatype_t*)uw)->name->erases;
 }
 
-// A set closed after load (compiler §4.8; traits §3.4), written by the library at the declaration.
-JL_DLLEXPORT void jl_set_closed_after_load(jl_value_t *T)
-{
-    jl_value_t *uw = jl_unwrap_unionall(T);
-    if (!jl_is_datatype(uw) || !((jl_datatype_t*)uw)->name->open_set)
-        jl_error("only a set is closed after load");
-    ((jl_datatype_t*)uw)->name->closed_after_load = 1;
-    jl_atomic_store_relaxed(&any_closed_after_load, 1);
-}
-JL_DLLEXPORT int jl_is_closed_after_load(jl_value_t *T)
-{
-    jl_value_t *uw = jl_unwrap_unionall(T);
-    return jl_is_datatype(uw) && ((jl_datatype_t*)uw)->name->open_set && ((jl_datatype_t*)uw)->name->closed_after_load;
-}
 
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T)
 {

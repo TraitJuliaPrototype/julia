@@ -1266,6 +1266,7 @@ static void jl_write_module(jl_serializer_state *s, uintptr_t item, jl_module_t 
     // After reload, everything that has happened in this process happened semantically at
     // (for .incremental) or before jl_require_world, so reset this flag.
     jl_atomic_store_relaxed(&newm->export_set_changed_since_require_world, 0);
+    jl_atomic_store_relaxed(&newm->policy_read, 0); // an image keeps no cached policy (compiler §2.1)
 
     // write out the usings list
     memset(&newm->usings._space, 0, sizeof(newm->usings._space));
