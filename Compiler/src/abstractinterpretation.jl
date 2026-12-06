@@ -708,9 +708,9 @@ end
 function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(interp = nothing), @nospecialize(sv = nothing))
     R = widenconst(rt)
     (R isa Type && P isa Type && R !== Union{} && !has_free_typevars(P)) || return nothing
-    # a check kept between calls replays the note while the instance's code holds (open issue 258)
+    # a check kept between calls replays the note while the code that holds it holds (open issue 258)
     if interp isa NativeInterpreter && interp.closed isa ClosedCheck && sv isa AbsIntState
-        mi = frame_instance(sv)
+        mi = frame_instance(closed_holding_frame(sv))
         if mi isa MethodInstance
             v = get!(() -> Any[], (interp.closed::ClosedCheck).results, mi)
             push!(v, R, P)
@@ -992,10 +992,29 @@ end
 # at a set are noted here, and inferred again when the build compiles, with every member
 # (`closed_build_reinfer!`).
 const CLOSED_OPERATION_INSTANCES = IdSet{MethodInstance}()
+# Where the frame's result is not cached (a constant's inference, an IR's), also the nearest caller whose result is:
+# its code holds the result, and a check that keeps its code infers it again only so (`closed_holding_frame`).
 function note_closed_operation!(sv::AbsIntState)
-    mi = frame_instance(sv)
-    mi isa MethodInstance && push!(CLOSED_OPERATION_INSTANCES, mi)
+    frame = sv
+    while true
+        mi = frame_instance(frame)
+        mi isa MethodInstance && push!(CLOSED_OPERATION_INSTANCES, mi)
+        (frame isa InferenceState && is_cached(frame)) && break
+        frame = frame_parent(frame)
+        frame === nothing && break
+    end
     return nothing
+end
+# the frame whose cached code holds what `sv`'s inference found: `sv`, or, where its result is not cached, its nearest
+# caller whose result is
+function closed_holding_frame(sv::AbsIntState)
+    frame = sv
+    while !(frame isa InferenceState && is_cached(frame))
+        parent = frame_parent(frame)
+        parent === nothing && return frame
+        frame = parent
+    end
+    return frame
 end
 # Ends a code instance of a closed build in the build's world, as `jl_invalidate_code_instance` does; also
 # one whose worlds end at a world later than the build's (a world opened while the build compiled, where

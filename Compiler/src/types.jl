@@ -412,8 +412,9 @@ the methods the build replaces in Base, as an overlay method table, or `nothing`
 """
 mutable struct ClosedCheck
     overlay::Union{Nothing,MethodTable}
-    # a check kept between calls (`closed_check(...; keep)`): the instances whose inference met an operation's call
-    # or a split, so read the program's members; inferred again at each call (open issue 258)
+    # the instances whose inference met an operation's call or a split, so read the program's members (where the
+    # frame's result is not cached, its nearest caller's whose result is): inferred again at each further round,
+    # and, in a check kept between calls (`closed_check(...; keep)`), at each call (open issue 258)
     opinsts::IdSet{MethodInstance}
     # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
     # replayed while its code holds; and the members each split was inferred with, by set type

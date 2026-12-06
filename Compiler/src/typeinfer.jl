@@ -2286,17 +2286,18 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             append!(workqueue, mis)
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
-            keep === nothing || union!(owner.opinsts, CLOSED_OPERATION_INSTANCES)
+            union!(owner.opinsts, CLOSED_OPERATION_INSTANCES)
             closed_note_used!(codeinfos)
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
             ccall(:jl_member_queue_drain, Cint, ())
-            # in a kept check's first round, members that differ from its splits' (an edit): every instance that read
-            # them is inferred again
+            # in a kept check's first round, members that differ from its splits' (an edit)
             changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
-            changed && union!(CLOSED_OPERATION_INSTANCES, owner.opinsts)
             (rounds < 16 && (changed || closed_candidates_grew())) || closed_no_member_round(rounds) || break
             rounds += 1
+            # the check's code holds from round to round (its trees are kept): every instance whose inference read the
+            # members, in this round or an earlier one, is inferred again, with its callers
+            union!(CLOSED_OPERATION_INSTANCES, owner.opinsts)
             if keep !== nothing
                 for mi in CLOSED_OPERATION_INSTANCES
                     delete!(owner.results, mi)
