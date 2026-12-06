@@ -415,8 +415,12 @@ mutable struct ClosedCheck
     # a check kept between calls (`closed_check(...; keep)`): the instances whose inference met an operation's call
     # or a split, so read the program's members; inferred again at each call (open issue 258)
     opinsts::IdSet{MethodInstance}
+    # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
+    # replayed while its code holds; and the members each split was inferred with, by set type
+    results::IdDict{MethodInstance,Vector{Any}}
+    counts::IdDict{Any,Int}
 end
-ClosedCheck(@nospecialize(overlay)) = ClosedCheck(overlay, IdSet{MethodInstance}())
+ClosedCheck(@nospecialize(overlay)) = ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}())
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();

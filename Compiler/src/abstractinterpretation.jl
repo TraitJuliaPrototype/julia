@@ -580,12 +580,12 @@ end
 # the number of members each closed split was inferred with, by the set type it splits at: where a later
 # round adds one, the build infers the noted instances again (`closed_candidates_grew`)
 const CLOSED_CANDIDATE_COUNTS = IdDict{Any,Int}()
-function closed_candidates_grew()
+function closed_candidates_grew(changed::Bool = false)
     grew = false
     for (X, n) in CLOSED_CANDIDATE_COUNTS
         c = closed_candidates(X)
         c === nothing && continue
-        length(c) > n && (grew = true)
+        (changed ? length(c) != n : length(c) > n) && (grew = true)
     end
     return grew
 end
@@ -705,9 +705,17 @@ end
 # results are values forgotten at a place of that type (compiler §7.6). Noted while inferring: the optimizer
 # may inline a lone branch, after which no statement of the code forgets its value (`linfactor(ls, W)`, its
 # result typed `Solvable{Float64}`, the one member's `LU` passed straight to `ldiv!`).
-function closed_note_result!(@nospecialize(rt), @nospecialize(P))
+function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(interp = nothing), @nospecialize(sv = nothing))
     R = widenconst(rt)
     (R isa Type && P isa Type && R !== Union{} && !has_free_typevars(P)) || return nothing
+    # a check kept between calls replays the note while the instance's code holds (open issue 258)
+    if interp isa NativeInterpreter && interp.closed isa ClosedCheck && sv isa AbsIntState
+        mi = frame_instance(sv)
+        if mi isa MethodInstance
+            v = get!(() -> Any[], (interp.closed::ClosedCheck).results, mi)
+            push!(v, R, P)
+        end
+    end
     n = CLOSED_USED_PAIRS[]
     note_used_type!(R, P)
     note_closed_flow!(R, P)
@@ -1142,9 +1150,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # (the declared result in a box: a closure over a type is a closure type of its own per type,
         # compiled in each session for each declared result)
         drtbox = RefValue{Any}(drt)
-        return Future{CallMeta}(call, interp, sv) do call, _, _
+        return Future{CallMeta}(call, interp, sv) do call, interp, sv
             # (a closed build: the branches' results are forgotten at the declared result, a place)
-            closed && closed_note_result!(call.rt, drtbox[])
+            closed && closed_note_result!(call.rt, drtbox[], interp, sv)
             CallMeta(drtbox[], Any, opeffects, SplitCallInfo(call.info, drtbox[], closed))
         end
     end
@@ -4253,11 +4261,11 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
                                     max_union_splitting = MAX_CLOSED_SPLITS,
                                     operation = false, member_split = false)::Future
     Sbox = RefValue{Any}(S)
-    return Future{CallMeta}(call, interp, sv) do call, _, _
+    return Future{CallMeta}(call, interp, sv) do call, interp, sv
         S = Sbox[]
         # (no signature: the join of the branches, nothing to assert)
         S === nothing && return CallMeta(call.rt, Any, Effects(), SplitCallInfo(call.info, Any, true))
-        closed_note_result!(call.rt, S)
+        closed_note_result!(call.rt, S, interp, sv)
         rt = widenconst(call.rt) <: S ? call.rt : S
         CallMeta(rt, Any, Effects(), SplitCallInfo(call.info, S, true))
     end

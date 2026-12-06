@@ -2235,6 +2235,17 @@ at, with its members of that type; `rounds` the number of rounds. The session's 
 check's code has an owner of its own, a fresh object. `overlay` holds the methods the build replaces
 in Base: the check infers and verifies with them laid over the session's.
 """
+# whether `mi` has valid code of the check `owner`
+function closed_holds_code(mi::MethodInstance, owner::ClosedCheck)
+    isdefined(mi, :cache) || return false
+    ci = mi.cache
+    while true
+        ci.owner === owner && ci.max_world == typemax(UInt) && return true
+        isdefined(ci, :next) || return false
+        ci = ci.next
+    end
+end
+
 function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
                       keep::Union{Nothing,ClosedCheck} = nothing)
     # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
@@ -2247,21 +2258,27 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         empty!(CLOSED_OPERATION_INSTANCES)
         closed_used_reset!()
         if keep !== nothing
-            # the code that met an operation's call or a split, with its callers (through their backedges): the
-            # members it read are the program's, counted again in this call
-            for mi in owner.opinsts
-                isdefined(mi, :cache) || continue
-                ci = mi.cache
-                while true
-                    ci.owner === owner && closed_end_code!(ci, world)
-                    isdefined(ci, :next) || break
-                    ci = ci.next
+            # the code that met an operation's call or a split and still holds replays what its inference noted of the
+            # members; the notes of code that ended are dropped (it is inferred again, and notes again)
+            for mi in collect(owner.opinsts)
+                if closed_holds_code(mi, owner)
+                    v = get(owner.results, mi, nothing)
+                    if v !== nothing
+                        for k in 1:2:length(v)-1
+                            note_used_type!(v[k], v[k+1])
+                            note_closed_flow!(v[k], v[k+1])
+                        end
+                    end
+                else
+                    delete!(owner.results, mi)
                 end
             end
         end
         rounds = 0
         while true
             empty!(CLOSED_CANDIDATE_COUNTS)
+            # a kept check's first round compares the members with those its splits were inferred with
+            keep === nothing || rounds > 0 || merge!(CLOSED_CANDIDATE_COUNTS, owner.counts)
             codeinfos = []
             interp = NativeInterpreter(world; inf_params, closed = owner)
             latest_queue = CompilationQueue(; interp)
@@ -2274,8 +2291,17 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
             ccall(:jl_member_queue_drain, Cint, ())
-            (rounds < 16 && closed_candidates_grew()) || closed_no_member_round(rounds) || break
+            # in a kept check's first round, members that differ from its splits' (an edit): every instance that read
+            # them is inferred again
+            changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
+            changed && union!(CLOSED_OPERATION_INSTANCES, owner.opinsts)
+            (rounds < 16 && (changed || closed_candidates_grew())) || closed_no_member_round(rounds) || break
             rounds += 1
+            if keep !== nothing
+                for mi in CLOSED_OPERATION_INSTANCES
+                    delete!(owner.results, mi)
+                end
+            end
             stale = IdSet{Any}()
             closed_build_reinfer!(world, stale, owner)
             closed_invalidate_callers!(codeinfos, stale, world, owner)
@@ -2291,6 +2317,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             end
             push!(members, Pair{Any,Vector{Any}}(X, mx))
         end
+        keep === nothing || merge!(owner.counts, CLOSED_CANDIDATE_COUNTS)
         errors, parents = Core._call_in_world(_verify_trim_world_age[], TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         return errors, parents, members, rounds + 1
     finally
