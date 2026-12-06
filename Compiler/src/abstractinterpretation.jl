@@ -3538,6 +3538,13 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     tienv = ccall(:jl_type_intersection_with_env, Any, (Any, Any), nargtype, method.sig)::SimpleVector
     ti = tienv[1]
     env = tienv[2]::SimpleVector
+    # a member's check (compiler §10.4), as at a call: the invoked method at a set notes its member; a failure leaves
+    # the call to run time, where `invoke` asks the hook, which raises
+    if sv isa InferenceState && interp isa NativeInterpreter &&
+       ccall(:jl_member_note_use, Cint, (Any, Any, Any), ti, method, sv.linfo) != 0
+        add_remark!(interp, sv, "Invoke at a member whose check failed: left to run time")
+        return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+    end
     mresult = abstract_call_method(interp, method, ti, env, false, si, sv)::Future
     match = MethodMatch(ti, env, method, argtype <: method.sig)
     # (the builtin specializes at the values' types: the instance inferred runs where they are concrete)

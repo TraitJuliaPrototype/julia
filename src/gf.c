@@ -7515,6 +7515,7 @@ int jl_member_queue_drain(void)
 // `tt` is the caller's, from arg_type_tuple: a tuple type with a `Type{…}` parameter is not concrete,
 // so Julia's type cache does not hold it and nothing else may. The caller roots it across this call,
 // whose method lookup and hook allocate.
+static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method);
 static void member_hook_at_dispatch(jl_tupletype_t *tt, size_t world)
 {
     size_t n = jl_nparams(tt);
@@ -7527,10 +7528,19 @@ static void member_hook_at_dispatch(jl_tupletype_t *tt, size_t world)
     jl_method_match_t *matc = _gf_invoke_lookup((jl_value_t*)tt, jl_method_table, world, 0, &min_valid, &max_valid);
     if (matc == NULL)
         return;
+    JL_GC_PUSH1(&matc);
+    member_hook_at_method(tt, matc->method);
+    JL_GC_POP();
+}
+
+// the member hook for the call `tt` at `method`, the method dispatch selected or the one `invoke` names
+static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
+{
+    size_t n = jl_nparams(tt);
     jl_value_t **roots;
     JL_GC_PUSHARGS(roots, 4);
-    roots[0] = (jl_value_t*)matc;
-    jl_value_t *sig = jl_unwrap_unionall((jl_value_t*)matc->method->sig);
+    roots[0] = (jl_value_t*)method;
+    jl_value_t *sig = jl_unwrap_unionall((jl_value_t*)method->sig);
     size_t ns = jl_nparams(sig);
     if (jl_has_open_set_in(sig) && ns > 0) {
         for (size_t i = 1; i < n; i++) {
@@ -7949,6 +7959,19 @@ jl_value_t *jl_gf_invoke_by_method_reach(jl_method_t *method, jl_value_t *gf, jl
         }
         else {
             tt = arg_type_tuple(gf, args, nargs);
+            if (jl_member_hook != NULL && jl_has_open_set_in(method->sig)) {
+                // the member hook (compiler §10.4) at `invoke`'s miss, as at dispatch's: no lock held while it runs
+                JL_UNLOCK(&method->writelock);
+                member_hook_at_method(tt, method);
+                JL_LOCK(&method->writelock);
+                invokes = jl_atomic_load_relaxed(&method->invokes);
+                tm = jl_typemap_assoc_exact(invokes, gf, args, nargs, 1, 1);
+            }
+        }
+        if (tm) {
+            mfunc = tm->func.linfo;
+        }
+        else {
             if (jl_is_unionall(method->sig)) {
                 int sub = jl_subtype_matching((jl_value_t*)tt, (jl_value_t*)method->sig, &tpenv);
                 assert(sub); (void)sub;
