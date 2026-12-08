@@ -5050,22 +5050,34 @@ static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t
             p = (jl_value_t*)jl_wrap_vararg(at, jl_unwrap_vararg_num((jl_vararg_t*)p), 1, 0);
         jl_svecset(params, i, p);
     }
-    res = (jl_value_t*)jl_apply_tuple_type(params, 0);
-    res = jl_substitute_var(res, v, Y);
-    // m's other variables around it, inner first; a bound that names `v` takes `Y` too
-    jl_value_t *vars[32]; size_t nvars = 0;
-    for (jl_value_t *t = msig; jl_is_unionall(t) && nvars < 32; t = ((jl_unionall_t*)t)->body)
-        vars[nvars++] = (jl_value_t*)((jl_unionall_t*)t)->var;
-    for (size_t i = nvars; i-- > 0;) {
-        jl_tvar_t *w = (jl_tvar_t*)vars[i];
-        if (w == v)
-            continue;
-        if (jl_has_typevar(w->lb, v) || jl_has_typevar(w->ub, v)) {
-            nv = jl_new_typevar(w->name, jl_substitute_var(w->lb, v, Y), jl_substitute_var(w->ub, v, Y));
-            res = jl_substitute_var(res, w, (jl_value_t*)nv);
-            w = nv;
+    // a type the signature applies may bound its parameter where the method does not (`D{T}` with
+    // `struct D{T<:Signed}`): no such type exists at the set, so the method cannot apply there
+    volatile int thrown = 0;
+    JL_TRY {
+        res = (jl_value_t*)jl_apply_tuple_type(params, 0);
+        res = jl_substitute_var(res, v, Y);
+        // m's other variables around it, inner first; a bound that names `v` takes `Y` too
+        jl_value_t *vars[32]; size_t nvars = 0;
+        for (jl_value_t *t = msig; jl_is_unionall(t) && nvars < 32; t = ((jl_unionall_t*)t)->body)
+            vars[nvars++] = (jl_value_t*)((jl_unionall_t*)t)->var;
+        for (size_t i = nvars; i-- > 0;) {
+            jl_tvar_t *w = (jl_tvar_t*)vars[i];
+            if (w == v)
+                continue;
+            if (jl_has_typevar(w->lb, v) || jl_has_typevar(w->ub, v)) {
+                nv = jl_new_typevar(w->name, jl_substitute_var(w->lb, v, Y), jl_substitute_var(w->ub, v, Y));
+                res = jl_substitute_var(res, w, (jl_value_t*)nv);
+                w = nv;
+            }
+            res = jl_type_unionall(w, res);
         }
-        res = jl_type_unionall(w, res);
+    }
+    JL_CATCH {
+        thrown = 1;
+    }
+    if (thrown) {
+        JL_GC_POP();
+        return NULL;
     }
     // the member's own variables outermost (`Vector{T} where T` as a member)
     jl_value_t *mvars[32]; size_t nmvars = 0;
