@@ -331,6 +331,7 @@ const CLOSED_CANDIDATES_MEMO = IdDict{Any,Any}()
 # for the build's report (`JULIA_CLOSED_BUILD_REPORT`): the instance whose code first made each flow, `(S, P)`
 # from a place typed `S` to one typed `P`; the instance whose code is read is `CLOSED_NOTING`
 const CLOSED_FLOW_SITES = IdDict{Any,Any}()
+const CLOSED_USED_SITES = IdDict{Any,Any}()       # the same for each type forgotten at a place, `(T, P)`
 const CLOSED_NOTING = RefValue{Any}(nothing)
 const CLOSED_REPORT = RefValue(false)
 # a type that keeps its values' types: concrete, or a union of such
@@ -383,6 +384,7 @@ function note_used_type!(@nospecialize(T), @nospecialize(P))
         end
         push!(at, P)
         CLOSED_USED_PAIRS[] += 1
+        CLOSED_REPORT[] && (CLOSED_USED_SITES[Pair{Any,Any}(T, P)] = CLOSED_NOTING[])
     end
     return nothing
 end
@@ -425,6 +427,7 @@ function closed_used_reset!()
     empty!(CLOSED_USED_AT)
     empty!(CLOSED_FLOWS)
     empty!(CLOSED_FLOW_SITES)
+    empty!(CLOSED_USED_SITES)
     empty!(CLOSED_SET_PLACES)
     empty!(CLOSED_PLACE_OF)
     empty!(CLOSED_UNIONALL_PLACES)
@@ -734,8 +737,12 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
         end
     end
     n = CLOSED_USED_PAIRS[]
+    # the report names the code being inferred, whose operation's call this is
+    noting = CLOSED_NOTING[]
+    CLOSED_REPORT[] && sv isa AbsIntState && (CLOSED_NOTING[] = frame_instance(sv))
     note_used_type!(R, P)
     note_closed_flow!(R, P)
+    CLOSED_NOTING[] = noting
     CLOSED_USED_PAIRS[] > n && empty!(CLOSED_CANDIDATES_MEMO)
     return nothing
 end

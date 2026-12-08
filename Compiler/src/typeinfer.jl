@@ -2213,7 +2213,9 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         # the types forgotten at a place typed by a set, with the places
         for T in CLOSED_USED_TYPES
             for P in CLOSED_USED_AT[T]
-                ccall(:jl_has_open_set, Cint, (Any,), P) != 0 && Core.println(Core.stderr, "  forgotten: ", T, " at ", P)
+                ccall(:jl_has_open_set, Cint, (Any,), P) != 0 &&
+                    Core.println(Core.stderr, "  forgotten: ", T, " at ", P, "   (in ",
+                                 get(CLOSED_USED_SITES, Pair{Any,Any}(T, P), nothing), ")")
             end
         end
         nci = 0; nsrc = 0; ntyped = 0
