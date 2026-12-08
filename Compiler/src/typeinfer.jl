@@ -1648,7 +1648,10 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             # If this CodeInstance is already compiled in the image, and we can
             # link to it, we should do that instead of compiling it again.  With
             # invoke_modify, we need to compile it regardless.
-            if edge isa CodeInstance && isdefined(edge, :inferred) &&
+            # (also one an image keeps without its source: the queue infers it again under the policy it was
+            # compiled in, so the code the invoke names is the code the build compiles, compiler §2.4; queued as
+            # its instance, the build would compile it only under the policy of its method's own module)
+            if edge isa CodeInstance &&
                     (isexpr(stmt, :invoke_modify) ||
                      !(external_linkage && ci_from_image(edge) && ci_has_invoke(edge)))
                 push!(workqueue, edge)
