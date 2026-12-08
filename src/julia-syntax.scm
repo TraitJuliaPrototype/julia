@@ -3540,7 +3540,9 @@
           (let ((vi (get tab e #f)))
             (if vi
                 (vinfo:set-read! vi #t))))
-         ((nospecialize-meta? e)
+         ;; only `@nospecialize` makes a captured variable untyped; `@specialize` asks for the
+         ;; opposite, so its variable is captured with its type, as any other
+         ((and (nospecialize-meta? e) (eq? (cadr e) 'nospecialize))
           (let ((vi (get tab (caddr e) #f)))
             (if vi
                 (vinfo:set-nospecialize! vi #t)))))

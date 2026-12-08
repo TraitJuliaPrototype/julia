@@ -4675,3 +4675,12 @@ module M59755 end
     @test M59755.v6 === 5
     @test Base.binding_kind(M59755, :v6) == Base.PARTITION_KIND_CONST
 end
+
+# a closure captures an argument marked `@specialize` with its type, as any other argument; only
+# `@nospecialize` leaves the capture untyped
+_capt_spec(@specialize(c::AbstractVector)) = (i -> c[i])
+_capt_nospec(@nospecialize(c::AbstractVector)) = (i -> c[i])
+@testset "closure capture of a @specialize argument" begin
+    @test fieldtypes(typeof(_capt_spec([1.0]))) == (Vector{Float64},)
+    @test fieldtypes(typeof(_capt_nospec([1.0]))) == (Any,)
+end

@@ -2904,3 +2904,12 @@ let m = only(methods(f_show_method))
         @test "f_show_method(x::T) where T<:Integer" == s
     end
 end
+
+# a symbol is shown at its own type, without the printer of expressions
+@testset "show of a Symbol" begin
+    @test repr(:x) == ":x"
+    @test repr(:(=)) == ":(=)"
+    @test repr(Symbol("a b")) == "Symbol(\"a b\")"
+    @test repr(:+) == ":+"
+    @test Base.return_types(show, (IOBuffer, Symbol)) == Any[Nothing]
+end
