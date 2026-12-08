@@ -1133,7 +1133,10 @@ end
 function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(func),
                                   arginfo::ArgInfo, si::StmtInfo, @nospecialize(atype),
                                   sv::AbsIntState, max_methods::Int;
-                                  max_union_splitting::Int = InferenceParams(interp).max_union_splitting,
+                                  # (a closed build splits a call at arguments of union types as at a set's members,
+                                  # within the product bound: a union is a closed set; a session keeps Julia's few)
+                                  max_union_splitting::Int = closed_build(interp) ? max(MAX_CLOSED_SPLITS,
+                                      InferenceParams(interp).max_union_splitting) : InferenceParams(interp).max_union_splitting,
                                   operation::Bool = true, member_split::Bool = true,
                                   @nospecialize(closed_bound = nothing))
     𝕃ₚ, 𝕃ᵢ = ipo_lattice(interp), typeinf_lattice(interp)
