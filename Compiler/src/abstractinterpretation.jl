@@ -286,9 +286,13 @@ function declared_field_in(@nospecialize(c), name::Symbol, depth::Int)
 end
 
 const MAX_OPERATION_SPLITS = 4
-# the members a closed build splits an operation's call over; past it the call stays dynamic, and the
-# build's verifier refuses it
+# A closed build splits a call at one argument known only by its set over every member the program uses
+# (`MAX_CLOSED_MEMBERS`, a guard against a pathological program, not a bound of the design: the branches grow
+# with what the program uses); the product of several such arguments' members is bounded by
+# `MAX_CLOSED_SPLITS`, past which an argument is left as it is. Past either, the call stays dynamic, and the
+# build's verifier refuses it.
 const MAX_CLOSED_SPLITS = 64
+const MAX_CLOSED_MEMBERS = 1024
 """
 A closed build (compiler §7.6): `--trim`, once the build compiles its output. The members of every set are
 those the build has. The rules apply to what the build compiles for its output, from the start of
@@ -645,7 +649,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
             WU = Union{WU, Core.Compiled{C}}
             nw += 1
         end
-        nw <= MAX_CLOSED_SPLITS || return nothing
+        nw <= MAX_CLOSED_MEMBERS || return nothing
         nw == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         return (WU, nw, nothing)
     end
@@ -666,7 +670,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         U = Union{U, C}
         n += 1
     end
-    n <= MAX_CLOSED_SPLITS || return nothing
+    n <= MAX_CLOSED_MEMBERS || return nothing
     n == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
     return (U, n, family ? nothing : closed_wrapper_of(T))
 end
@@ -953,7 +957,10 @@ function closed_member_split(interp::AbstractInterpreter, @nospecialize(func), a
             bU === Union{} && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; continue)
         end
         bU === Union{} && return Future(closed_no_member(Union{}))
-        nsplit * n <= MAX_CLOSED_SPLITS || (past = true; continue)
+        # (the first argument split takes all its members; each further one only while the product stays
+        # within the bound)
+        nsplit * n <= (nargs == 0 ? max(MAX_CLOSED_SPLITS, nsplit * MAX_CLOSED_MEMBERS) : MAX_CLOSED_SPLITS) ||
+            (past = true; continue)
         nsplit *= n
         newargs === nothing && (newargs = copy(argtypes))
         newargs[i] = bU
@@ -972,7 +979,7 @@ function closed_member_split(interp::AbstractInterpreter, @nospecialize(func), a
     nargs == 1 || (bound = nothing)
     call = abstract_call_gf_by_type(interp, func, ArgInfo(nothing, newargs), si,
                                     argtypes_to_type(newargs), sv, max_methods;
-                                    max_union_splitting = MAX_CLOSED_SPLITS,
+                                    max_union_splitting = max(MAX_CLOSED_SPLITS, nsplit),
                                     operation, member_split = false, closed_bound = bound)::Future
     return Future{CallMeta}(call, interp, sv) do call, _, _
         rt = widenconst(call.rt)
@@ -1091,7 +1098,7 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool)
             closed || return nothing
             CLOSED_NO_MEMBER[] || (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         end
-        n <= MAX_CLOSED_SPLITS || return nothing
+        n <= (closed ? MAX_CLOSED_MEMBERS : MAX_CLOSED_SPLITS) || return nothing
         return (i, U, closed)
     end
     return nothing
@@ -1163,7 +1170,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # candidate, never the set (which would cover the values past the candidates)
         call = abstract_call_gf_by_type(interp, func, ArgInfo(nothing, newargs), si,
                                         argtypes_to_type(newargs), sv, max_methods;
-                                        max_union_splitting = closed ? MAX_CLOSED_SPLITS :
+                                        max_union_splitting = closed ? max(MAX_CLOSED_SPLITS, length(uniontypes(U))) :
                                                               InferenceParams(interp).max_union_splitting,
                                         operation = false)::Future
         # (the declared result in a box: a closure over a type is a closure type of its own per type,
@@ -4268,7 +4275,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         U = Union{U, C}
         n += 1
     end
-    n <= MAX_CLOSED_SPLITS || return nothing
+    n <= MAX_CLOSED_MEMBERS || return nothing
     U !== Union{} && closed_box_object(arginfo, 1, sv) && (U = closed_drop_boxes(U))
     if U === Union{}
         CLOSED_NO_MEMBER[] || (CLOSED_NO_MEMBER_MET[] = true; return nothing)
@@ -4278,7 +4285,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
     newargs[1] = U
     call = abstract_call_gf_by_type(interp, nothing, ArgInfo(nothing, newargs), si,
                                     argtypes_to_type(newargs), sv, max_methods;
-                                    max_union_splitting = MAX_CLOSED_SPLITS,
+                                    max_union_splitting = max(MAX_CLOSED_SPLITS, n),
                                     operation = false, member_split = false)::Future
     Sbox = RefValue{Any}(S)
     return Future{CallMeta}(call, interp, sv) do call, interp, sv
