@@ -2599,6 +2599,44 @@ static void index_lower_bound_method(jl_method_t *m)
     JL_UNLOCK(&open_set_methods_lock);
 }
 
+// A variable of a signature taken at an argument's top (`x::T`, `xs::Vararg{T}`) and bound by another argument's
+// parameters (`A::Array{T}`, `::Type{T}`): `_setindex!(::Array{T}, ::T, ::Int) where T`. Bound to a set by the other
+// argument, the variable takes the set's members at the argument, so a membership makes the method apply to calls no
+// set in its signature names (compiler §5.5).
+static int sig_var_at_top(jl_datatype_t *tt, jl_value_t *v) JL_NOTSAFEPOINT
+{
+    size_t n = 0;
+    for (size_t i = 0; i < jl_nparams(tt); i++) {
+        jl_value_t *p = jl_tparam(tt, i);
+        if (p == v || (jl_is_vararg(p) && jl_unwrap_vararg(p) == v))
+            n += jl_is_vararg(p) ? 2 : 1;
+    }
+    return n;
+}
+static int sig_var_bound_elsewhere(jl_datatype_t *tt, jl_tvar_t *v)
+{
+    for (size_t i = 0; i < jl_nparams(tt); i++) {
+        jl_value_t *p = jl_tparam(tt, i);
+        if (p == (jl_value_t*)v || (jl_is_vararg(p) && jl_unwrap_vararg(p) == (jl_value_t*)v))
+            continue;
+        if (jl_has_typevar(p, v))
+            return 1;
+    }
+    return 0;
+}
+static int sig_has_bound_variable(jl_value_t *sig)
+{
+    jl_value_t *tt = jl_unwrap_unionall(sig);
+    if (!jl_is_datatype(tt) || !jl_is_tuple_type(tt))
+        return 0;
+    for (jl_value_t *t = sig; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        jl_tvar_t *v = ((jl_unionall_t*)t)->var;
+        if (sig_var_at_top((jl_datatype_t*)tt, (jl_value_t*)v) && sig_var_bound_elsewhere((jl_datatype_t*)tt, v))
+            return 1;
+    }
+    return 0;
+}
+
 static void jl_index_open_set_methods(jl_method_t *m)
 {
     // the mark a lookup reads before it asks whether a lower bound holds entries (`jl_method_sig_lower_bounds`):
@@ -2613,6 +2651,16 @@ static void jl_index_open_set_methods(jl_method_t *m)
     }
     if (!jl_is_implements_sig(m->sig))
         index_lower_bound_method(m);
+    // a variable bound by an argument's parameters and taken at another argument: listed under the key
+    // `jl_emptysvec`, which a membership's walk replays at each set in the variable (`bound_variable_targets`)
+    if (!jl_is_implements_sig(m->sig) && sig_has_bound_variable(m->sig)) {
+        JL_LOCK(&open_set_methods_lock);
+        if (!open_set_methods)
+            open_set_methods = jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push(open_set_methods, (jl_value_t*)jl_emptysvec);
+        jl_array_ptr_1d_push(open_set_methods, (jl_value_t*)m);
+        JL_UNLOCK(&open_set_methods_lock);
+    }
     if (!jl_has_open_set_in((jl_value_t*)m->sig)) // one bit; false for every Base method (I3)
         return;
     if (jl_is_implements_sig(m->sig)) // a membership's method is no method at a set (W-141)
@@ -4971,6 +5019,91 @@ static void membership_visit_function(jl_typemap_t *map, jl_value_t *search, siz
 
 // One member's replays (the member itself, or a pattern bounded by a set, as the walk replays each), appended to
 // `out` as [method, signature, ...]; a method already listed for this member from `from` on is not listed again.
+// The signature at which a membership of `member` in the set `Y` makes the method with signature `msig` apply through
+// its variable `v` (compiler §5.5): `v` as `Y` where another argument's parameters bind it, and as the member at the
+// argument it types (as `Union{member, Y}` where it types several, a call then having the member in any of them).
+// NULL where `Y` is outside the variable's bounds.
+static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t *Y, jl_value_t *member)
+{
+    if (!jl_subtype(v->lb, Y) || !jl_subtype(Y, v->ub))
+        return NULL;
+    jl_datatype_t *tt = (jl_datatype_t*)jl_unwrap_unionall(msig);
+    size_t n = jl_nparams(tt);
+    jl_value_t *memb = jl_unwrap_unionall(member);
+    jl_svec_t *params = NULL;
+    jl_value_t *res = NULL, *at = NULL;
+    jl_tvar_t *nv = NULL;
+    JL_GC_PUSH4(&params, &res, &at, &nv);
+    if (sig_var_at_top(tt, (jl_value_t*)v) > 1) {
+        jl_value_t *both[2] = {memb, Y};
+        at = jl_type_union(both, 2);
+    }
+    else {
+        at = memb;
+    }
+    params = jl_alloc_svec(n);
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *p = jl_tparam(tt, i);
+        if (p == (jl_value_t*)v)
+            p = at;
+        else if (jl_is_vararg(p) && jl_unwrap_vararg(p) == (jl_value_t*)v)
+            p = (jl_value_t*)jl_wrap_vararg(at, jl_unwrap_vararg_num((jl_vararg_t*)p), 1, 0);
+        jl_svecset(params, i, p);
+    }
+    res = (jl_value_t*)jl_apply_tuple_type(params, 0);
+    res = jl_substitute_var(res, v, Y);
+    // m's other variables around it, inner first; a bound that names `v` takes `Y` too
+    jl_value_t *vars[32]; size_t nvars = 0;
+    for (jl_value_t *t = msig; jl_is_unionall(t) && nvars < 32; t = ((jl_unionall_t*)t)->body)
+        vars[nvars++] = (jl_value_t*)((jl_unionall_t*)t)->var;
+    for (size_t i = nvars; i-- > 0;) {
+        jl_tvar_t *w = (jl_tvar_t*)vars[i];
+        if (w == v)
+            continue;
+        if (jl_has_typevar(w->lb, v) || jl_has_typevar(w->ub, v)) {
+            nv = jl_new_typevar(w->name, jl_substitute_var(w->lb, v, Y), jl_substitute_var(w->ub, v, Y));
+            res = jl_substitute_var(res, w, (jl_value_t*)nv);
+            w = nv;
+        }
+        res = jl_type_unionall(w, res);
+    }
+    // the member's own variables outermost (`Vector{T} where T` as a member)
+    jl_value_t *mvars[32]; size_t nmvars = 0;
+    for (jl_value_t *t = member; jl_is_unionall(t) && nmvars < 32; t = ((jl_unionall_t*)t)->body)
+        mvars[nmvars++] = (jl_value_t*)((jl_unionall_t*)t)->var;
+    for (size_t i = nmvars; i-- > 0;)
+        res = jl_type_unionall((jl_tvar_t*)mvars[i], res);
+    JL_GC_POP();
+    return res;
+}
+
+// The methods with a variable bound by an argument's parameters (listed under `jl_emptysvec`), each at each set of
+// `sets` in the variable: [method, signature, ...] appended to `out`.
+static void bound_variable_targets(jl_value_t *member, jl_array_t *sets, jl_array_t *out)
+{
+    jl_array_t *ms = NULL;
+    jl_value_t *sig = NULL;
+    JL_GC_PUSH2(&ms, &sig);
+    ms = jl_methods_at_set((jl_typename_t*)jl_emptysvec);
+    for (size_t i = 0; i < jl_array_nrows(ms); i++) {
+        jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(ms, i);
+        jl_datatype_t *tt = (jl_datatype_t*)jl_unwrap_unionall(m->sig);
+        for (jl_value_t *t = m->sig; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+            jl_tvar_t *v = ((jl_unionall_t*)t)->var;
+            if (!sig_var_at_top(tt, (jl_value_t*)v) || !sig_var_bound_elsewhere(tt, v))
+                continue;
+            for (size_t k = 0; k < jl_array_nrows(sets); k++) {
+                sig = bound_variable_sig(m->sig, v, jl_array_ptr_ref(sets, k), member);
+                if (sig == NULL)
+                    continue;
+                jl_array_ptr_1d_push(out, (jl_value_t*)m);
+                jl_array_ptr_1d_push(out, sig);
+            }
+        }
+    }
+    JL_GC_POP();
+}
+
 static void membership_replay_sigs_one(jl_value_t *member, jl_value_t *set_instance, size_t world,
                                        jl_array_t *out, size_t from)
 {
@@ -4999,6 +5132,13 @@ static void membership_replay_sigs_one(jl_value_t *member, jl_value_t *set_insta
             jl_array_ptr_1d_push(out, m);
             jl_array_ptr_1d_push(out, clean == 1 && sub != NULL ? sub : jl_nothing); // 3: the method's own
         }
+    }
+    // the methods with a variable bound by an argument's parameters, at each set in the variable
+    ms = (jl_value_t*)jl_alloc_vec_any(0);
+    bound_variable_targets(member, sets, (jl_array_t*)ms);
+    for (size_t i = 0; i + 1 < jl_array_nrows((jl_array_t*)ms); i += 2) {
+        jl_array_ptr_1d_push(out, jl_array_ptr_ref((jl_array_t*)ms, i));
+        jl_array_ptr_1d_push(out, jl_array_ptr_ref((jl_array_t*)ms, i + 1));
     }
     // the methods whose lower bound the member meets (C-162), each at its own signature
     ms = (jl_value_t*)jl_alloc_vec_any(0);
@@ -5179,7 +5319,7 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     // 7 loctag, 8 isect, 9 isect2. JL_GC_PUSHARGS slots hold the values themselves,
     // so the address-taking consumers below point at &gc[k] directly.
     jl_value_t **gc;
-    JL_GC_PUSHARGS(gc, 11);
+    JL_GC_PUSHARGS(gc, 12);
 
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
@@ -5201,17 +5341,25 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     // the methods whose lower bound the member meets (C-162): the membership adds the set's types under them
     jl_array_t *lbt = (jl_array_t*)(gc[10] = (jl_value_t*)jl_alloc_vec_any(0));
     lower_bound_targets(member, entry_min_world, targets, lbt);
+    // the methods with a variable bound by an argument's parameters (`_setindex!(::Array{T}, ::T, ::Int)`), each at
+    // the signature where the membership makes it apply: [method, signature, ...] after the methods at a set
+    jl_array_t *vt = (jl_array_t*)(gc[11] = (jl_value_t*)jl_alloc_vec_any(0));
+    bound_variable_targets(member, sets, vt);
+    size_t ntargets = jl_array_nrows(targets);
+    size_t nall = ntargets + jl_array_nrows(vt) / 2;
 
-    for (size_t i = 0; i < jl_array_nrows(targets); i++) {
-        jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(targets, i);
+    for (size_t i = 0; i < nall; i++) {
+        int at_variable = i >= ntargets;
+        jl_method_t *m = (jl_method_t*)(at_variable ? jl_array_ptr_ref(vt, 2 * (i - ntargets)) : jl_array_ptr_ref(targets, i));
         jl_methtable_t *mt = jl_method_get_table(m);
         if (!jl_is_mtable(mt))
             continue;
         int clean = 1;
         // rooted at once: the member's signature can be a fresh UnionAll, and the search type below
         // allocates (open issue 189: unrooted, a collection there left the typemap entry a freed object)
-        jl_value_t *substsing = gc[5] = membership_subst_sig(m, sets, member, &clean);
-        if (clean != 0 && in_list(lbt, (jl_value_t*)m)) {
+        jl_value_t *substsing = gc[5] = at_variable ? jl_array_ptr_ref(vt, 2 * (i - ntargets) + 1) :
+                                                      membership_subst_sig(m, sets, member, &clean);
+        if (!at_variable && clean != 0 && in_list(lbt, (jl_value_t*)m)) {
             // a lower bound: no one signature with the member says what the membership adds there; the replay
             // is at the method's own signature, where a call that matched it before keeps its code
             clean = 3;
