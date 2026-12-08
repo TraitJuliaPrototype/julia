@@ -118,6 +118,12 @@ function tmeet(::JLTypeLattice, @nospecialize(a::Type), @nospecialize(b::Type))
     if !valid_as_lattice(ti, true)
         return Bottom
     end
+    # narrowing to a set never leaves the set (compiler §4.10): where the intersection cannot say the part of `a`
+    # inside the set (a kind and a set that takes type values, `Type` and `CellType`), the meet is the set, which
+    # holds that part
+    if ti !== Bottom && closed_set_place(b) && !(ti <: b)
+        return b
+    end
     return ti
 end
 
