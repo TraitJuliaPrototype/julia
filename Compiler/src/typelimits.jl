@@ -312,8 +312,11 @@ union_count_abstract(@nospecialize(x)) = !isdispatchelem(x)
 function issimpleenoughtype(@nospecialize t)
     ut = unwrap_unionall(t)
     ut isa DataType && ut.name.wrapper == t && return true
-    return max(unionlen(t), union_count_abstract(t) + 1) <= MAX_TYPEUNION_LENGTH &&
-           unioncomplexity(t) <= MAX_TYPEUNION_COMPLEXITY
+    # a closed build keeps a join's union within the bound of its splits (compiler §7.6): its world is closed, and
+    # a call at the union branches over its components; a session keeps Julia's small unions
+    closed = closed_joins()
+    return max(unionlen(t), union_count_abstract(t) + 1) <= (closed ? MAX_CLOSED_SPLITS : MAX_TYPEUNION_LENGTH) &&
+           unioncomplexity(t) <= (closed ? MAX_CLOSED_SPLITS : MAX_TYPEUNION_COMPLEXITY)
 end
 
 # We may want to apply a stricter limit than issimpleenoughtype to

@@ -2280,7 +2280,9 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
     inf_params = InferenceParams(; force_enable_inference = true)
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     codeinfos = []
+    joins = CLOSED_JOINS[]
     try
+        CLOSED_JOINS[] = true
         empty!(CLOSED_OPERATION_INSTANCES)
         closed_used_reset!()
         if keep !== nothing
@@ -2357,6 +2359,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         empty!(CLOSED_OPERATION_INSTANCES)
         closed_used_reset!()
         empty!(CLOSED_CANDIDATE_COUNTS)
+        CLOSED_JOINS[] = joins
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
 end

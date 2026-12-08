@@ -304,6 +304,9 @@ those the build has. The rules apply to what the build compiles for its output, 
 """
 closed_build() = CLOSED_OUTPUT[] && JLOptions().trim != 0
 const CLOSED_OUTPUT = RefValue(false)
+# a closed build's joins (`issimpleenoughtype`): in the build, and while the build's check runs in a session
+const CLOSED_JOINS = RefValue(false)
+closed_joins() = CLOSED_JOINS[] || closed_build()
 # inference by a closed build's rules: in a build, and in the build's check run in a session (§2.7)
 closed_build(::AbstractInterpreter) = closed_build()
 closed_build(interp::NativeInterpreter) = interp.closed !== nothing || closed_build()
