@@ -959,7 +959,11 @@ function compileable_specialization(code::Union{MethodInstance,CodeInstance}, ef
         # a closed build (compiler §7.6): a call that does not know its argument's member runs the
         # method's instance at the argument's type, the set; the instance's operations branch over the
         # members. A session leaves such a call to dispatch when it runs.
-        new_atype = closed_build(state.interp) && closed_set_signature(atype, sparams) ? atype :
+        # A closed build also keeps the call's own argument types where Julia would widen a function, a type or a
+        # varargs tail that the method only passes on: that widening keeps a session's compiled specializations
+        # few, and in a build it leaves the call it passes them to unresolved. A build compiles each call at its
+        # types, as Rust monomorphizes a generic function.
+        new_atype = closed_build(state.interp) && (closed_set_signature(atype, sparams) || isdispatchtuple(atype)) ? atype :
                     get_compileable_sig(method, atype, sparams)
         new_atype === nothing && return nothing
         if atype !== new_atype && !(exact isa CodeInstance && only_vararg_widened(atype, new_atype))
