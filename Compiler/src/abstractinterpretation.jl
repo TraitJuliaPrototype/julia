@@ -566,7 +566,9 @@ function closed_candidates_in(@nospecialize(X), R::IdSet{Any}, out::Vector{Any},
     depth > 4 && return nothing
     pats = ccall(:jl_set_member_patterns, Any, (Any,), X)::Vector{Any}
     for m in pats
-        if isconcretetype(m)
+        # a type value's entry, `Type{S}` with `S` fully given, is one value, as a concrete type's entry is one
+        # type: a member as it is listed (`@implement CellType Type{Int64}`)
+        if isconcretetype(m) || closed_type_value(m)
             any(c -> c === m, out) && continue
             # an entry that leaves the set's inputs free makes the type a member of every instance
             # (`@implement Callable T`): a member by use at each, as a family's member is
@@ -591,6 +593,7 @@ function closed_candidates_in(@nospecialize(X), R::IdSet{Any}, out::Vector{Any},
     end
     return out
 end
+closed_type_value(@nospecialize(m)) = isType(m) && !has_free_typevars(m)
 # the number of members each closed split was inferred with, by the set type it splits at: where a later
 # round adds one, the build infers the noted instances again (`closed_candidates_grew`)
 const CLOSED_CANDIDATE_COUNTS = IdDict{Any,Int}()
