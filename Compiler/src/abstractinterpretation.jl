@@ -216,7 +216,10 @@ function operation_entries!(out::Vector{Any}, @nospecialize(ft), @nospecialize(p
     u = unwrap_unionall(p)
     u isa DataType || return out
     if u.name === (unwrap_unionall(Core.All)::DataType).name
-        for c in (u.parameters[1]::DataType).parameters
+        # (an intersection whose components are still a variable, `All{T} where T`, names no set: no entries)
+        comps = u.parameters[1]
+        comps isa DataType || return out
+        for c in comps.parameters
             operation_entries!(out, ft, c, depth + 1)
         end
         return out
