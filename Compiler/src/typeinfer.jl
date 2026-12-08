@@ -2005,6 +2005,7 @@ function closed_note_used!(codeinfos::Vector{Any})
             rt = item.rettype
             sptypes = sptypes_from_meth_instance(get_ci_mi(item))
             spec = unwrap_unionall(get_ci_mi(item).specTypes)
+            CLOSED_NOTING[] = get_ci_mi(item)
             continue
         end
         item isa CodeInfo || continue
@@ -2119,6 +2120,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         end
         latest > 0 && closed_build_reinfer!(latest)
         closed_used_reset!()
+        CLOSED_REPORT[] = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
     end
 
     reverse!(sort!(worlds))
@@ -2182,6 +2184,15 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
     if trim_mode != TRIM_NO && latest > 0 && ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
         mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), latest)
+        # the flows between places, each with the instance whose code first made it: where a value of a type that
+        # does not keep its values' types passes on to a place typed by a set, the types forgotten at its place
+        # count as the set's members (compiler §7.6)
+        for (P, from) in CLOSED_FLOWS
+            for S in from
+                site = get(CLOSED_FLOW_SITES, Pair{Any,Any}(S, P), nothing)
+                Core.println(Core.stderr, "  flow: ", S, " -> ", P, site === nothing ? "" : "   (in ", site, ")")
+            end
+        end
         nflows = 0
         for (_, from) in CLOSED_FLOWS
             nflows += length(from)

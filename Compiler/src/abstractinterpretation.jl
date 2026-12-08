@@ -325,6 +325,11 @@ const CLOSED_SET_PLACES = Any[]                  # the places typed by a set: an
 const CLOSED_PLACE_OF = IdDict{Any,Any}()        # a type, with the object that stands for it as a place
 const CLOSED_UNIONALL_PLACES = Any[]
 const CLOSED_CANDIDATES_MEMO = IdDict{Any,Any}()
+# for the build's report (`JULIA_CLOSED_BUILD_REPORT`): the instance whose code first made each flow, `(S, P)`
+# from a place typed `S` to one typed `P`; the instance whose code is read is `CLOSED_NOTING`
+const CLOSED_FLOW_SITES = IdDict{Any,Any}()
+const CLOSED_NOTING = RefValue{Any}(nothing)
+const CLOSED_REPORT = RefValue(false)
 # a type that keeps its values' types: concrete, or a union of such
 closed_keeps_type(@nospecialize(T)) =
     T isa Union ? (closed_keeps_type(T.a) && closed_keeps_type(T.b)) : (T isa DataType && isconcretetype(T))
@@ -400,6 +405,7 @@ function note_closed_flow!(@nospecialize(S), @nospecialize(P))
         hasintersect(S, P) || return nothing
         push!(from, S)
         CLOSED_USED_PAIRS[] += 1
+        CLOSED_REPORT[] && (CLOSED_FLOW_SITES[Pair{Any,Any}(S, P)] = CLOSED_NOTING[])
     end
     return nothing
 end
@@ -415,6 +421,7 @@ function closed_used_reset!()
     empty!(CLOSED_USED_TYPES)
     empty!(CLOSED_USED_AT)
     empty!(CLOSED_FLOWS)
+    empty!(CLOSED_FLOW_SITES)
     empty!(CLOSED_SET_PLACES)
     empty!(CLOSED_PLACE_OF)
     empty!(CLOSED_UNIONALL_PLACES)
