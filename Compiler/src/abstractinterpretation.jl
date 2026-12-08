@@ -1783,7 +1783,9 @@ function abstract_call_method(interp::AbstractInterpreter,
     all(@nospecialize(x) -> isvarargtype(x) || valid_as_lattice(x, true), sigtuple.parameters) ||
         return Future(MethodCallResult(Union{}, Any, EFFECTS_THROWS, nothing, false, false)) # catch bad type intersections early
 
-    if is_nospecializeinfer(method)
+    # (`@nospecializeinfer`, as `@nospecialize`, is a session's economy: a closed build infers each call at its own
+    # types, as it compiles them, compiler §7.6)
+    if is_nospecializeinfer(method) && !closed_build(interp)
         sig = get_nospecializeinfer_sig(method, sig, sparams)
     end
 
@@ -2511,7 +2513,7 @@ function const_prop_call(interp::AbstractInterpreter,
         cache_argtypes = matching_cache_argtypes(𝕃ᵢ, mi)
     end
     argtypes = matching_cache_argtypes(𝕃ᵢ, mi, forwarded_argtypes, cache_argtypes)
-    argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method)
+    closed_build(interp) || (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))
     inf_result = cache_lookup(𝕃ᵢ, mi, argtypes, get_inference_cache(interp))
     if inf_result === missing
         # a previous const-prop attempt hit a cycle and produced a limited result;
