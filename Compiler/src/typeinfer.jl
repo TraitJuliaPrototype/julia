@@ -2070,6 +2070,19 @@ function closed_note_used!(codeinfos::Vector{Any})
                 f = singleton_type(ft)
                 if f === typeassert && length(stmt.args) >= 3
                     closed_note_value!(stmt.args[2], widenconst(tys[i]), src, sptypes, argts)
+                elseif f === getfield && length(stmt.args) >= 3 &&
+                       !(argextype(stmt.args[3], src, sptypes, argts) isa Const)
+                    # a tuple's element read at an index the code does not know (a loop over a tuple, as
+                    # `print(io, xs...)`'s): each element's type is forgotten at the result's type
+                    O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
+                    if O isa DataType && O <: Tuple
+                        R = widenconst(tys[i])
+                        for F in O.parameters
+                            isvarargtype(F) && (F = unwrapva(F))
+                            note_used_type!(F, R)
+                            note_closed_flow!(F, R)
+                        end
+                    end
                 elseif (f === Core.memoryrefset! || f === Core.memoryrefswap!) && length(stmt.args) >= 3
                     R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
                     R isa DataType && R <: GenericMemoryRef && closed_note_value!(stmt.args[3], R.parameters[2], src, sptypes, argts)
