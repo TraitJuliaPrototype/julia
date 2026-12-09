@@ -334,7 +334,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 want = edge.owner === nothing ? (mi_policy_facts_at(emi, ci_policy_facts(edge)) ? 0x02 : 0x01) : 0x03
                 (get(policies, emi, 0x00) & want) != 0x00 && continue
                 get(caches, emi, nothing) isa CodeInstance &&
-                    (error = string("unresolved invoke: neither the code it names nor its instance's code of the policy it asks is compiled",
+                    (error = Base.string("unresolved invoke: neither the code it names nor its instance's code of the policy it asks is compiled",
                                     " (asks ", want == 0x02 ? "facts" : want == 0x01 ? "plain" : "another owner's",
                                     ", compiled ", get(policies, emi, 0x00), ", its code ",
                                     getfield(edge, :inferred, :monotonic) === nothing ? "without source" : "inferred", ")"))
