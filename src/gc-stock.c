@@ -2927,6 +2927,7 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_try_claim_and_push(mq, jl_member_check_cis_here, NULL);
     gc_try_claim_and_push(mq, jl_member_check_cis_loaded, NULL);
     gc_try_claim_and_push(mq, jl_fully_typed_hook, NULL); // fully typed mode's hook (gf.c)
+    gc_try_claim_and_push(mq, jl_fully_typed_warned, NULL); // the sites that warned under it (gf.c)
     gc_heap_snapshot_record_gc_roots(jl_member_hook, "member_hook");
     gc_try_claim_and_push(mq, jl_method_definition_hook, NULL); // the library's hooks (gf.c)
     gc_try_claim_and_push(mq, jl_method_expansion_hook, NULL);
