@@ -188,15 +188,19 @@ const FACTS_ABSTRACT_SITE = FailedMethodMatch("facts mode: argument types not a 
 function facts_find_method_matches(interp::AbstractInterpreter, argtypes::Vector{Any}, @nospecialize(atype),
                                    max_union_splitting::Int, max_methods::Int)
     𝕃 = typeinf_lattice(interp)
+    # a closed build: every function's methods are final, so a call at any signature is a fact (compiler §7.6)
+    closed = closed_build(interp)
     if is_union_split_eligible(𝕃, argtypes, max_union_splitting)
-        for arg_n in switchtupleunion(𝕃, argtypes)
-            sig_n = argtypes_to_type(arg_n)
-            sig_n === Union{} && continue
-            is_fact_sig(sig_n, max_union_splitting) || return FACTS_ABSTRACT_SITE
+        if !closed
+            for arg_n in switchtupleunion(𝕃, argtypes)
+                sig_n = argtypes_to_type(arg_n)
+                sig_n === Union{} && continue
+                is_fact_sig(sig_n, max_union_splitting) || return FACTS_ABSTRACT_SITE
+            end
         end
         return find_union_split_method_matches(interp, argtypes, max_methods)
     end
-    is_fact_sig(atype, max_union_splitting) || return FACTS_ABSTRACT_SITE
+    closed || is_fact_sig(atype, max_union_splitting) || return FACTS_ABSTRACT_SITE
     return find_simple_method_matches(interp, atype, max_methods)
 end
 
