@@ -921,28 +921,6 @@ function only_vararg_widened(@nospecialize(atype), @nospecialize(new))
     return true
 end
 
-"""
-Whether a signature knows each argument's type but at arguments known only by their trait (a set
-instance with its parameters, or an intersection of such), with every static parameter bound: in a
-closed build the instance at it is the one that runs (compiler §7.6).
-"""
-function closed_set_signature(@nospecialize(atype), sparams::SimpleVector)
-    atype isa DataType || return false
-    for s in sparams
-        isa(s, TypeVar) && return false
-    end
-    ps = atype.parameters
-    trait = false
-    for i in 1:length(ps)
-        p = ps[i]
-        isvarargtype(p) && return false
-        isdispatchelem(p) && continue
-        (!has_free_typevars(p) && is_trait_arg_type(p)) || return false
-        trait = true
-    end
-    return trait
-end
-
 function compileable_specialization(code::Union{MethodInstance,CodeInstance}, effects::Effects,
     et::InliningEdgeTracker, @nospecialize(info::CallInfo), state::InliningState)
     mi = code isa CodeInstance ? get_ci_mi(code) : code
@@ -962,8 +940,10 @@ function compileable_specialization(code::Union{MethodInstance,CodeInstance}, ef
         # A closed build also keeps the call's own argument types where Julia would widen a function, a type or a
         # varargs tail that the method only passes on: that widening keeps a session's compiled specializations
         # few, and in a build it leaves the call it passes them to unresolved. A build compiles each call at its
-        # types, as Rust monomorphizes a generic function.
-        new_atype = closed_build(state.interp) && (closed_set_signature(atype, sparams) || isdispatchtuple(atype)) ? atype :
+        # types, as Rust monomorphizes a generic function. So at an abstract argument too (`dest::Any` at a method
+        # that specializes on it): Julia leaves such a call to dispatch to the instance at the value's own type,
+        # which a trimmed program cannot compile; the instance at the call's types is code it has.
+        new_atype = closed_build(state.interp) && !any(@nospecialize(s) -> isa(s, TypeVar), sparams) ? atype :
                     get_compileable_sig(method, atype, sparams)
         new_atype === nothing && return nothing
         if atype !== new_atype && !(exact isa CodeInstance && only_vararg_widened(atype, new_atype))
