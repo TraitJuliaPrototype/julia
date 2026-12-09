@@ -1564,6 +1564,19 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             ssplit === nothing || return ssplit
         end
     end
+    # a package's check (§2.7): such a call is one a program's build branches over the members it has (the function
+    # barrier, `f(c::Column{T}) where {T}` at a value known by `Column`): inferred at the call's types, as written, its
+    # dynamic call resolved there, its result asserted. The method's own code is checked at its own check signature
+    if member_split && closed_package(interp) &&
+       (closed_sparam_bits(argtypes, matches.applicable) | closed_wrapper_bits(argtypes) |
+        closed_choice_bits(argtypes, matches.applicable)) != 0
+        call = abstract_call_gf_by_type(interp, func, arginfo, si, atype, sv, max_methods;
+                                        max_union_splitting, operation = false, member_split = false)::Future
+        return Future{CallMeta}(call, interp, sv) do call, interp, sv
+            rt = widenconst(call.rt)
+            CallMeta(rt, Any, Effects(), DeclaredResultInfo(rt, false, true))
+        end
+    end
 
     (; valid_worlds, applicable) = matches
     update_valid_age!(sv, valid_worlds) # need to record the negative world now, since even if we don't generate any useful information, inlining might want to add an invoke edge and it won't have this information anymore
