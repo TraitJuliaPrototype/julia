@@ -1588,20 +1588,35 @@ struct CompilationQueue
     tocompile::Vector{QueueItems}
     inspected::IdSet{QueueItems}
     interp::Union{AbstractInterpreter,Nothing}
-    # per method, the instances queued because an invoke names them and not their code (`collectinvokes!`)
-    named::IdDict{Any,Int}
+    # per method, the depths of the signatures of the instances queued because an invoke names them and not
+    # their code (`collectinvokes!`)
+    named::IdDict{Any,Vector{Int}}
 
     CompilationQueue(;
         interp::Union{AbstractInterpreter,Nothing}
-    ) = new(QueueItems[], IdSet{QueueItems}(), interp, IdDict{Any,Int}())
+    ) = new(QueueItems[], IdSet{QueueItems}(), interp, IdDict{Any,Vector{Int}}())
 
     CompilationQueue(queue::CompilationQueue;
         interp::Union{AbstractInterpreter,Nothing}
     ) = new(empty!(queue.tocompile), empty!(queue.inspected), interp, empty!(queue.named))
 end
-# An invoke that names its instance is followed for at most this many instances of one method: a call
-# that inference limited (a recursion over growing types) names a new instance at each step
+# An invoke that names its instance is followed for instances of one method at no more than this many
+# depths of their signatures: a call that inference limited (a recursion over growing types) names a new,
+# deeper instance at each step, while the branches of a split (one instance per member) are of one depth
 const MAX_NAMED_INSTANCES = 4
+# the nesting depth of a signature's types
+function signature_depth(@nospecialize(t), d::Int = 0)
+    d > 32 && return d
+    t isa Union && return max(signature_depth(t.a, d), signature_depth(t.b, d))
+    t isa UnionAll && return signature_depth(t.body, d)
+    isvarargtype(t) && return signature_depth(unwrapva(t), d)
+    t isa DataType || return d
+    m = d
+    for p in t.parameters
+        m = max(m, signature_depth(p, d + 1))
+    end
+    return m
+end
 
 Base.push!(queue::CompilationQueue, item) = push!(queue.tocompile, item)
 Base.append!(queue::CompilationQueue, items) = append!(queue.tocompile, items)
@@ -1663,9 +1678,10 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
                 # each step of a recursion over growing types: a method's instances are followed
                 # up to a bound, and past it the invoke stays unresolved
                 if !isinspected(workqueue, edge)
-                    n = get(workqueue.named, edge.def, 0)
-                    if n < MAX_NAMED_INSTANCES
-                        workqueue.named[edge.def] = n + 1
+                    depths = get!(() -> Int[], workqueue.named, edge.def)
+                    d = signature_depth(edge.specTypes)
+                    if d in depths || length(depths) < MAX_NAMED_INSTANCES
+                        d in depths || push!(depths, d)
                         push!(workqueue, edge)
                     end
                 end
