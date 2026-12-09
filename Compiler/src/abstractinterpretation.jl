@@ -670,38 +670,6 @@ function note_closed_flow!(@nospecialize(S), @nospecialize(P))
     end
     return nothing
 end
-# A place is closed (compiler §7.6) where every value stored at it comes from a flow the build follows. A value whose
-# site the build cannot follow (the result of a builtin the code does not name, a foreign call's, a tuple's element
-# at an index the code does not know), typed by an abstract type that is no set, makes the place it goes to not
-# closed: it counts no value, and the place is noted here. A set whose reaching places hold one is not closed: its
-# members are not listed, and a call at it stays dynamic and is refused, not counted as having no member.
-const CLOSED_OPEN_PLACES = IdDict{Any,Any}()       # a place, with the type of the first value not followed there
-function closed_note_open!(@nospecialize(S), @nospecialize(P))
-    if P isa Union
-        closed_note_open!(S, P.a)
-        closed_note_open!(S, P.b)
-        return nothing
-    end
-    (P isa ClosedSite || (P isa Type && !closed_keeps_type(P))) || return nothing
-    P isa ClosedSite || (P = closed_place(P))
-    haskey(CLOSED_OPEN_PLACES, P) && return nothing
-    CLOSED_OPEN_PLACES[P] = S
-    CLOSED_USED_PAIRS[] += 1
-    CLOSED_REPORT[] && (CLOSED_FLOW_SITES[Pair{Any,Any}(S, P)] = CLOSED_NOTING[])
-    return nothing
-end
-# a value from the place `S` going to `P`: a flow where `S` is followed (a site, a set's place, a concrete type), else
-# `P` is not closed
-closed_flow_or_open!(@nospecialize(S), @nospecialize(P)) =
-    (S isa Type && closed_site_typed(S)) ? closed_note_open!(S, P) : note_closed_flow!(S, P)
-# whether one of the places `R` is not closed
-function closed_any_open(R::IdSet{Any})
-    isempty(CLOSED_OPEN_PLACES) && return false
-    for Q in R
-        haskey(CLOSED_OPEN_PLACES, Q) && return true
-    end
-    return false
-end
 # A split at a set type with no member is a "no method" fact (compiler §7.6) in the build's last rounds,
 # once the members by use are complete: in the earlier rounds the call is left as it is, so that the code
 # below it is compiled and read for the types it forgets. Set when no round adds a member and a split
@@ -722,7 +690,6 @@ function closed_used_reset!()
     empty!(CLOSED_SITE_TYPES)
     empty!(CLOSED_GLOBALS_READ)
     empty!(CLOSED_GLOBALS_AT_STARTUP)
-    empty!(CLOSED_OPEN_PLACES)
     CLOSED_USED_PAIRS[] = 0
     closed_memo_reset!()
     return nothing
@@ -823,17 +790,15 @@ function closed_candidates(@nospecialize(p))
         out = closed_record_candidates(p)
     elseif X === nothing && closed_contract_type(unwrap_unionall(p))
         # a closed abstract type with a contract (`IO`): its members by use, the types under it that reach a place
-        # typed by it, as an entry at an abstract type has them; none where a place that reaches it is not closed
+        # typed by it, as an entry at an abstract type has them
         R = closed_reaching_places(p)
-        if !closed_any_open(R)
-            out = Any[]
-            for T in CLOSED_USED_TYPES
-                T <: p && closed_reaches(T, R) && push!(out, T)
-            end
+        out = Any[]
+        for T in CLOSED_USED_TYPES
+            T <: p && closed_reaches(T, R) && push!(out, T)
         end
     elseif X !== nothing
         R = closed_reaching_places(p)
-        out = closed_any_open(R) ? nothing : closed_candidates_in(X, R, Any[], 0)
+        out = closed_candidates_in(X, R, Any[], 0)
         if out !== nothing
             box = (Core.Dynamic::UnionAll).body.name
             for T in CLOSED_USED_TYPES
@@ -1123,8 +1088,7 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
     CLOSED_REPORT[] && sv isa AbsIntState && (CLOSED_NOTING[] = frame_instance(sv))
     note_used_type!(R, P)
     for x in notes
-        # (a result no branch was listed for yet, typed by an abstract type that is no set, is not followed)
-        x === Union{} || closed_flow_or_open!(x, P)
+        x === Union{} || note_closed_flow!(x, P)
     end
     CLOSED_NOTING[] = noting
     CLOSED_USED_PAIRS[] > n && closed_memo_reset!()
