@@ -214,7 +214,7 @@ end
 # type. A call with keywords (`Core.kwcall`) falls under an entry where its positional types do and each keyword is
 # declared, its type within the declared one. `nothing` where the function has no entry, no argument is open
 # (`declared_open_argument`), or no entry applies.
-function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype))
+function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype), sv::AbsIntState)
     tt = unwrap_unionall(atype)
     tt isa DataType || return nothing
     ps = tt.parameters
@@ -231,6 +231,8 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype))
     ft isa DataType || return nothing
     tn = ft.name
     isdefined(tn, :declared) || return nothing
+    # (after the slot's read: a call of a function with no declaration, every call of plain code today, asks nothing more)
+    reads_declarations(interp, sv) || return nothing
     open = false
     for i = fi:length(ps)
         p = ps[i]
@@ -1494,8 +1496,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # a declared function's call at a value whose type does not settle it, in fully typed code (compiler §6.8): its
     # declared result, the dynamic call and the check (`handle_declared_result!`); a result `Nothing` is not used.
     # (trusted as an operation's: a member's own instance is checked against no declaration, §7.4)
-    if operation && reads_declarations(interp, sv)
-        dcrt = declared_call_result(interp, atype)
+    if operation
+        dcrt = declared_call_result(interp, atype, sv)
         if dcrt !== nothing
             dcrt === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true)))
             dceffects = dcrt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
