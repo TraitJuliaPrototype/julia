@@ -762,7 +762,26 @@ end
 # types under it that reach a place typed by `p` (`closed_reaching_places`): its members by use; of a
 # subset, its members. With them the kept form `Dynamic{…}` where the build forgets a box at such a place.
 # The callers keep those of `p`'s type. `nothing` where the members cannot be listed.
+# A set or site is saturated (compiler §7.6) where it still grows after the build's last round, or where its members
+# pass `MAX_CLOSED_MEMBERS`: its members are no longer listed, so a call at it stays dynamic, and the build names it
+# (`closed_report_saturated`). Kept for the build, with the members it had and why.
+const CLOSED_SATURATED = IdDict{Any,Any}()
+function closed_note_saturated!(@nospecialize(X), n::Int, why::Symbol)
+    haskey(CLOSED_SATURATED, X) && return nothing
+    CLOSED_SATURATED[X] = Pair{Int,Symbol}(n, why)
+    return nothing
+end
+function closed_report_saturated()
+    for (X, v) in CLOSED_SATURATED
+        v = v::Pair{Int,Symbol}
+        Core.println(Core.stderr, "closed build: saturated: ", X, " (", v.first, " members, ",
+                     v.second === :growing ? "still growing after the last round" : "past the bound of 1024",
+                     "): the calls at it stay dynamic")
+    end
+    return nothing
+end
 function closed_candidates(@nospecialize(p))
+    haskey(CLOSED_SATURATED, p) && return nothing
     memo = get(CLOSED_CANDIDATES_MEMO, p, missing)
     memo === missing || return memo::Union{Nothing,Vector{Any}}
     X = closed_set_of(p)
@@ -900,6 +919,20 @@ function closed_candidates_grew(changed::Bool = false)
     end
     return grew
 end
+# after the last round: each set still growing is saturated (compiler §7.6); whether one was
+function closed_saturate_grown!()
+    any = false
+    for (X, n) in CLOSED_CANDIDATE_COUNTS
+        c = closed_candidates(X)
+        c === nothing && continue
+        if length(c) > n
+            closed_note_saturated!(X, length(c), :growing)
+            any = true
+        end
+    end
+    any && closed_memo_reset!()
+    return any
+end
 
 # The set `X` where `T` is the wrapper of a value known only by its trait, `Compiled{Z} where Z<:X`
 # (compiler §7.6): the type a closed build gives the wrapper's constructor at a value known only by `X`
@@ -960,7 +993,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
             CLOSED_WRAPPER_UNIONS[W] = wm
         end
         WU, nw = wm::Tuple{Any,Int}
-        nw <= MAX_CLOSED_MEMBERS || return nothing
+        nw <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(W, nw, :bound); return nothing)
         nw == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         return (WU, nw, nothing)
     end
@@ -984,7 +1017,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         CLOSED_MEMBER_UNIONS[T] = um
     end
     U, n = um::Tuple{Any,Int}
-    n <= MAX_CLOSED_MEMBERS || return nothing
+    n <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(T, n, :bound); return nothing)
     n == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
     return (U, n, (family || closed_contract_type(u)) ? nothing : closed_wrapper_of(T))
 end
