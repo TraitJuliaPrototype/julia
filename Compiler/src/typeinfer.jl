@@ -2385,6 +2385,23 @@ function closed_report_new_members(@nospecialize(X), c::Vector{Any})
             break
         end
     end
+    # every flow out of a type's place (not a site) into a place that reaches `X`: each counts every value of its type
+    # (the places a value no site was followed for joins; compiler §7.6), with the statements of its code
+    nwide = 0
+    for (Q, from) in CLOSED_FLOWS
+        haskey(parent, Q) || continue
+        for S in from
+            (S isa ClosedSite || closed_keeps_type(S) || closed_typed_by_set(S)) && continue
+            fsite = get(CLOSED_FLOW_SITES, Pair{Any,Any}(S, Q), nothing)
+            nwide += 1
+            nwide > 40 && continue
+            Core.println(Core.stderr, "    a type's place: ", S, " -> ", Q, "   (in ", fsite, ")")
+            for st in get(CLOSED_UNFOLLOWED, Pair{Any,Any}(S, fsite), Any[])
+                Core.println(Core.stderr, "           unfollowed: %", (st::Pair{Int,Any}).first, " = ", st.second)
+            end
+        end
+    end
+    nwide > 40 && Core.println(Core.stderr, "    (", nwide - 40, " more flows out of a type's place)")
     for (key, n) in wide
         key = key::Pair{Any,Any}
         Core.println(Core.stderr, "    from a type's place: ", n, " new members through ", key.first, " in ", key.second)
