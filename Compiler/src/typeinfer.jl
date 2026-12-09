@@ -1948,6 +1948,18 @@ function closed_note_value!(@nospecialize(x), @nospecialize(P), src::CodeInfo, s
     end
     return nothing
 end
+# for the report: the statements whose value the build cannot follow to a site, each counted at its type's place,
+# by that place and the instance whose code holds it
+const CLOSED_UNFOLLOWED = IdDict{Any,Vector{Any}}()
+function closed_unfollowed!(@nospecialize(T), id::Int, @nospecialize(stmt))
+    (CLOSED_REPORT[] && !isconcretetype(T)) || return nothing
+    key = Pair{Any,Any}(T, CLOSED_NOTING[])
+    v = get(CLOSED_UNFOLLOWED, key, nothing)
+    v === nothing && (v = Any[]; CLOSED_UNFOLLOWED[key] = v)
+    v = v::Vector{Any}
+    length(v) < 8 && !any(p -> (p::Pair{Int,Any}).first == id, v) && push!(v, Pair{Int,Any}(id, stmt))
+    return nothing
+end
 # The places the value `x` comes from in the code of `mi` (compiler §7.6): an argument's site, a callee's result's,
 # a field's, a memory's elements', followed through φ-nodes and narrowings; else the value's type's place.
 function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
@@ -1984,6 +1996,7 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
                     (nm.val isa Symbol ? fieldindex(U, nm.val, false) : nm.val isa Int ? nm.val : 0) : 0
                 nf = U isa DataType ? datatype_fieldcount(U) : nothing
                 if nf === nothing || !(1 <= i <= nf)
+                    closed_unfollowed!(T, x.id, stmt)
                     push!(out, T)
                 elseif isconcretetype(O)
                     push!(out, closed_field_site(O, i))
@@ -1998,12 +2011,14 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
                 g = closed_global_read!(argextype(stmt.args[2], src, sptypes, argts), argextype(stmt.args[3], src, sptypes, argts))
                 push!(out, g === nothing ? T : g)
             else
+                closed_unfollowed!(T, x.id, stmt)
                 push!(out, T)
             end
         elseif stmt isa GlobalRef
             g = closed_global_read!(Const(stmt.mod), Const(stmt.name))
             push!(out, g === nothing ? T : g)
         else
+            closed_unfollowed!(T, x.id, stmt)
             push!(out, T)
         end
     elseif x isa GlobalRef
@@ -2309,25 +2324,42 @@ function closed_report_new_members(@nospecialize(X), c::Vector{Any})
         end
     end
     shown = 0
+    # the flows from a type's place (a value no site was followed for) on the new members' paths, with their counts
+    wide = IdDict{Any,Int}()
     for T in c
         any(p -> p === T, prev) && continue
         shown += 1
-        shown > 60 && continue
-        Core.println(Core.stderr, "    new: ", T)
+        show = shown <= 60
+        show && Core.println(Core.stderr, "    new: ", T)
         at = get(CLOSED_USED_AT, T, nothing)
         at === nothing && continue
         for P in at
             haskey(parent, P) || continue
-            Core.println(Core.stderr, "      at ", P, "   (in ", get(CLOSED_USED_SITES, Pair{Any,Any}(T, P), nothing), ")")
+            show && Core.println(Core.stderr, "      at ", P, "   (in ", get(CLOSED_USED_SITES, Pair{Any,Any}(T, P), nothing), ")")
             Q = parent[P]
             k = 0
             while Q !== nothing && k < 12
-                Core.println(Core.stderr, "        -> ", Q, "   (in ", get(CLOSED_FLOW_SITES, Pair{Any,Any}(P, Q), nothing), ")")
+                fsite = get(CLOSED_FLOW_SITES, Pair{Any,Any}(P, Q), nothing)
+                show && Core.println(Core.stderr, "        -> ", Q, "   (in ", fsite, ")")
+                if !(P isa ClosedSite)
+                    key = Pair{Any,Any}(P, fsite)
+                    wide[key] = get(wide, key, 0) + 1
+                    show && for st in get(CLOSED_UNFOLLOWED, key, Any[])
+                        Core.println(Core.stderr, "           unfollowed: %", (st::Pair{Int,Any}).first, " = ", st.second)
+                    end
+                end
                 P = Q
                 Q = parent[Q]
                 k += 1
             end
             break
+        end
+    end
+    for (key, n) in wide
+        key = key::Pair{Any,Any}
+        Core.println(Core.stderr, "    from a type's place: ", n, " new members through ", key.first, " in ", key.second)
+        for st in get(CLOSED_UNFOLLOWED, key, Any[])
+            Core.println(Core.stderr, "           unfollowed: %", (st::Pair{Int,Any}).first, " = ", st.second)
         end
     end
     shown > 60 && Core.println(Core.stderr, "    (", shown - 60, " more)")
