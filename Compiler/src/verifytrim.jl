@@ -424,12 +424,12 @@ struct NoMethodContext
     scopes::IdDict{CodeInstance,Vector{Vector{LineInfoNode}}}  # each statement's inlining scopes, outermost first
 end
 
-# whether `m` is `root` or one of its submodules
+# whether `m` is `root` or one of its submodules (a root module, a package or Base, is no submodule of `Main`)
 function verify_in_module(m::Module, root::Module)
     while true
         m === root && return true
         p = Base.parentmodule(m)
-        p === m && return false
+        (p === m || Base.is_root_module(m)) && return false
         m = p
     end
 end
@@ -962,7 +962,7 @@ end
 function verify_owner_package(m::Module)
     while true
         p = Base.parentmodule(m)
-        (p === m || p === Core.Main) && return m
+        (p === m || p === Core.Main || Base.is_root_module(m)) && return m
         m = p
     end
 end
