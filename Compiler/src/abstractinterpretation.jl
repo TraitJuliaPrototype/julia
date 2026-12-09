@@ -374,12 +374,24 @@ const CLOSED_REPORT = RefValue(false)
 closed_keeps_type(@nospecialize(T)) =
     T isa Union ? (closed_keeps_type(T.a) && closed_keeps_type(T.b)) : (T isa DataType && isconcretetype(T))
 # a type that is a set: an instance (with parameters free or not), an intersection
-function closed_set_place(@nospecialize(P))
+function set_type_place(@nospecialize(P))
     u = unwrap_unionall(P)
     u isa DataType || return false
     u.name === (unwrap_unionall(Core.All)::DataType).name && return true
     return ccall(:jl_is_open_set, Cint, (Any,), u) != 0
 end
+# the same, in a closed build's rules: a set, or a closed
+# abstract type with a contract (`IO`, compiler §7.5, §7.6), whose members are its members by use
+function closed_set_place(@nospecialize(P))
+    u = unwrap_unionall(P)
+    u isa DataType || return false
+    u.name === (unwrap_unionall(Core.All)::DataType).name && return true
+    return closed_set_type(u)
+end
+# a set instance, or a closed abstract type with a contract: the types a closed build's rules split at
+closed_set_type(u::DataType) =
+    ccall(:jl_is_open_set, Cint, (Any,), u) != 0 || closed_contract_type(u)
+closed_contract_type(@nospecialize(u)) = u isa DataType && ccall(:jl_has_contract, Cint, (Any,), u) != 0
 # A place a build names by its site, not by its type (compiler §7.6): an instance's argument (`k ≥ 1`) or result
 # (`k = 0`), a struct type's field, a memory's elements, where the place is typed by an abstract type that is no
 # set. Its type alone would join every value the program keeps at any place of that type (`AbstractVector`,
@@ -423,6 +435,46 @@ function closed_field_site(T::DataType, i::Int)
         fam isa ClosedSite && note_closed_flow!(s, fam)
     end
     return s
+end
+
+# A global variable is a place (compiler §7.6): its binding, the one its module declares (a name imported is its owner's
+# binding), typed by its declared type. Its values are those the output's code stores there, and the value the image
+# holds where no code run at the program's start assigns it: a global an `__init__` assigns is made again when the
+# program starts, and the build's own value never reaches the program.
+const CLOSED_GLOBALS_READ = IdDict{Any,Any}()    # a binding the output's code reads, with its place
+const CLOSED_GLOBALS_AT_STARTUP = IdSet{Any}()   # the bindings that code run at the program's start assigns
+# each global's value before the build's script ran, set by the build's driver: where the script assigns a global that
+# the program's start assigns again, the build warns (`closed_warn_script_globals`)
+const CLOSED_SCRIPT_GLOBALS = IdDict{Any,Any}()
+# the binding a global's name `s` in `m` stands for, where it is a variable (no constant), with its declared type
+function closed_global_binding(m::Module, s::Symbol)
+    world = get_world_counter()
+    b = convert(Core.Binding, GlobalRef(m, s))
+    owner = walk_binding_partition(b, lookup_binding_partition(world, b), world).second
+    kind = binding_kind(owner.second)
+    kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED || return nothing
+    T = kind == PARTITION_KIND_DECLARED ? Any : partition_restriction(owner.second)
+    return Pair{Any,Any}(owner.first, T)
+end
+# the place of the global `s` in `m`: `nothing` for a constant or a name with no variable
+function closed_global_place(m::Module, s::Symbol)
+    bt = closed_global_binding(m, s)
+    bt === nothing && return nothing
+    return Pair{Any,Any}(bt.first, closed_site(bt.first, 0, bt.second))
+end
+# The build warns where its script assigned a global that the program's start assigns again: the program sees the value
+# its start makes, not the script's (`redirect_stdout` in the script that builds a program)
+function closed_warn_script_globals()
+    for b in CLOSED_GLOBALS_AT_STARTUP
+        old = get(CLOSED_SCRIPT_GLOBALS, b, CLOSED_SCRIPT_GLOBALS)
+        old === CLOSED_SCRIPT_GLOBALS && continue
+        gr = (b::Core.Binding).globalref
+        new = isdefinedglobal(gr.mod, gr.name) ? getglobal(gr.mod, gr.name) : nothing
+        new === old && continue
+        Core.println(Core.stderr, "WARNING: the build's script assigned the global `", gr.mod, ".", gr.name,
+                     "`, which the program assigns again when it starts (an `__init__`): the program does not see the script's value")
+    end
+    return nothing
 end
 
 # the object that stands for the type `P` as a place: two equal types with free variables are one place
@@ -514,6 +566,8 @@ function closed_used_reset!()
     empty!(CLOSED_PLACE_OF)
     empty!(CLOSED_UNIONALL_PLACES)
     empty!(CLOSED_SITE_TYPES)
+    empty!(CLOSED_GLOBALS_READ)
+    empty!(CLOSED_GLOBALS_AT_STARTUP)
     CLOSED_USED_PAIRS[] = 0
     closed_memo_reset!()
     return nothing
@@ -569,6 +623,14 @@ function closed_candidates(@nospecialize(p))
     out = nothing
     if X === nothing && closed_record_family(p)
         out = closed_record_candidates(p)
+    elseif X === nothing && closed_contract_type(unwrap_unionall(p))
+        # a closed abstract type with a contract (`IO`): its members by use, the types under it that reach a place
+        # typed by it, as an entry at an abstract type has them
+        R = closed_reaching_places(p)
+        out = Any[]
+        for T in CLOSED_USED_TYPES
+            T <: p && closed_reaches(T, R) && push!(out, T)
+        end
     elseif X !== nothing
         R = closed_reaching_places(p)
         out = closed_candidates_in(X, R, Any[], 0)
@@ -759,7 +821,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     (isconcretetype(T) || has_free_typevars(T)) && return nothing
     u = unwrap_unionall(T)
     family = closed_record_family(T)
-    (u isa DataType && (family || ccall(:jl_is_open_set, Cint, (Any,), u) != 0)) || return nothing
+    (u isa DataType && (family || closed_set_type(u))) || return nothing
     # its members by use at `T`, and the box where the build forgets one at a place typed by `T`; at a
     # record's family, the record types counted there
     cands = closed_candidates(T)
@@ -778,7 +840,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     U, n = um::Tuple{Any,Int}
     n <= MAX_CLOSED_MEMBERS || return nothing
     n == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
-    return (U, n, family ? nothing : closed_wrapper_of(T))
+    return (U, n, (family || closed_contract_type(u)) ? nothing : closed_wrapper_of(T))
 end
 
 # Whether the argument `i` of a call is the object a box holds, `getfield(d::Dynamic, :object)`: never a
@@ -882,7 +944,7 @@ function closed_sparam_bits(argtypes::Vector{Any}, applicable::Vector{MethodMatc
             T = widenconst(a)
             (isconcretetype(T) || has_free_typevars(T)) && continue
             u = unwrap_unionall(T)
-            (u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0) || continue
+            (u isa DataType && closed_set_type(u)) || continue
             d = decl[i]
             isvarargtype(d) && (d = unwrapva(d))
             for j = 1:length(sps)
@@ -911,7 +973,7 @@ function closed_choice_bits(argtypes::Vector{Any}, applicable::Vector{MethodMatc
         # a record known only by its family: the code for each record type, as a session runs it
         closed_record_family(T) && (bits |= UInt32(1) << (i - 2); continue)
         u = unwrap_unionall(T)
-        (u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0) || continue
+        (u isa DataType && closed_set_type(u)) || continue
         for t in applicable
             sig = unwrap_unionall(t.match.spec_types)
             sig isa DataType || continue
@@ -942,7 +1004,7 @@ function closed_set_bits(argtypes::Vector{Any})
         T = widenconst(a)
         (isconcretetype(T) || has_free_typevars(T)) && continue
         u = unwrap_unionall(T)
-        if closed_record_family(T) || (u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0)
+        if closed_record_family(T) || (u isa DataType && closed_set_type(u))
             bits |= UInt32(1) << (i - 2)
         end
     end
@@ -973,7 +1035,7 @@ function closed_has_set_argument(argtypes::Vector{Any})
         isconcretetype(T) && continue
         closed_wrapper_set(T) === nothing || return true
         u = unwrap_unionall(T)
-        u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0 && return true
+        u isa DataType && closed_set_type(u) && return true
         closed_record_family(T) && return true
     end
     return false
@@ -1220,7 +1282,7 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool)
         # opens, where the build forgets a box at a place typed by `p`)
         cands = nothing
         closed = false
-        if closed_rules && ccall(:jl_is_open_set, Cint, (Any,), X) != 0
+        if closed_rules
             cands = closed_candidates(p)
             if cands !== nothing
                 closed = true
@@ -3386,7 +3448,7 @@ end
             end
             # narrowing to a set never leaves the set (compiler §4.10): where the intersection cannot say the part
             # inside it (a kind and a set of type values), the branch's value is of the set
-            if thentype !== Bottom && closed_set_place(tty_ub) && !(thentype <: tty_ub)
+            if thentype !== Bottom && set_type_place(tty_ub) && !(thentype <: tty_ub)
                 thentype = tty_ub
             end
             valid_as_lattice(thentype, true) || (thentype = Bottom)
@@ -6123,7 +6185,7 @@ function conditional_change(𝕃ᵢ::AbstractLattice, currstate::VarTable, condt
         # approximate test for `typ ∩ oldtyp` being better than `oldtyp`
         # since we probably formed these types with `typesubstract`,
         # the comparison is likely simple
-    elseif newtyp isa Type && closed_set_place(newtyp)
+    elseif newtyp isa Type && set_type_place(newtyp)
         # narrowing to a set never leaves the set (compiler §4.10): a set of type values is under no kind in the
         # lattice (`CellType` and `Type`), and the test proved the value a member
     elseif condt.isdefined && then_or_else === :then && vtype.undef

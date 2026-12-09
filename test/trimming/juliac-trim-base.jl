@@ -11,7 +11,18 @@ end
 @eval Base begin
     depwarn(msg, funcsym; force::Bool=false) = nothing
     _assert_tostring(msg) = ""
-    reinit_stdio() = nothing
+    # the program makes its standard streams when it starts, as Julia does (`__init__`, compiler §7.6): the build's own
+    # streams never reach it. A socket at a standard stream is a stream on its descriptor: a trimmed program's types are
+    # final, and Base cannot name Sockets' `TCPSocket` there
+    function init_stdio_socket(handle::Ptr{Cvoid})
+        fd = Ref{OS_HANDLE}()
+        ccall(:uv_fileno, Int32, (Ptr{Cvoid}, Ptr{OS_HANDLE}), handle, fd)
+        @static if Sys.iswindows()
+            return fdio(ccall(:_open_osfhandle, RawFD, (WindowsRawSocket, Int32), fd[], 0))
+        else
+            return fdio(cconvert(Cint, fd[]))
+        end
+    end
     wait_forever() = while true; wait(); end
     JuliaSyntax.enable_in_core!() = nothing
     init_active_project() = ACTIVE_PROJECT[] = nothing

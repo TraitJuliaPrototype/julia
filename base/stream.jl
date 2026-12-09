@@ -299,8 +299,7 @@ function init_stdio(handle::Ptr{Cvoid})
     elseif t == UV_TTY
         io = TTY(handle, StatusOpen)
     elseif t == UV_TCP
-        Sockets = require_stdlib(PkgId(UUID((0x6462fe0b_24de_5631, 0x8697_dd941f90decc)), "Sockets"))
-        io = Sockets.TCPSocket(handle, StatusOpen)
+        io = init_stdio_socket(handle)
     elseif t == UV_NAMED_PIPE
         io = PipeEndpoint(handle, StatusOpen)
     else
@@ -308,6 +307,13 @@ function init_stdio(handle::Ptr{Cvoid})
     end
     iolock_end()
     return io
+end
+
+# a standard stream that is a socket: Sockets' `TCPSocket`. A trimmed program, whose types are final, makes it a stream
+# on the socket's descriptor (compiler §7.6): Base cannot name a type of Sockets there (`test/trimming`)
+function init_stdio_socket(handle::Ptr{Cvoid})
+    Sockets = require_stdlib(PkgId(UUID((0x6462fe0b_24de_5631, 0x8697_dd941f90decc)), "Sockets"))
+    return Sockets.TCPSocket(handle, StatusOpen)
 end
 
 """

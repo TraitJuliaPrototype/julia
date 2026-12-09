@@ -1994,16 +1994,79 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
             elseif f === Core.memoryrefget
                 R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
                 push!(out, R isa DataType && isconcretetype(R) && R <: GenericMemoryRef ? closed_site(R, 0, R.parameters[2]) : T)
+            elseif f === getglobal
+                g = closed_global_read!(argextype(stmt.args[2], src, sptypes, argts), argextype(stmt.args[3], src, sptypes, argts))
+                push!(out, g === nothing ? T : g)
             else
                 push!(out, T)
             end
+        elseif stmt isa GlobalRef
+            g = closed_global_read!(Const(stmt.mod), Const(stmt.name))
+            push!(out, g === nothing ? T : g)
         else
             push!(out, T)
         end
+    elseif x isa GlobalRef
+        g = closed_global_read!(Const(x.mod), Const(x.name))
+        push!(out, g === nothing ? widenconst(argextype(x, src, sptypes, argts)) : g)
     else
         push!(out, widenconst(argextype(x, src, sptypes, argts)))
     end
     return out
+end
+# a read of a global variable (compiler §7.6): its place, noted as read; `nothing` where the module and name are not
+# known, or name a constant
+function closed_global_read!(@nospecialize(M), @nospecialize(s))
+    (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return nothing
+    bp = closed_global_place(M.val::Module, s.val::Symbol)
+    bp === nothing && return nothing
+    CLOSED_GLOBALS_READ[bp.first] = bp.second
+    return bp.second
+end
+# a store to a global variable: the value goes to its place; noted as made at the program's start where code an
+# `__init__` reaches makes it
+function closed_note_global_store!(@nospecialize(M), @nospecialize(s), @nospecialize(v), src::CodeInfo,
+                                   sptypes::Vector{VarState}, argts::Vector{Any}, @nospecialize(mi), startup::Bool)
+    M = argextype(M, src, sptypes, argts)
+    s = argextype(s, src, sptypes, argts)
+    (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return nothing
+    bp = closed_global_place(M.val::Module, s.val::Symbol)
+    bp === nothing && return nothing
+    startup && push!(CLOSED_GLOBALS_AT_STARTUP, bp.first)
+    closed_note_value!(v, bp.second, src, sptypes, argts, mi)
+    return nothing
+end
+# The instances that code run at the program's start reaches (compiler §7.6): each module's `__init__` in the build's
+# output, and what its code invokes
+function closed_startup_instances(codeinfos::Vector{Any})
+    srcs = IdDict{Any,Vector{Any}}()
+    work = Any[]
+    mi = nothing
+    for item in codeinfos
+        if item isa CodeInstance
+            mi = get_ci_mi(item)
+        elseif item isa CodeInfo && mi isa MethodInstance
+            push!(get!(() -> Any[], srcs, mi), item)
+            m = mi.def
+            m isa Method && m.name === :__init__ && push!(work, mi)
+        end
+    end
+    seen = IdSet{Any}()
+    while !isempty(work)
+        mi = pop!(work)
+        mi in seen && continue
+        push!(seen, mi)
+        for src in get(srcs, mi, Any[])
+            for stmt in (src::CodeInfo).code
+                isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+                isexpr(stmt, :invoke) || continue
+                e = stmt.args[1]
+                cmi = e isa CodeInstance ? get_ci_mi(e) : e
+                cmi isa MethodInstance && push!(work, cmi)
+            end
+        end
+    end
+    return seen
 end
 function closed_note_constant!(@nospecialize(v), @nospecialize(P), depth::Int)
     T = typeof(v)
@@ -2085,6 +2148,7 @@ function closed_note_used!(codeinfos::Vector{Any})
     spec = nothing
     curmi = nothing
     seen = IdSet{Any}()
+    startup = closed_startup_instances(codeinfos)
     for item in codeinfos
         if item isa CodeInstance
             rt = item.rettype
@@ -2185,6 +2249,11 @@ function closed_note_used!(codeinfos::Vector{Any})
                     R isa DataType && R <: GenericMemoryRef &&
                         closed_note_value!(stmt.args[3], isconcretetype(R) ? closed_site(R, 0, R.parameters[2]) : R.parameters[2],
                                            src, sptypes, argts, curmi)
+                elseif (f === setglobal! || f === Core.swapglobal! || f === Core.setglobalonce!) && length(stmt.args) >= 4
+                    # a store to a global variable (compiler §7.6)
+                    closed_note_global_store!(stmt.args[2], stmt.args[3], stmt.args[4], src, sptypes, argts, curmi, curmi in startup)
+                elseif f === Core.replaceglobal! && length(stmt.args) >= 5
+                    closed_note_global_store!(stmt.args[2], stmt.args[3], stmt.args[5], src, sptypes, argts, curmi, curmi in startup)
                 elseif (f === setfield! || f === Core.swapfield!) && length(stmt.args) >= 4
                     O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
                     nm = argextype(stmt.args[3], src, sptypes, argts)
@@ -2195,6 +2264,12 @@ function closed_note_used!(codeinfos::Vector{Any})
                 end
             end
         end
+    end
+    # the value the image holds in each global the code reads, where no code run at the program's start assigns it
+    for (b, P) in CLOSED_GLOBALS_READ
+        b in CLOSED_GLOBALS_AT_STARTUP && continue
+        gr = (b::Core.Binding).globalref
+        isdefinedglobal(gr.mod, gr.name) && closed_note_constant!(getglobal(gr.mod, gr.name), P, 0)
     end
     grew = CLOSED_USED_PAIRS[] > n
     grew && closed_memo_reset!()
@@ -2294,6 +2369,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         closed_build_reinfer!(latest, stale)
         closed_invalidate_callers!(codeinfos, stale, latest)
     end
+    trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
     if trim_mode != TRIM_NO && latest > 0 && ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
         mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), latest)
