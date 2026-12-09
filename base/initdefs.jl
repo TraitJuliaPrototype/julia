@@ -419,7 +419,10 @@ end
 
 ## atexit: register exit hooks ##
 
-const atexit_hooks = Callable[]
+# The hooks are kept as `Core.Callable`s (open issue 272, C-171): a closed build branches over the hooks the program
+# registers, each called by its own type's code (`_run_atexit_hook`), where `Union{Function, Type}` left the call to
+# dispatch, which no trimmed program resolves.
+const atexit_hooks = Core.Callable[]
 const _atexit_hooks_lock = ReentrantLock()
 global _atexit_hooks_finished::Bool = false
 
@@ -481,18 +484,30 @@ function _atexit(exitcode::Cint)
 
             f = popfirst!(atexit_hooks)
         end
-        try
-            if hasmethod(f, (Cint,))
-                f(exitcode)
-            else
-                f()
-            end
-        catch ex
-            showerror(stderr, ex)
-            show_backtrace(stderr, catch_backtrace())
-            println(stderr)
-        end
+        _run_atexit_hook(f, exitcode)
     end
+end
+
+# one hook, compiled for its own type: its static parameter is bound by the hook, so a closed build branches over the
+# members of `Core.Callable` the program stores in `atexit_hooks` (compiler §7.6)
+function _run_atexit_hook(f::F, exitcode::Cint) where {F}
+    try
+        if hasmethod(f, (Cint,))
+            f(exitcode)
+        else
+            f()
+        end
+    catch ex
+        _atexit_report(ex)
+    end
+    return nothing
+end
+# a hook's error, reported where the hook ran (a build reports it through `showerror_nostdio`: a trimmed program
+# prints an error of a type it does not know by `jl_static_show`)
+function _atexit_report(@nospecialize(ex))
+    showerror(stderr, ex)
+    show_backtrace(stderr, catch_backtrace())
+    println(stderr)
 end
 
 ## postoutput: register post output hooks ##
