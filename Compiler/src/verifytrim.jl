@@ -17,6 +17,8 @@ using ..Compiler:
      pop!, popfirst!, push!, pushfirst!, reinterpret, reverse!, reverse, setindex!,
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
+     findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck,
+     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -288,6 +290,42 @@ function may_dispatch(@nospecialize ftyp)
     end
 end
 
+# A statement's argument's type; an argument's from the instance's signature where the code keeps no slot types
+function verify_argtype(@nospecialize(a), codeinfo::CodeInfo, sptypes::Vector{VarState}, mi::MethodInstance)
+    if a isa Core.Argument && codeinfo.slottypes === nothing && mi.def isa Method
+        ps = Any[(unwrap_unionall(mi.specTypes)::DataType).parameters...]
+        n = Int((mi.def::Method).nargs)
+        if (mi.def::Method).isva && length(ps) >= n - 1
+            ps = Any[ps[1:n-1]..., Tuple{ps[n:end]...}]
+        end
+        return a.n <= length(ps) ? ps[a.n] : Any
+    end
+    return widenconst(argextype(a, codeinfo, sptypes))
+end
+
+# A "no method" (traits §14, compiler §2.7): `Core.throw_methoderror(f, args…)` where no method applies at the types
+# the statement knows, or the call is ambiguous at them (concrete types that more than one method takes, none the
+# most specific). Where a method applies, the statement is the rest of a split (a union's other member, a value the
+# build did not count) and is no fault. An empty string where it is none
+function verify_no_method(interp::NativeInterpreter, stmt::Expr, codeinfo::CodeInfo, sptypes::Vector{VarState},
+                          mi::MethodInstance)
+    ts = Any[]
+    for k in 2:length(stmt.args)
+        t = verify_argtype(stmt.args[k], codeinfo, sptypes, mi)
+        t === Union{} && return ""       # (a statement no value reaches)
+        isvarargtype(t) && return ""
+        push!(ts, t)
+    end
+    isempty(ts) && return ""
+    tt = argtypes_to_type(ts)
+    tt === Union{} && return ""
+    result = findall(tt, method_table(interp); limit = -1)
+    result === nothing && return ""      # (more methods than a lookup lists: some apply)
+    isempty(result.matches) && return "no method: no method of the call applies at the types it knows"
+    (result.ambig && isdispatchtuple(tt)) && return "no method: the call is ambiguous at the types it knows"
+    return ""
+end
+
 function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance, codeinfo::CodeInfo, inspected::IdSet{CodeInstance}, caches::IdDict{MethodInstance,CodeInstance}, parents::ParentMap, errors::ErrorList,
                               policies::IdDict{MethodInstance,UInt8} = IdDict{MethodInstance,UInt8}())
     mi = get_ci_mi(codeinst)
@@ -347,6 +385,15 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 #TODO: detect if f !== Core.Intrinsics.atomic_pointermodify (see statement_cost), otherwise error
                 continue
             elseif ftyp <: Builtin
+                if Core.throw_methoderror isa ftyp
+                    # a call no method takes is an error of its own kind (traits §14); a statement no value
+                    # reaches (a closed build's set with no member, compiler §7.6) is none
+                    flags = codeinfo.ssaflags
+                    (i <= length(flags) && has_flag(flags[i], IR_FLAG_NO_MEMBER)) && continue
+                    nm = verify_no_method(interp, stmt, codeinfo, sptypes, mi)
+                    isempty(nm) || push!(errors, false => CallMissing(codeinst, codeinfo, sptypes, i, nm))
+                    continue
+                end
                 if !may_dispatch(ftyp)
                     continue
                 end
@@ -401,6 +448,11 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                     error = "trim verification not yet implemented for builtin `Core.memoryrefmodify!`"
                 else @assert false "unexpected builtin" end
             else
+                # a package's check (compiler §2.7): an operation's call at a set with no member yet, which a
+                # program's build branches over the members it has
+                flags = codeinfo.ssaflags
+                (i <= length(flags) && has_flag(flags[i], IR_FLAG_OPEN_SET) &&
+                 interp.closed isa ClosedCheck && (interp.closed::ClosedCheck).package) && continue
                 error = "unresolved call"
             end
             extyp = argextype(SSAValue(i), codeinfo, sptypes)

@@ -420,8 +420,13 @@ mutable struct ClosedCheck
     # replayed while its code holds; and the members each split was inferred with, by set type
     results::IdDict{MethodInstance,Vector{Any}}
     counts::IdDict{Any,Int}
+    # the check of a package, not of a program (compiler §2.7): a set's members are not final, so an operation's
+    # call at a set with no member is typed by its declared result (a build branches over the members there),
+    # not a "no method" fact, and the code after it is checked (traits §14)
+    package::Bool
 end
-ClosedCheck(@nospecialize(overlay)) = ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}())
+ClosedCheck(@nospecialize(overlay); package::Bool = false) =
+    ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package)
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();

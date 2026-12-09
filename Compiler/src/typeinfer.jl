@@ -2449,10 +2449,11 @@ function closed_holds_code(mi::MethodInstance, owner::ClosedCheck)
 end
 
 function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
-                      keep::Union{Nothing,ClosedCheck} = nothing)
+                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false)
     # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
-    # any code is, by the definitions after it, and the code that read the program's members is inferred again
-    owner = keep === nothing ? ClosedCheck(overlay) : keep
+    # any code is, by the definitions after it, and the code that read the program's members is inferred again.
+    # A package's check (`package`, compiler §2.7) or a program's: a kept check is of the mode it was made in
+    owner = keep === nothing ? ClosedCheck(overlay; package) : keep
     inf_params = InferenceParams(; force_enable_inference = true)
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     codeinfos = []
@@ -2497,7 +2498,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             ccall(:jl_member_queue_drain, Cint, ())
             # in a kept check's first round, members that differ from its splits' (an edit)
             changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
-            (rounds < 16 && (changed || closed_candidates_grew())) || closed_no_member_round(rounds) || break
+            # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
+            (rounds < 16 && (changed || closed_candidates_grew())) || (!owner.package && closed_no_member_round(rounds)) || break
             rounds += 1
             # the check's code holds from round to round (its trees are kept): every instance whose inference read the
             # members, in this round or an earlier one, is inferred again, with its callers

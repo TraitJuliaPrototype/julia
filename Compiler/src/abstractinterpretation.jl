@@ -338,6 +338,10 @@ closed_build(interp::NativeInterpreter) = interp.closed !== nothing || closed_bu
 closed_process() = JLOptions().trim != 0
 closed_process(::AbstractInterpreter) = closed_process()
 closed_process(interp::NativeInterpreter) = interp.closed !== nothing || closed_process()
+# A package's check (compiler §2.7): its sets gain members in the programs that use it, so a set with no member is
+# no "no method" fact: an operation's call there is typed by its declared result and the code after it is checked
+closed_package(::AbstractInterpreter) = false
+closed_package(interp::NativeInterpreter) = (c = interp.closed; c isa ClosedCheck && c.package)
 
 # The types a closed build forgets, and where (compiler §7.6): the concrete type of each value its
 # compiled code passes to a place whose type does not keep it (a field, an array's element, a variable,
@@ -918,6 +922,8 @@ end
 # §7.6): a "no method" fact. The call raises `MethodError`; the inliner puts the error in its place.
 closed_no_member(@nospecialize(rt)) =
     CallMeta(Union{}, MethodError, Effects(), SplitCallInfo(UnionSplitInfo(MethodMatchInfo[]), rt, true))
+# whether a split's info is `closed_no_member`'s: a split with no branch at all
+closed_no_member_info(info::SplitCallInfo) = info.closed && info.info isa UnionSplitInfo && isempty((info.info::UnionSplitInfo).split)
 
 # The arguments known only by their trait (typed by a set instance) that bind a static parameter of a
 # matched method, which the call leaves unbound: bit `i - 2` for the argument `i` (compiler §7.6).
@@ -1259,7 +1265,7 @@ end
 # `MAX_OPERATION_SPLITS` candidates of its set or type that are of that type (at an intersection, the
 # first component's candidates that are members of all). The candidates are read without an edge: a
 # member registered later reaches the fallback.
-function operation_split_type(@nospecialize(atype), closed_rules::Bool)
+function operation_split_type(@nospecialize(atype), closed_rules::Bool, package::Bool = false)
     tt = unwrap_unionall(atype)::DataType
     # asserted: at an argument typed `Type{Tuple{…}}` (a specialization of the image) the field infers `Any`
     ps = getfield(tt, :parameters)::SimpleVector
@@ -1297,9 +1303,10 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool)
             n += 1
         end
         # (a closed build's set with no member of `p`'s type: `Union{}`, a "no method" fact, in the last
-        # rounds)
+        # rounds; in a package's check `Union{}` at once, the call then typed by its declared result)
         if n == 0
             closed || return nothing
+            package && return (i, U, closed)
             CLOSED_NO_MEMBER[] || (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         end
         n <= (closed ? MAX_CLOSED_MEMBERS : MAX_CLOSED_SPLITS) || return nothing
@@ -1354,7 +1361,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # in every world it runs in, a member of a pattern before its first use among them; nothing is
         # trusted where the result is `Any`)
         opeffects = drt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
-        split = operation_split_type(atype, closed_build(interp))
+        package = closed_package(interp)
+        split = operation_split_type(atype, closed_build(interp), package)
         split === nothing && return Future(CallMeta(drt, Any, opeffects, DeclaredResultInfo(drt)))
         # asserted, as the compiler's own results are: inferred while the compiler bootstraps itself,
         # an untyped index made `newargs[i]` a dynamic call whose edges any new integer constructor
@@ -1365,11 +1373,16 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # (no member but a box, in the rounds before "no member" is a fact: the call as it is)
             if U === Union{} && !CLOSED_NO_MEMBER[]
                 CLOSED_NO_MEMBER_MET[] = true
-                return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt)))
+                return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt, package)))
             end
         end
-        # a closed build's operation on a set with no member: the call raises `MethodError` (§7.6)
-        U === Union{} && return Future(closed_no_member(drt))
+        if U === Union{}
+            # a package's check (§2.7): the call at its declared result, which a program's build branches over the
+            # members it has (traits §14: a set with no member yet passes no code vacuously)
+            package && return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt, true)))
+            # a closed build's operation on a set with no member: the call raises `MethodError` (§7.6)
+            return Future(closed_no_member(drt))
+        end
         newargs = copy(argtypes)
         newargs[i] = U
         # each branch knows the value's type, a candidate: a branch served by a method at the set runs
@@ -4554,6 +4567,10 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
     n <= MAX_CLOSED_MEMBERS || return nothing
     U !== Union{} && closed_box_object(arginfo, 1, sv) && (U = closed_drop_boxes(U))
     if U === Union{}
+        # a package's check (§2.7): the call at its declared signature's result, `S`, as an operation's call
+        # (traits §14); with no signature, the call as it is
+        closed_package(interp) && return S === nothing ? nothing :
+            Future(CallMeta(S, Any, callable_effects(interp, S), CallableCallInfo(S, nothing, true)))
         CLOSED_NO_MEMBER[] || (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         return Future(closed_no_member(S === nothing ? Any : S))
     end

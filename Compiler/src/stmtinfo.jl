@@ -29,10 +29,14 @@ add_edges_impl(::Vector{Any}, ::NoCallInfo) = nothing
 
 A call of an operation of a set at a receiver typed by the set (compiler §7.1): inferred as the
 operation's declared result `rt`. The call stays a dynamic call and its result is asserted to `rt`.
+`open`: in a package's check (§2.7), the call at a set with no member yet, which a program's build
+branches over the members it has; the check's verifier takes it as resolved.
 """
 struct DeclaredResultInfo <: CallInfo
     rt::Any
+    open::Bool
 end
+DeclaredResultInfo(@nospecialize(rt)) = DeclaredResultInfo(rt, false)
 add_edges_impl(::Vector{Any}, ::DeclaredResultInfo) = nothing
 
 """
@@ -45,7 +49,9 @@ to `rt`.
 struct CallableCallInfo <: CallInfo
     rt::Any
     A::Any
+    open::Bool      # as `DeclaredResultInfo`'s: a package's check, a `Callable` with no member yet
 end
+CallableCallInfo(@nospecialize(rt), @nospecialize(A)) = CallableCallInfo(rt, A, false)
 add_edges_impl(::Vector{Any}, ::CallableCallInfo) = nothing
 
 """
