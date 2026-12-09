@@ -1960,6 +1960,18 @@ function closed_unfollowed!(@nospecialize(T), id::Int, @nospecialize(stmt))
     length(v) < 8 && !any(p -> (p::Pair{Int,Any}).first == id, v) && push!(v, Pair{Int,Any}(id, stmt))
     return nothing
 end
+# a call the code leaves to dispatch when it runs: of a function that is no builtin, or applied to an iterator's
+# elements by `Core._apply_iterate` (the verifier's unresolved calls)
+function closed_dispatched_call(stmt::Expr, src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any})
+    isempty(stmt.args) && return false
+    ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
+    ft <: Core.Builtin || return true
+    if Core._apply_iterate isa ft && length(stmt.args) >= 3
+        gt = widenconst(argextype(stmt.args[3], src, sptypes, argts))
+        return !(gt <: Core.Builtin)
+    end
+    return false
+end
 # The places the value `x` comes from in the code of `mi` (compiler §7.6): an argument's site, a callee's result's,
 # a field's, a memory's elements', followed through φ-nodes and narrowings; else the value's type's place.
 function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
@@ -1986,6 +1998,9 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
             cmi = edge isa CodeInstance ? get_ci_mi(edge) : edge
             # (the site at the callee's own result type, as its code returns there)
             push!(out, cmi isa MethodInstance ? closed_site(cmi, 0, edge isa CodeInstance ? widenconst(edge.rettype) : T) : T)
+        elseif isexpr(stmt, :call) && closed_dispatched_call(stmt, src, sptypes, argts)
+            # a call left to dispatch passes no value on: the build refuses it (its verifier), and where a later round
+            # resolves it, its targets' results are its sites (compiler §7.6)
         elseif isexpr(stmt, :call) && length(stmt.args) >= 3
             f = singleton_type(widenconst(argextype(stmt.args[1], src, sptypes, argts)))
             if f === getfield
