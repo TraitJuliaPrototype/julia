@@ -18,7 +18,7 @@ using ..Compiler:
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
-     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER,
+     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -33,6 +33,27 @@ struct CallMissing <: Exception
     sptypes::Vector{VarState}
     stmtidx::Int
     desc::String
+end
+
+# A "no method" (rule 15; traits §14, compiler §2.7), with who answers for it. Two attributions:
+# - the severity, by the owner of the frame: the method of the statement's innermost inlining scope (a `Symbol` scope
+#   gives way to the next outer one with a method), and each owned frame above it on a chain whose calls can only raise
+#   because of it (lifting). The method's own mode first, then its module's; else the program's own code (the entry
+#   methods' modules and their submodules), refused where the program asks to be fully typed;
+# - the recipients: the owners of the failing call's function and argument types, at any depth (Lemma O, facts §3).
+const NOMETHOD_COUNTED = 0    # code of no mode that is not the program's (Base's, a plain package's): counted per owner
+const NOMETHOD_REPORTED = 1   # code in `@warn_not_fully_typed`; a plain program's own code in a build that does not ask
+const NOMETHOD_REFUSED = 2    # code in `@enforce_fully_typed`; the program's own code where the program asks
+
+struct NoMethod <: Exception
+    site::CallMissing
+    types::Vector{Any}        # the failing call's function and argument types, as the statement knows them
+    severity::Int             # the highest of the frames' that answer for it
+    owner::Any                # the Method of the statement's frame, or `nothing`
+    owner_severity::Int
+    why::String               # why the statement's frame has its severity
+    lifted::Vector{Any}       # the owned frames above it whose call can only raise: (method, file, line, callee, severity)
+    recipients::Vector{Any}   # the modules that own the call's function and argument types
 end
 
 struct CCallableMissing <: Exception
@@ -228,6 +249,57 @@ function verify_print_error(io::IO, desc::CallMissing, parents::ParentMap, warn:
     nothing
 end
 
+function verify_print_error(io::IO, nm::NoMethod, parents::ParentMap, warn::Bool)
+    (; codeinst, codeinfo, sptypes, stmtidx, desc) = nm.site
+    frames = verify_create_stackframes(codeinst, stmtidx, parents)
+    color = warn ? Base.warn_color() : Base.error_color()
+    printstyled(io, desc; color=color, bold=true)
+    print(io, " from statement ")
+    verify_print_stmt(io, codeinfo, sptypes, stmtidx)
+    print(io, "\n")
+    verify_print_attribution(io, nm)
+    Base.show_backtrace(io, frames)
+    print(io, "\n\n")
+    nothing
+end
+
+verify_severity_word(s::Int) = s == NOMETHOD_REFUSED ? "refused" : s == NOMETHOD_REPORTED ? "reported" : "counted"
+
+function verify_print_method(io::IO, @nospecialize(m))
+    if m isa Method
+        print(io, m.module, ".", m.name, " (", m.file, ":", m.line, ")")
+    else
+        print(io, "an unknown method")
+    end
+end
+
+function verify_print_attribution(io::IO, nm::NoMethod)
+    print(io, "  its frame: ")
+    verify_print_method(io, nm.owner)
+    print(io, ", ", verify_severity_word(nm.owner_severity), ": ", nm.why)
+    for x in nm.lifted
+        (lm, file, line, callee, sev) = x
+        print(io, "\n  ", verify_severity_word(sev), " at ", file, ":", line, ", in ")
+        verify_print_method(io, lm)
+        print(io, ": its call of ")
+        if callee isa MethodInstance
+            print(io, callee.specTypes)
+        elseif callee isa Method
+            print(io, callee.name)
+        else
+            print(io, callee)
+        end
+        print(io, " can only raise it")
+    end
+    print(io, "\n  the owners of the call's function and argument types: ")
+    for k in 1:length(nm.recipients)
+        k > 1 && print(io, ", ")
+        print(io, nm.recipients[k])
+    end
+    print(io, "\n")
+    nothing
+end
+
 function verify_print_error(io::IO, desc::CCallableMissing, ::ParentMap, warn::Bool)
     color = warn ? Base.warn_color() : Base.error_color()
     printstyled(io, desc.desc; color=color, bold=true)
@@ -332,8 +404,254 @@ function verify_no_method(interp::NativeInterpreter, stmt::Expr, codeinfo::CodeI
     return "no method: no method of the call applies at the types it knows"
 end
 
+# The failing call's function and argument types, as the statement `Core.throw_methoderror(f, args…)` knows them
+function verify_call_types(stmt::Expr, codeinfo::CodeInfo, sptypes::Vector{VarState}, mi::MethodInstance)
+    ts = Any[]
+    for k in 2:length(stmt.args)
+        push!(ts, verify_argtype(stmt.args[k], codeinfo, sptypes, mi))
+    end
+    return ts
+end
+
+## who answers for a "no method" (rule 15; traits §14, compiler §2.7) ##
+
+struct NoMethodContext
+    program::Vector{Any}      # the modules whose code, with their submodules', is the program's own
+    asked::Bool               # the program asks to be fully typed: a check, a build's driver
+    package::Bool             # a package's check (`fully_typed(…; package = true)`)
+    srcs::IdDict{CodeInstance,CodeInfo}
+    callers::IdDict{CodeInstance,Vector{Any}}               # each code instance's callers: (code instance, statement)
+    scopes::IdDict{CodeInstance,Vector{Vector{LineInfoNode}}}  # each statement's inlining scopes, outermost first
+end
+
+# whether `m` is `root` or one of its submodules
+function verify_in_module(m::Module, root::Module)
+    while true
+        m === root && return true
+        p = Base.parentmodule(m)
+        p === m && return false
+        m = p
+    end
+end
+
+# the method of an inlining scope, or `nothing` (a `Symbol` scope: a macro's expansion, code of no method)
+function verify_scope_method(@nospecialize(def))
+    def isa CodeInstance && (def = get_ci_mi(def))
+    def isa MethodInstance && (def = def.def)
+    return def isa Method ? def : nothing
+end
+
+# A frame's severity and why: the method's own mode first, then its module's (`jl_method_fully_typed`); else the
+# program's own code, refused where the program asks and reported (a warning, as on Julia without the design) in a
+# build that does not; else counted
+function verify_frame_severity(m::Method, cx::NoMethodContext)
+    mode = method_fully_typed(m)
+    mode == 2 && return (NOMETHOD_REFUSED, "in `@enforce_fully_typed`")
+    mode == 1 && return (NOMETHOD_REPORTED, "in `@warn_not_fully_typed`")
+    for p in cx.program
+        if p isa Module && verify_in_module(m.module, p)
+            return cx.asked ? (NOMETHOD_REFUSED, "the program's own code, which asks to be fully typed") :
+                              (NOMETHOD_REPORTED, "the program's own code, in a build that does not ask to be fully typed")
+        end
+    end
+    return (NOMETHOD_COUNTED, "in code of no mode, not the program's: it raises `MethodError` as in a session")
+end
+
+# The stand-in clause of rule 15: in a package's check, a "no method" whose call holds a stand-in or a set of the
+# checked module is that module's, in whatever frame it is (`sum` over a type with `+` and no `zero`: the remedy is
+# the contract). The package check's (W-192 FT-4), with the opaque stand-in (FT-2): until then no statement is the
+# checked module's by its types alone
+verify_standin_owned(types::Vector{Any}, cx::NoMethodContext) = false
+
+# the owners of a type's names, at any depth (Lemma O, facts §3): a function's type names the function's owner
+function verify_type_modules!(mods::Vector{Any}, @nospecialize(t), depth::Int = 0)
+    depth > 6 && return mods
+    if isvarargtype(t)
+        isdefined(t, :T) && verify_type_modules!(mods, t.T, depth + 1)
+    elseif t isa Union
+        verify_type_modules!(mods, t.a, depth + 1)
+        verify_type_modules!(mods, t.b, depth + 1)
+    elseif t isa Core.UnionAll
+        verify_type_modules!(mods, unwrap_unionall(t), depth + 1)
+    elseif t isa Core.TypeVar
+        verify_type_modules!(mods, t.ub, depth + 1)
+    elseif t isa DataType
+        if t.name !== Type.body.name           # (`Type{T}` names `T`'s owner, not `Type`'s)
+            m = t.name.module
+            m in mods || push!(mods, m)
+        end
+        for p in t.parameters
+            (p isa Type || p isa Core.TypeVar) && verify_type_modules!(mods, p, depth + 1)
+        end
+    end
+    return mods
+end
+
+# each statement's inlining scopes, outermost (the code instance's own method) first
+function verify_all_scopes(cx::NoMethodContext, ci::CodeInstance)
+    v = get(cx.scopes, ci, nothing)
+    v === nothing || return v
+    src = get(cx.srcs, ci, nothing)
+    v = Vector{Vector{LineInfoNode}}()
+    if src isa CodeInfo
+        for j in 1:length(src.code)
+            sc = LineInfoNode[]
+            append_scopes!(sc, j, ci.debuginfo, :var"unknown scope")
+            push!(v, sc)
+        end
+    end
+    cx.scopes[ci] = v
+    return v
+end
+
+verify_same_scope(a::LineInfoNode, b::LineInfoNode) = a.method === b.method && a.file === b.file && a.line == b.line
+
+# whether statement `j` lies in the inlined call at depth `d` that statement `idx` lies in: the same scopes above `d`
+# (the same call lines), the same method at `d`
+function verify_in_region(all::Vector{Vector{LineInfoNode}}, idx::Int, j::Int, d::Int)
+    (1 <= j <= length(all)) || return false
+    si = all[idx]; sj = all[j]
+    length(sj) >= d || return false
+    for k in 1:(d - 1)
+        verify_same_scope(sj[k], si[k]) || return false
+    end
+    return sj[d].method === si[d].method
+end
+
+# Whether the inlined call at depth `d` of statement `idx` can only raise: no statement of it leads out of it, to
+# code of its caller or to a return. Read on the code as compiled, so a constant the call was inferred with counts
+function verify_region_only_raises(cx::NoMethodContext, ci::CodeInstance, idx::Int, d::Int)
+    src = get(cx.srcs, ci, nothing)
+    src isa CodeInfo || return false
+    all = verify_all_scopes(cx, ci)
+    length(all) == length(src.code) || return false
+    code = src.code
+    n = length(code)
+    types = src.ssavaluetypes
+    for j in 1:n
+        verify_in_region(all, idx, j, d) || continue
+        st = code[j]
+        if st isa Core.ReturnNode
+            isdefined(st, :val) && return false
+        elseif st isa Core.GotoNode
+            verify_in_region(all, idx, st.label, d) || return false
+        elseif st isa Core.GotoIfNot
+            (verify_in_region(all, idx, st.dest, d) && verify_in_region(all, idx, j + 1, d)) || return false
+        elseif st isa Core.EnterNode
+            (st.catch_dest == 0 || verify_in_region(all, idx, st.catch_dest, d)) || return false
+            verify_in_region(all, idx, j + 1, d) || return false
+        else
+            types isa Vector{Any} && j <= length(types) && types[j] === Union{} && continue  # (it raises)
+            verify_in_region(all, idx, j + 1, d) || return false
+        end
+    end
+    return true
+end
+
+# Lifting (rule 15): the owned frames above the statement's frame on each chain of calls that can only raise because
+# of it: an inlined call whose code has no way out, a call of a code instance whose result is `Union{}`. The first
+# owned frame on each chain, named at its line, with the call it makes there
+function verify_lift(cx::NoMethodContext, ci0::CodeInstance, idx0::Int, depth0::Int)
+    lifted = Any[]
+    queue = Any[]
+    visited = IdDict{Any,Bool}()
+    # the statement's frame is at `depth0`: its call from the frame above it can only raise where its code has no way out
+    if depth0 >= 2
+        verify_region_only_raises(cx, ci0, idx0, depth0) && push!(queue, (ci0, idx0, depth0 - 1, nothing))
+    else
+        push!(queue, (ci0, idx0, 0, nothing))
+    end
+    steps = 0
+    while !isempty(queue) && steps < 1000
+        steps += 1
+        (ci, idx, L, invoked) = popfirst!(queue)
+        all = verify_all_scopes(cx, ci)
+        scopes = idx <= length(all) ? all[idx] : LineInfoNode[]
+        stop = false
+        while L >= 1 && L <= length(scopes)
+            m = verify_scope_method(scopes[L].method)
+            if m !== nothing
+                sev, _ = verify_frame_severity(m, cx)
+                if sev > NOMETHOD_COUNTED
+                    # the call it makes there: the inlined callee's instance, or the code instance it invokes
+                    callee = L < length(scopes) ? scopes[L + 1].method :
+                             invoked isa CodeInstance ? get_ci_mi(invoked) : nothing
+                    push!(lifted, (m, scopes[L].file, Int(scopes[L].line), callee, sev))
+                    stop = true
+                    break
+                end
+            end
+            # the call of the frame above can only raise where the inlined code of frame `L` has no way out (a `Symbol`
+            # scope, a macro's expansion, is no call: part of the frame above it)
+            if L >= 2 && m !== nothing
+                verify_region_only_raises(cx, ci, idx, L) || (stop = true; break)
+            end
+            L -= 1
+        end
+        stop && continue
+        # every frame of this code instance raises: its callers' calls of it can only raise where its result is `Union{}`
+        ci.rettype === Union{} || continue
+        for (pci, pidx) in get(cx.callers, ci, Any[])
+            key = (pci, pidx)
+            haskey(visited, key) && continue
+            visited[key] = true
+            pall = verify_all_scopes(cx, pci)
+            pidx <= length(pall) || continue
+            # the caller's frame that holds the call: the innermost scope at its statement
+            push!(queue, (pci, pidx, length(pall[pidx]), ci))
+        end
+    end
+    return lifted
+end
+
+# Each "no method"'s severity and recipients (rule 15), once every caller is known. An error where it is refused; a
+# warning where it is reported or counted (a build prints the counted ones by owner, in one line)
+function verify_attribute_no_methods!(errors::ErrorList, cx::NoMethodContext)
+    for k in 1:length(errors)
+        e = errors[k].second
+        e isa NoMethod || continue
+        site = e.site
+        ci, idx = site.codeinst, site.stmtidx
+        # the statement's frame: the method of its innermost scope with one
+        scopes = LineInfoNode[]
+        append_scopes!(scopes, idx, ci.debuginfo, :var"unknown scope")
+        owner = nothing
+        depth = 1
+        for d in length(scopes):-1:1
+            m = verify_scope_method(scopes[d].method)
+            if m !== nothing
+                owner = m
+                depth = d
+                break
+            end
+        end
+        if owner === nothing
+            def = get_ci_mi(ci).def
+            def isa Method && (owner = def)
+        end
+        osev, why = owner isa Method ? verify_frame_severity(owner, cx) :
+                    (NOMETHOD_COUNTED, "in code of no method")
+        # the stand-in clause: a package's check (FT-4)
+        if cx.package && verify_standin_owned(e.types, cx)
+            osev, why = NOMETHOD_REFUSED, "its call holds a stand-in or a set of the checked module"
+        end
+        lifted = verify_lift(cx, ci, idx, depth)
+        sev = osev
+        for x in lifted
+            sev = max(sev, x[5]::Int)
+        end
+        rec = Any[]
+        for t in e.types
+            verify_type_modules!(rec, t)
+        end
+        errors[k] = (sev != NOMETHOD_REFUSED) => NoMethod(site, e.types, sev, owner, osev, why, lifted, rec)
+    end
+    return errors
+end
+
 function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance, codeinfo::CodeInfo, inspected::IdSet{CodeInstance}, caches::IdDict{MethodInstance,CodeInstance}, parents::ParentMap, errors::ErrorList,
-                              policies::IdDict{MethodInstance,UInt8} = IdDict{MethodInstance,UInt8}())
+                              policies::IdDict{MethodInstance,UInt8} = IdDict{MethodInstance,UInt8}(),
+                              callers::IdDict{CodeInstance,Vector{Any}} = IdDict{CodeInstance,Vector{Any}}())
     mi = get_ci_mi(codeinst)
     # The dynamic call of a `@threads` loop body is checked where the loop starts instead.
     is_threads_call_def(mi.def) && return
@@ -360,11 +678,13 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 ci = get(caches, edge, nothing)
                 if ci isa CodeInstance
                     haskey(parents, ci) || (parents[ci] = (codeinst, i))
+                    push!(Base.get!(Vector{Any}, callers, ci), (codeinst, i))
                     continue
                 end
             end
             if edge isa CodeInstance
                 haskey(parents, edge) || (parents[edge] = (codeinst, i))
+                push!(Base.get!(Vector{Any}, callers, edge), (codeinst, i))
                 edge in inspected && continue
                 # (a constant's code instance needs no code: codegen returns the constant)
                 use_const_api(edge) && continue
@@ -393,13 +713,17 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
             elseif ftyp <: Builtin
                 if Core.throw_methoderror isa ftyp
                     # a call no method takes is a fault of its own kind (traits §14); a statement no value
-                    # reaches (a closed build's set with no member, compiler §7.6) is none. An error of the build's
-                    # check in a session (`fully_typed`, the modes, compiler §2.7); a warning of a build, which keeps
-                    # Julia's verdict on a call that can only throw
+                    # reaches (a closed build's set with no member, compiler §7.6) is none. Refused, reported or
+                    # counted by who answers for it (rule 15; compiler §2.7)
                     flags = codeinfo.ssaflags
                     (i <= length(flags) && has_flag(flags[i], IR_FLAG_NO_MEMBER)) && continue
-                    nm = verify_no_method(interp, stmt, codeinfo, sptypes, mi)
-                    isempty(nm) || push!(errors, !(interp.closed isa ClosedCheck) => CallMissing(codeinst, codeinfo, sptypes, i, nm))
+                    cmi = get_ci_mi(codeinst)
+                    nm = verify_no_method(interp, stmt, codeinfo, sptypes, cmi)
+                    # (its severity is set once every caller is known: `verify_attribute_no_methods!`)
+                    isempty(nm) || push!(errors, true => NoMethod(CallMissing(codeinst, codeinfo, sptypes, i, nm),
+                                                                  verify_call_types(stmt, codeinfo, sptypes, cmi),
+                                                                  NOMETHOD_COUNTED, nothing, NOMETHOD_COUNTED, "",
+                                                                  Any[], Any[]))
                     continue
                 end
                 if !may_dispatch(ftyp)
@@ -528,10 +852,14 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
     policies = IdDict{MethodInstance,UInt8}()
     errors = ErrorList()
     parents = ParentMap()
+    callers = IdDict{CodeInstance,Vector{Any}}()
+    srcs = IdDict{CodeInstance,CodeInfo}()
     for i = 1:length(codeinfos)
         item = codeinfos[i]
         if item isa CodeInstance
             push!(inspected, item)
+            src = codeinfos[i + 1]
+            src isa CodeInfo && (srcs[item] = src)
             if item.owner === owner && item.min_world <= this_world <= item.max_world
                 mi = get_ci_mi(item)
                 if mi === item.def
@@ -545,7 +873,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
         item = codeinfos[i]
         if item isa CodeInstance
             src = codeinfos[i + 1]::CodeInfo
-            verify_codeinstance!(interp, item, src, inspected, caches, parents, errors, policies)
+            verify_codeinstance!(interp, item, src, inspected, caches, parents, errors, policies, callers)
         elseif item isa SimpleVector
             rt = item[1]::Type
             sig = item[2]::Type
@@ -579,7 +907,46 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
             end
         end
     end
+    # who answers for each "no method" (rule 15): a check in a session is asked for, by its entries' modules; a
+    # build is asked for where its driver names the program (`trim_program!`), and otherwise is a plain program's
+    closed = owner isa ClosedCheck ? owner : nothing
+    program, asked = closed !== nothing ? (closed.program, true) :
+                     !isempty(TRIM_PROGRAM) ? (TRIM_PROGRAM, true) : (Any[Core.Main], false)
+    cx = NoMethodContext(program, asked, closed !== nothing && closed.package, srcs, callers,
+                         IdDict{CodeInstance,Vector{Vector{LineInfoNode}}}())
+    verify_attribute_no_methods!(errors, cx)
     return (errors, parents)
+end
+
+# The "no method"s counted (rule 15), by the package that owns their frame, in one line
+function verify_print_counted(io::IO, counted::Vector{Any})
+    owners = Any[]
+    ns = Int[]
+    for nm in counted
+        m = (nm::NoMethod).owner
+        o = m isa Method ? Base.moduleroot(m.module) : nothing
+        k = 0
+        for j in 1:length(owners)
+            owners[j] === o && (k = j; break)
+        end
+        if k == 0
+            push!(owners, o)
+            push!(ns, 1)
+        else
+            ns[k] += 1
+        end
+    end
+    perm = Base.sortperm(ns; rev = true)
+    n = length(counted)
+    print(io, "Trim verify counted ", n, n == 1 ? " call" : " calls", " that no method takes at the types known, in code ",
+          "of no fully typed mode that is not the program's (each raises `MethodError` as in a session), by owner: ")
+    for j in 1:length(perm)
+        k = perm[j]
+        j > 1 && print(io, ", ")
+        print(io, owners[k] === nothing ? "?" : owners[k], " ", ns[k])
+    end
+    print(io, " (listed with JULIA_CLOSED_BUILD_REPORT).\n")
+    nothing
 end
 
 # It is unclear if this file belongs in Compiler itself, or should instead be a codegen
@@ -593,8 +960,14 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
     counts = [0, 0] # errors, warnings
     io = IOContext{IO}(io)
     # print all errors afterwards, when the parents map is fully constructed
+    counted = Any[]
     for desc in errors
         warn, desc = desc
+        # a "no method" in code of no mode, not the program's: counted per owner (rule 15), not printed one by one
+        if desc isa NoMethod && desc.severity == NOMETHOD_COUNTED
+            push!(counted, desc)
+            continue
+        end
         severity = warn ? 2 : 1
         no = (counts[severity] += 1)
         printstyled(io, "Error #", no, ": "; color=Base.error_color(), bold=true)     # TODO: should we coalesce any of these stacktraces to minimize spew?
@@ -608,6 +981,17 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
     #        println(item, "::", item.rettype)
     #    end
     #end
+
+    if !isempty(counted)
+        verify_print_counted(io, counted)
+        # the full list on request: the build's report (`JULIA_CLOSED_BUILD_REPORT`, compiler §7.6)
+        if ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
+            for k in 1:length(counted)
+                printstyled(io, "Counted #", k, ": "; color=Base.warn_color(), bold=true)
+                verify_print_error(io, counted[k]::NoMethod, parents, true)
+            end
+        end
+    end
 
     let severity = 0
         if counts[1] > 0 || counts[2] > 0
