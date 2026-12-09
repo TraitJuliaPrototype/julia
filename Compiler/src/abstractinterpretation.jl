@@ -413,6 +413,17 @@ function closed_site(@nospecialize(key), k::Int, @nospecialize(T))
     return s
 end
 closed_place_type(@nospecialize(P)) = P isa ClosedSite ? get(CLOSED_SITE_TYPES, P, Any) : P
+# the site of the field `i` of the concrete struct type `T`; its values flow to the field's site of `T`'s family too,
+# which a read at a type of the family that is not concrete names (`getfield(d, :object)` at `d::Dynamic{<:X}`)
+function closed_field_site(T::DataType, i::Int)
+    F = fieldtype(T, i)
+    s = closed_site(T, i, F)
+    if s isa ClosedSite
+        fam = closed_site(T.name, i, F)
+        fam isa ClosedSite && note_closed_flow!(s, fam)
+    end
+    return s
+end
 
 # the object that stands for the type `P` as a place: two equal types with free variables are one place
 function closed_place(@nospecialize(P))

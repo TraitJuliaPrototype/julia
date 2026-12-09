@@ -1979,9 +1979,17 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
             if f === getfield
                 O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
                 nm = argextype(stmt.args[3], src, sptypes, argts)
-                i = (O isa DataType && isconcretetype(O) && nm isa Const) ?
-                    (nm.val isa Symbol ? fieldindex(O, nm.val, false) : nm.val isa Int ? nm.val : 0) : 0
-                push!(out, 1 <= i <= fieldcount(O) ? closed_site(O, i, fieldtype(O, i)) : T)
+                U = unwrap_unionall(O)
+                i = (U isa DataType && isstructtype(U) && !(U <: Tuple) && nm isa Const) ?
+                    (nm.val isa Symbol ? fieldindex(U, nm.val, false) : nm.val isa Int ? nm.val : 0) : 0
+                if !(1 <= i <= fieldcount(U))
+                    push!(out, T)
+                elseif isconcretetype(O)
+                    push!(out, closed_field_site(O, i))
+                else
+                    # (a type of a struct's family that is not concrete: the family's field site)
+                    push!(out, closed_site(U.name, i, T))
+                end
             elseif f === Core.memoryrefget
                 R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
                 push!(out, R isa DataType && isconcretetype(R) && R <: GenericMemoryRef ? closed_site(R, 0, R.parameters[2]) : T)
@@ -2015,7 +2023,7 @@ function closed_note_constant!(@nospecialize(v), @nospecialize(P), depth::Int)
         for i = 1:fieldcount(T)
             F = fieldtype(T, i)
             closed_holds_none(F) && continue
-            isdefined(v, i) && closed_note_constant!(getfield(v, i), isconcretetype(T) ? closed_site(T, i, F) : F, depth + 1)
+            isdefined(v, i) && closed_note_constant!(getfield(v, i), isconcretetype(T) ? closed_field_site(T, i) : F, depth + 1)
         end
     end
     return nothing
@@ -2134,7 +2142,7 @@ function closed_note_used!(codeinfos::Vector{Any})
                 if T isa DataType && isconcretetype(T)
                     for k = 2:length(stmt.args)
                         k - 1 <= fieldcount(T) || break
-                        closed_note_value!(stmt.args[k], closed_site(T, k - 1, fieldtype(T, k - 1)), src, sptypes, argts, curmi)
+                        closed_note_value!(stmt.args[k], closed_field_site(T, k - 1), src, sptypes, argts, curmi)
                     end
                 end
             elseif isexpr(stmt, :invoke)
@@ -2181,7 +2189,7 @@ function closed_note_used!(codeinfos::Vector{Any})
                     nm = argextype(stmt.args[3], src, sptypes, argts)
                     if O isa DataType && isconcretetype(O) && nm isa Const && nm.val isa Symbol && fieldindex(O, nm.val, false) != 0
                         fi = fieldindex(O, nm.val, false)
-                        closed_note_value!(stmt.args[4], closed_site(O, fi, fieldtype(O, fi)), src, sptypes, argts, curmi)
+                        closed_note_value!(stmt.args[4], closed_field_site(O, fi), src, sptypes, argts, curmi)
                     end
                 end
             end
