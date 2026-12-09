@@ -1999,14 +1999,9 @@ function abstract_call_method(interp::AbstractInterpreter,
     return typeinf_edge(interp, method, sig, sparams, sv, edgecycle, edgelimited)
 end
 
-# whether `mi` is a `@nospecializeinfer` method's instance at its widened signature
-function closed_widened_instance(mi::MethodInstance)
-    m = mi.def
-    (m isa Method && is_nospecializeinfer(m)) || return false
-    return get_nospecializeinfer_sig(m, mi.specTypes, mi.sparam_vals) == mi.specTypes
-end
-
-# A closed build infers a `@nospecializeinfer` method as a session does, at its widened signature, where that code
+    # (a closed build propagates the call's own argument types also into a `@nospecializeinfer` method's widened
+    # instance: the result is the call's, as at its own types, and no instance is made per call)
+    closed_build(interp) || (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))# A closed build infers a `@nospecializeinfer` method as a session does, at its widened signature, where that code
 # leaves no call to dispatch when it runs (its effects' `nodyncall`): the widening loses nothing there (`UnionAll`'s
 # constructor, a `ccall`). Where the widened code leaves a call to dispatch, the build infers the call at its own
 # types, so the call it passes the argument to is resolved (compiler §6.2, §7.6).
@@ -2638,9 +2633,9 @@ function const_prop_call(interp::AbstractInterpreter,
         cache_argtypes = matching_cache_argtypes(𝕃ᵢ, mi)
     end
     argtypes = matching_cache_argtypes(𝕃ᵢ, mi, forwarded_argtypes, cache_argtypes)
-    # (widened as the instance is: a closed build's instance at a call's own types is not)
-    (!closed_build(interp) || closed_widened_instance(mi)) &&
-        (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))
+    # (a closed build propagates the call's own argument types also into a `@nospecializeinfer` method's widened
+    # instance: the result is the call's, as at its own types, and no instance is made per call)
+    closed_build(interp) || (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))
     inf_result = cache_lookup(𝕃ᵢ, mi, argtypes, get_inference_cache(interp))
     if inf_result === missing
         # a previous const-prop attempt hit a cycle and produced a limited result;
