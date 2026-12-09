@@ -2284,6 +2284,36 @@ function closed_no_member_round(rounds::Int)
     return true
 end
 
+# The build's report of a round (`JULIA_CLOSED_BUILD_REPORT`): its phases' times, the instances it compiled and how
+# many it inferred, the sets whose members grew, and the methods with the most instances
+function closed_round_report(rounds::Int, codeinfos::Vector{Any}, t0::UInt64, t1::UInt64, t2::UInt64, ninferred::Int)
+    nci = 0
+    per = IdDict{Any,Int}()
+    for item in codeinfos
+        item isa CodeInstance || continue
+        nci += 1
+        m = get_ci_mi(item).def
+        per[m] = get(per, m, 0) + 1
+    end
+    Core.println(Core.stderr, "closed round ", rounds, ": compile ", (t1 - t0) ÷ 1000000, " ms, note ", (t2 - t1) ÷ 1000000,
+                 " ms; instances ", nci, ", inferred ", ninferred, ", noted at a split ", length(CLOSED_OPERATION_INSTANCES))
+    for (X, n) in CLOSED_CANDIDATE_COUNTS
+        c = closed_candidates(X)
+        c === nothing && continue
+        length(c) > n && Core.println(Core.stderr, "  grew: ", X, " ", n, " -> ", length(c))
+    end
+    v = Any[]
+    for (m, n) in per
+        push!(v, Pair{Any,Int}(m, n))
+    end
+    sort!(v; by = p -> -(p::Pair{Any,Int}).second)
+    for i = 1:min(length(v), 25)
+        p = v[i]::Pair{Any,Int}
+        Core.println(Core.stderr, "  ", p.second, "  ", p.first)
+    end
+    return nothing
+end
+
 # This is a bridge for the C code calling `jl_typeinf_func()` on set of Method matches
 # The trim_mode can be any of:
 const TRIM_NO = 0x0
@@ -2316,6 +2346,8 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     rounds = 0
     while true
         # (a closed build's rounds: see below)
+        t0 = ccall(:jl_hrtime, UInt64, ())
+        ninf0 = length(CLOSED_INFERRED)
         empty!(CLOSED_CANDIDATE_COUNTS)
         invokelatest_queue = CompilationQueue(;
             interp = NativeInterpreter(get_world_counter(); inf_params)
@@ -2357,7 +2389,10 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), latest)
         again = false
         try
+            t1 = ccall(:jl_hrtime, UInt64, ())
             closed_note_used!(codeinfos)
+            CLOSED_REPORT[] && closed_round_report(rounds, codeinfos, t0, t1, ccall(:jl_hrtime, UInt64, ()),
+                                                   length(CLOSED_INFERRED) - ninf0)
             again = rounds < 16 && closed_candidates_grew()
             again || (again = closed_no_member_round(rounds))
         finally
@@ -2366,8 +2401,12 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         again || break
         rounds += 1
         stale = IdSet{Any}()
+        t3 = ccall(:jl_hrtime, UInt64, ())
         closed_build_reinfer!(latest, stale)
+        nop = length(stale)
         closed_invalidate_callers!(codeinfos, stale, latest)
+        CLOSED_REPORT[] && Core.println(Core.stderr, "  ended: ", nop, " noted, ", length(stale), " with their callers, in ",
+                                        (ccall(:jl_hrtime, UInt64, ()) - t3) ÷ 1000000, " ms")
     end
     trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
@@ -2420,7 +2459,9 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     end
 
     if trim_mode != TRIM_NO && trim_mode != TRIM_UNSAFE
+        tv = ccall(:jl_hrtime, UInt64, ())
         verify_typeinf_trim(codeinfos, trim_mode == TRIM_UNSAFE_WARN)
+        CLOSED_REPORT[] && Core.println(Core.stderr, "closed build: verifier ", (ccall(:jl_hrtime, UInt64, ()) - tv) ÷ 1000000, " ms")
     end
     return codeinfos
 end
