@@ -1495,7 +1495,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 # a call given a type in which an open set occurs as a constant may answer by the world's
                 # memberships (`typeintersect`, `==` of types, whatever asserts its consistency): it is not
                 # consistent, and is not evaluated at compile time (compiler §4.8, `concrete_eval_eligible`)
-                if effects.consistent !== ALWAYS_FALSE && names_open_set_const(this_argtypes)
+                # (a closed build has no other world: its members are final, compiler §7.6)
+                if effects.consistent !== ALWAYS_FALSE && !closed_build(interp) && names_open_set_const(this_argtypes)
                     effects = Effects(effects; consistent = ALWAYS_FALSE)
                 end
                 state.all_effects = merge_effects(state.all_effects, effects)
@@ -2300,8 +2301,9 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
             return :none
         end
     end
-    if names_open_set_const(arginfo.argtypes)
-        # its answer may differ in another world, and compile-time evaluation records nothing for it
+    if !closed_build(interp) && names_open_set_const(arginfo.argtypes)
+        # its answer may differ in another world, and compile-time evaluation records nothing for it (a closed build has
+        # no other world: its members are final, compiler §7.6)
         add_remark!(interp, sv, "[constprop] Concrete eval disabled for a set given as a constant")
         return :none
     end
