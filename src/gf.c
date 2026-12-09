@@ -7264,8 +7264,9 @@ JL_DLLEXPORT void jl_set_fully_typed_hook(jl_value_t *hook)
 {
     jl_fully_typed_hook = hook == jl_nothing ? NULL : hook;
 }
-// the sites (their MethodInstance) that warned in this session: an image keeps no such state
-static jl_genericmemory_t *fully_typed_warned JL_GLOBALLY_ROOTED = NULL;
+// the sites (their MethodInstance) that warned in this session: an image keeps no such state. A table the
+// runtime allocates and only this global holds: in the collector's root list (gc-stock.c)
+jl_genericmemory_t *jl_fully_typed_warned JL_GLOBALLY_ROOTED = NULL;
 static jl_mutex_t fully_typed_warned_lock;
 JL_DLLEXPORT void jl_not_fully_typed(jl_value_t *site)
 {
@@ -7275,11 +7276,11 @@ JL_DLLEXPORT void jl_not_fully_typed(jl_value_t *site)
     if (!enforce) {
         jl_value_t *mi = jl_svecref(site, 0);
         JL_LOCK(&fully_typed_warned_lock);
-        if (fully_typed_warned == NULL)
-            fully_typed_warned = (jl_genericmemory_t*)jl_an_empty_memory_any;
-        int seen = jl_eqtable_get(fully_typed_warned, mi, NULL) != NULL;
+        if (jl_fully_typed_warned == NULL)
+            jl_fully_typed_warned = (jl_genericmemory_t*)jl_an_empty_memory_any;
+        int seen = jl_eqtable_get(jl_fully_typed_warned, mi, NULL) != NULL;
         if (!seen)
-            fully_typed_warned = jl_eqtable_put(fully_typed_warned, mi, jl_true, NULL);
+            jl_fully_typed_warned = jl_eqtable_put(jl_fully_typed_warned, mi, jl_true, NULL);
         JL_UNLOCK(&fully_typed_warned_lock);
         if (seen)
             return;

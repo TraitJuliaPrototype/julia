@@ -466,6 +466,7 @@ jl_array_t *jl_member_check_cis_to_write(void);
 void jl_member_check_cis_brought(jl_array_t *cis);
 extern jl_mutex_t jl_member_state_lock;
 extern jl_value_t *jl_fully_typed_hook JL_GLOBALLY_ROOTED;
+extern jl_genericmemory_t *jl_fully_typed_warned JL_GLOBALLY_ROOTED;
 extern jl_value_t *jl_method_deletion_hook JL_GLOBALLY_ROOTED;
 void jl_call_deletion_hook(jl_method_t *m);
 extern jl_value_t *jl_method_definition_hook JL_GLOBALLY_ROOTED; // the library's hooks (gf.c, compiler §10.1)

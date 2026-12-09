@@ -1606,6 +1606,16 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
     # an operation's split (compiler §7.2, open issue 167): its cases' edges are collected apart, and a
     # branch keeps its edge only where it is inlined or stays a direct call
     split = info isa SplitCallInfo
+    if split && closed_no_member_info(info::SplitCallInfo)
+        # a closed build's call at a set with no member (compiler §7.6): it raises `MethodError`; no value
+        # reaches it, so the verifier lists it as no "no method"
+        inst = ir[SSAValue(idx)]
+        inst[:stmt] = Expr(:call, GlobalRef(Core, :throw_methoderror), stmt.args...)
+        inst[:type] = Union{}
+        inst[:info] = NoCallInfo()
+        inst[:flag] = IR_FLAG_NO_MEMBER
+        return nothing
+    end
     estate = split ? InliningState(Any[], state.world, state.interp, state.opt_cache, state.cycle_results) : state
     cases = compute_inlining_cases(info, flag, sig, estate)
     if cases === nothing
@@ -2026,6 +2036,7 @@ end
 function handle_declared_result!(ir::IRCode, idx::Int, stmt::Expr, info::DeclaredResultInfo)
     inst = ir[SSAValue(idx)]
     call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, Any, NoCallInfo(), inst[:line], nothing))
+    info.open && add_flag!(ir[call], IR_FLAG_OPEN_SET)
     if info.declared && info.rt === Nothing
         inst[:stmt] = nothing
     elseif info.declared
@@ -2049,6 +2060,7 @@ function handle_callable_call!(ir::IRCode, idx::Int, stmt::Expr, info::CallableC
     end
     # its result checked as a box's call checks it (traits §9): one check, one message
     call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, Any, NoCallInfo(), inst[:line], nothing))
+    info.open && add_flag!(ir[call], IR_FLAG_OPEN_SET)
     inst[:stmt] = trusted_result_check(call, info.rt, IR_FLAG_TRUSTED_CALLABLE, state.world)
     inst[:info] = NoCallInfo()
     inst[:flag] = IR_FLAG_NULL

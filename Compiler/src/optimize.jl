@@ -61,6 +61,12 @@ const IR_FLAG_TYPES_PROVEN = one(UInt32) << 20
 const IR_FLAG_TRUSTED_CALLABLE  = one(UInt32) << 21
 const IR_FLAG_TRUSTED_OPERATION = one(UInt32) << 22
 const IR_FLAGS_TRUSTED = IR_FLAG_TRUSTED_CALLABLE | IR_FLAG_TRUSTED_OPERATION
+# This statement is an operation's dynamic call at a set with no member yet, in a package's check (compiler §2.7):
+# a program's build branches over the members it has there, so the check's verifier takes it as resolved
+const IR_FLAG_OPEN_SET = one(UInt32) << 23
+# This statement raises the `MethodError` of a closed build's call at a set with no member (compiler §7.6): no
+# value reaches it, so the verifier lists it as no "no method"
+const IR_FLAG_NO_MEMBER = one(UInt32) << 24
 
 const NUM_IR_FLAGS = 3 # sync with julia.h
 

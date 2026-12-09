@@ -32,12 +32,15 @@ operation's declared result `rt`. The call stays a dynamic call and its result i
 With `declared`, a call of a declared function in fully typed code at a value whose type does not settle
 the call (§6.8): its result is checked by `Core._declared_result`, whose error names the call, the method and
 the declaration; a declared result `Nothing` is not used, and the call's value is `nothing`.
+With `open`, in a package's check (§2.7), the call at a set with no member yet, which a program's build
+branches over the members it has; the check's verifier takes it as resolved.
 """
 struct DeclaredResultInfo <: CallInfo
     rt::Any
     declared::Bool
+    open::Bool
 end
-DeclaredResultInfo(@nospecialize(rt)) = DeclaredResultInfo(rt, false)
+DeclaredResultInfo(@nospecialize(rt)) = DeclaredResultInfo(rt, false, false)
 add_edges_impl(::Vector{Any}, ::DeclaredResultInfo) = nothing
 
 """
@@ -50,7 +53,9 @@ to `rt`.
 struct CallableCallInfo <: CallInfo
     rt::Any
     A::Any
+    open::Bool      # as `DeclaredResultInfo`'s: a package's check, a `Callable` with no member yet
 end
+CallableCallInfo(@nospecialize(rt), @nospecialize(A)) = CallableCallInfo(rt, A, false)
 add_edges_impl(::Vector{Any}, ::CallableCallInfo) = nothing
 
 """
