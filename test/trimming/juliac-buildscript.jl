@@ -55,9 +55,10 @@ function _main(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
     setglobal!(Base, :PROGRAM_FILE, args[1])
     popfirst!(args)
     append!(Base.ARGS, args)
-    # the program ends as Julia ends one (compiler §7.6): by Julia's exit path, which runs the `atexit` hooks, then the
-    # finalizers, which flush and close the streams (a file at `stdout` is an `IOStream`, which buffers). Where `main`
-    # throws, the hooks run and the streams are flushed before the error leaves the program, as before.
+    # the program ends as Julia ends one (compiler §7.6): the `atexit` hooks run, the standard streams are flushed (a file
+    # at `stdout` is an `IOStream`, which buffers), and Julia's exit path runs the finalizers. The hooks are called here:
+    # a trimmed image keeps no binding `jl_atexit_hook` could look `Base._atexit` up by. Where `main` throws, the hooks
+    # run and the streams are flushed before the error leaves the program.
     code = try
         Main.main(args)
     catch
@@ -66,6 +67,9 @@ function _main(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
         flush(stderr)
         rethrow()
     end
+    Base._atexit(Cint(code))
+    flush(stdout)
+    flush(stderr)
     exit(code)
 end
 
@@ -121,8 +125,6 @@ end
 #entrypoint(join, (Base.GenericIOBuffer{Memory{UInt8}}, Array{Base.SubString{String}, 1}, String))
 #entrypoint(join, (Base.GenericIOBuffer{Memory{UInt8}}, Array{String, 1}, Char))
 entrypoint(Base.task_done_hook, (Task,))
-# Julia's exit path calls the `atexit` hooks through `Base._atexit` (`jl_atexit_hook`)
-entrypoint(Base._atexit, (Cint,))
 entrypoint(Base.wait, ())
 entrypoint(Base.wait_forever, ())
 entrypoint(Base.trypoptask, (Base.StickyWorkqueue,))
