@@ -7888,15 +7888,17 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
         JL_CATCH {
             ok = 0;
         }
-        member_check_leave();
         ct->world_age = last_age;
         ran = 1;
+        // the check ends only once its answer and the code it ends are in place (compiler §10.4): a task waiting for it
+        // wakes when it leaves, and would otherwise run code the failure is about to end
         member_state_set(T, X, ok ? jl_true : jl_false);
         if (!ok) {
             member_hook_uncache_member(T); // the entries the check's own matching made
             member_failed_user(T, X, roots[4]);
             nfail++;
         }
+        member_check_leave();
     }
     JL_GC_POP();
     if (ran)
@@ -8091,23 +8093,24 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
                 jl_apply(&roots[1], 3);
             }
             JL_CATCH {
-                member_check_leave();
                 if (st != jl_nothing)
                     member_state_set(roots[2], roots[3], jl_false);
                 member_hook_uncache(tt);
                 member_hook_uncache_member(roots[2]);
+                member_check_leave(); // (once the failure is in place: see jl_member_queue_drain)
                 ct->world_age = last_age;
                 jl_member_queue_drain();
                 jl_rethrow();
             }
-            member_check_leave();
             ct->world_age = last_age;
             if (st == NULL || st == jl_false) {
                 member_state_set(roots[2], roots[3], jl_true);
                 if (st == jl_false)
                     member_passed_after_failure(roots[2], roots[3]);
-                jl_member_queue_drain();
             }
+            member_check_leave(); // (once the answer is in place: see jl_member_queue_drain)
+            if (st == NULL || st == jl_false)
+                jl_member_queue_drain();
         }
     }
     JL_GC_POP();
