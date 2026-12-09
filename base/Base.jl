@@ -290,6 +290,9 @@ include("asyncmap.jl")
 
 # deprecated functions
 include("deprecated.jl")
+
+# Base's declared signatures (traits §6.5, §10.4; compiler §6.8): late, where every function they declare is defined
+include("declared.jl")
 #
 # Some additional basic documentation
 include("docs/basedocs.jl")
