@@ -511,6 +511,8 @@ may_compress(::AbstractInterpreter) = true
 # the code of a closed build's check is never run nor saved: compressed, it would add roots to the methods it was
 # inferred for, which a package's image keeps (traits §14.1, "the check leaves nothing in the world")
 may_compress(interp::NativeInterpreter) = !isa(interp.closed, ClosedCheck)
+# nor is the definition-time check's (compiler §6.7), whose cache is its own
+may_compress(::DefinitionCheckInterpreter) = false
 may_discard_trees(::AbstractInterpreter) = true
 # a closed build's check in a session keeps its code's trees: the check reads them, and a kept check reads them again at
 # its next call instead of inferring the code again (open issue 258)
