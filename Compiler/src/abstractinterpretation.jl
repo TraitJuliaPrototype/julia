@@ -1856,17 +1856,22 @@ const RECURSION_MSG_HARDLIMIT = "Bounded recursion detected under hardlimit. Cal
 
 function abstract_call_method(interp::AbstractInterpreter,
                               method::Method, @nospecialize(sig), sparams::SimpleVector,
-                              hardlimit::Bool, si::StmtInfo, sv::AbsIntState)
+                              hardlimit::Bool, si::StmtInfo, sv::AbsIntState; closed_exact::Bool = false)
     sigtuple = unwrap_unionall(sig)
     sigtuple isa DataType ||
         return Future(MethodCallResult(Any, Any, Effects(), nothing, false, false))
     all(@nospecialize(x) -> isvarargtype(x) || valid_as_lattice(x, true), sigtuple.parameters) ||
         return Future(MethodCallResult(Union{}, Any, EFFECTS_THROWS, nothing, false, false)) # catch bad type intersections early
 
-    # (`@nospecializeinfer`, as `@nospecialize`, is a session's economy: a closed build infers each call at its own
-    # types, as it compiles them, compiler §7.6)
-    if is_nospecializeinfer(method) && !closed_build(interp)
-        sig = get_nospecializeinfer_sig(method, sig, sparams)
+    # (`@nospecializeinfer`, as `@nospecialize`, is a session's economy, which a closed build keeps where the widened
+    # code leaves no call to dispatch, compiler §6.2, §7.6)
+    if is_nospecializeinfer(method)
+        wsig = get_nospecializeinfer_sig(method, sig, sparams)
+        if !closed_build(interp)
+            sig = wsig
+        elseif !closed_exact && wsig != sig
+            return closed_nospecializeinfer_call(interp, method, sig, wsig, sparams, hardlimit, si, sv)
+        end
     end
 
     # Limit argument type tuple growth of functions:
@@ -1992,6 +1997,43 @@ function abstract_call_method(interp::AbstractInterpreter,
     end
 
     return typeinf_edge(interp, method, sig, sparams, sv, edgecycle, edgelimited)
+end
+
+# whether `mi` is a `@nospecializeinfer` method's instance at its widened signature
+function closed_widened_instance(mi::MethodInstance)
+    m = mi.def
+    (m isa Method && is_nospecializeinfer(m)) || return false
+    return get_nospecializeinfer_sig(m, mi.specTypes, mi.sparam_vals) == mi.specTypes
+end
+
+# A closed build infers a `@nospecializeinfer` method as a session does, at its widened signature, where that code
+# leaves no call to dispatch when it runs (its effects' `nodyncall`): the widening loses nothing there (`UnionAll`'s
+# constructor, a `ccall`). Where the widened code leaves a call to dispatch, the build infers the call at its own
+# types, so the call it passes the argument to is resolved (compiler §6.2, §7.6).
+function closed_nospecializeinfer_call(interp::AbstractInterpreter, method::Method, @nospecialize(sig), @nospecialize(wsig),
+                                       sparams::SimpleVector, hardlimit::Bool, si::StmtInfo, sv::AbsIntState)
+    wsp = (ccall(:jl_type_intersection_with_env, Any, (Any, Any), wsig, method.sig)::SimpleVector)[2]::SimpleVector
+    wres = abstract_call_method(interp, method, wsig, wsp, hardlimit, si, sv; closed_exact = true)::Future{MethodCallResult}
+    result = Future{MethodCallResult}()
+    exact = RefValue{Any}(nothing)
+    function closed_choose(interp, sv)
+        isready(wres) || return false
+        e = exact[]
+        if e === nothing
+            r = wres[]
+            if is_nodyncall(r.effects)
+                result[] = r
+                return true
+            end
+            e = exact[] = abstract_call_method(interp, method, sig, sparams, hardlimit, si, sv; closed_exact = true)
+        end
+        e = e::Future{MethodCallResult}
+        isready(e) || return false
+        result[] = e[]
+        return true
+    end
+    closed_choose(interp, sv) || push!(sv.tasks, closed_choose)
+    return result
 end
 
 function edge_matches_sv(interp::AbstractInterpreter, frame::AbsIntState,
@@ -2328,7 +2370,10 @@ function maybe_get_const_prop_profitable(interp::AbstractInterpreter,
         return nothing
     end
     force |= all_overridden
-    mi = specialize_method(match; preexisting=!force)
+    # (a closed build's `@nospecializeinfer` method: the instance the call chose, widened or at the call's types)
+    edge = result.edge
+    mi = closed_build(interp) && is_nospecializeinfer(method) && edge !== nothing ? get_ci_mi(edge) :
+         specialize_method(match; preexisting=!force)
     if mi === nothing
         add_remark!(interp, sv, "[constprop] Failed to specialize")
         return nothing
@@ -2593,7 +2638,9 @@ function const_prop_call(interp::AbstractInterpreter,
         cache_argtypes = matching_cache_argtypes(𝕃ᵢ, mi)
     end
     argtypes = matching_cache_argtypes(𝕃ᵢ, mi, forwarded_argtypes, cache_argtypes)
-    closed_build(interp) || (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))
+    # (widened as the instance is: a closed build's instance at a call's own types is not)
+    (!closed_build(interp) || closed_widened_instance(mi)) &&
+        (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))
     inf_result = cache_lookup(𝕃ᵢ, mi, argtypes, get_inference_cache(interp))
     if inf_result === missing
         # a previous const-prop attempt hit a cycle and produced a limited result;
