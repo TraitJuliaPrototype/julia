@@ -55,7 +55,14 @@ function _main(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
     setglobal!(Base, :PROGRAM_FILE, args[1])
     popfirst!(args)
     append!(Base.ARGS, args)
-    return Main.main(args)
+    # the program's standard streams are flushed when it ends, as Julia's exit flushes them (a file at `stdout` is an
+    # `IOStream`, which buffers); its `atexit` hooks and the finalizers at exit are not run (compiler §7.6)
+    try
+        return Main.main(args)
+    finally
+        flush(stdout)
+        flush(stderr)
+    end
 end
 
 let include_result = Base.include(Main, ARGS[1])
