@@ -504,48 +504,81 @@ function verify_all_scopes(cx::NoMethodContext, ci::CodeInstance)
     return v
 end
 
-verify_same_scope(a::LineInfoNode, b::LineInfoNode) = a.method === b.method && a.file === b.file && a.line == b.line
-
-# whether statement `j` lies in the inlined call at depth `d` that statement `idx` lies in: the same scopes above `d`
-# (the same call lines), the same method at `d`
-function verify_in_region(all::Vector{Vector{LineInfoNode}}, idx::Int, j::Int, d::Int)
-    (1 <= j <= length(all)) || return false
-    si = all[idx]; sj = all[j]
-    length(sj) >= d || return false
-    for k in 1:(d - 1)
-        verify_same_scope(sj[k], si[k]) || return false
-    end
-    return sj[d].method === si[d].method
+# two scopes of one frame at one line: the same method (an instance's, so the arms of a split agree), file and line
+function verify_same_scope(a::LineInfoNode, b::LineInfoNode)
+    ma = verify_scope_method(a.method)
+    (ma === nothing ? a.method === b.method : ma === verify_scope_method(b.method)) || return false
+    return a.file === b.file && a.line == b.line
 end
 
-# Whether the inlined call at depth `d` of statement `idx` can only raise: no statement of it leads out of it, to
-# code of its caller or to a return. Read on the code as compiled, so a constant the call was inferred with counts
-function verify_region_only_raises(cx::NoMethodContext, ci::CodeInstance, idx::Int, d::Int)
+# the method an `:invoke` statement names, or `nothing`
+function verify_invoked_method(@nospecialize(st))
+    isexpr(st, :(=)) && (st = st.args[2])
+    isexpr(st, :invoke) || return nothing
+    return verify_scope_method(st.args[1])
+end
+
+# The statements of a call as written: frame `L` of statement `idx` calls `M` at its line there. As compiled, the call
+# is one or more arms (a union split): `M`'s code inlined, an `:invoke` of an instance of `M`, a call left to dispatch.
+# The set's codes: 1 inlined, 2 invoked or called, 0 not of the call
+function verify_call_arm(cx::NoMethodContext, src::CodeInfo, sptypes::Vector{VarState}, all::Vector{Vector{LineInfoNode}},
+                         idx::Int, L::Int, M::Method, j::Int)
+    (1 <= j <= length(all)) || return 0
+    si = all[idx]; sj = all[j]
+    length(sj) >= L || return 0
+    for k in 1:L
+        verify_same_scope(sj[k], si[k]) || return 0
+    end
+    length(sj) > L && return verify_scope_method(sj[L + 1].method) === M ? 1 : 0
+    st = src.code[j]
+    verify_invoked_method(st) === M && return 2
+    isexpr(st, :(=)) && (st = st.args[2])
+    if isexpr(st, :call) && !isempty(st.args)
+        ft = widenconst(argextype(st.args[1], src, sptypes))
+        mt = unwrap_unionall(M.sig)
+        mt isa DataType && length(mt.parameters) >= 1 && hasintersect(ft, mt.parameters[1]) && return 2
+    end
+    return 0
+end
+
+# Whether the call frame `L` of statement `idx` makes of `M` can only raise, read as the call is written, before
+# inlining: no inlined arm of it leads out of its code (to its caller's code or to a return), and every arm it invokes
+# or leaves to dispatch infers `Union{}`. Read on the code as compiled, so a constant the call was inferred with counts
+function verify_call_only_raises(cx::NoMethodContext, ci::CodeInstance, idx::Int, L::Int, M::Method)
     src = get(cx.srcs, ci, nothing)
     src isa CodeInfo || return false
     all = verify_all_scopes(cx, ci)
     length(all) == length(src.code) || return false
+    sptypes = sptypes_from_meth_instance(get_ci_mi(ci))
     code = src.code
     n = length(code)
     types = src.ssavaluetypes
+    any = false
     for j in 1:n
-        verify_in_region(all, idx, j, d) || continue
+        arm = verify_call_arm(cx, src, sptypes, all, idx, L, M, j)
+        arm == 0 && continue
+        any = true
         st = code[j]
+        if arm == 2
+            (types isa Vector{Any} && j <= length(types) && types[j] === Union{}) || return false
+            continue
+        end
+        inarm(k) = verify_call_arm(cx, src, sptypes, all, idx, L, M, k) == 1
         if st isa Core.ReturnNode
             isdefined(st, :val) && return false
         elseif st isa Core.GotoNode
-            verify_in_region(all, idx, st.label, d) || return false
+            inarm(st.label) || return false
         elseif st isa Core.GotoIfNot
-            (verify_in_region(all, idx, st.dest, d) && verify_in_region(all, idx, j + 1, d)) || return false
+            (inarm(st.dest) && inarm(j + 1)) || return false
         elseif st isa Core.EnterNode
-            (st.catch_dest == 0 || verify_in_region(all, idx, st.catch_dest, d)) || return false
-            verify_in_region(all, idx, j + 1, d) || return false
+            (st.catch_dest == 0 || inarm(st.catch_dest)) || return false
+            inarm(j + 1) || return false
         else
             types isa Vector{Any} && j <= length(types) && types[j] === Union{} && continue  # (it raises)
-            verify_in_region(all, idx, j + 1, d) || return false
+            inarm(j + 1) || return false
         end
     end
-    return true
+    return any
 end
 
 # Lifting (rule 15): the owned frames above the statement's frame on each chain of calls that can only raise because
@@ -557,7 +590,10 @@ function verify_lift(cx::NoMethodContext, ci0::CodeInstance, idx0::Int, depth0::
     visited = IdDict{Any,Bool}()
     # the statement's frame is at `depth0`: its call from the frame above it can only raise where its code has no way out
     if depth0 >= 2
-        verify_region_only_raises(cx, ci0, idx0, depth0) && push!(queue, (ci0, idx0, depth0 - 1, nothing))
+        all0 = verify_all_scopes(cx, ci0)
+        m0 = idx0 <= length(all0) && depth0 <= length(all0[idx0]) ? verify_scope_method(all0[idx0][depth0].method) : nothing
+        m0 isa Method && verify_call_only_raises(cx, ci0, idx0, depth0 - 1, m0) &&
+            push!(queue, (ci0, idx0, depth0 - 1, nothing))
     else
         push!(queue, (ci0, idx0, 0, nothing))
     end
@@ -581,24 +617,28 @@ function verify_lift(cx::NoMethodContext, ci0::CodeInstance, idx0::Int, depth0::
                     break
                 end
             end
-            # the call of the frame above can only raise where the inlined code of frame `L` has no way out (a `Symbol`
-            # scope, a macro's expansion, is no call: part of the frame above it)
+            # the call of the frame above can only raise where its call of frame `L`'s method can (a `Symbol` scope, a
+            # macro's expansion, is no call: part of the frame above it)
             if L >= 2 && m !== nothing
-                verify_region_only_raises(cx, ci, idx, L) || (stop = true; break)
+                verify_call_only_raises(cx, ci, idx, L - 1, m) || (stop = true; break)
             end
             L -= 1
         end
         stop && continue
-        # every frame of this code instance raises: its callers' calls of it can only raise where its result is `Union{}`
+        # every frame of this code instance raises: a caller's call of it can only raise where every arm of that call
+        # does (the caller's frame that holds the call: the innermost scope at its statement)
         ci.rettype === Union{} || continue
+        cm = verify_scope_method(get_ci_mi(ci))
+        cm isa Method || continue
         for (pci, pidx) in get(cx.callers, ci, Any[])
             key = (pci, pidx)
             haskey(visited, key) && continue
             visited[key] = true
             pall = verify_all_scopes(cx, pci)
             pidx <= length(pall) || continue
-            # the caller's frame that holds the call: the innermost scope at its statement
-            push!(queue, (pci, pidx, length(pall[pidx]), ci))
+            Lp = length(pall[pidx])
+            verify_call_only_raises(cx, pci, pidx, Lp, cm) || continue
+            push!(queue, (pci, pidx, Lp, ci))
         end
     end
     return lifted
@@ -918,13 +958,22 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
     return (errors, parents)
 end
 
+# the package a module belongs to: its outermost module, or the outermost below `Main` for code of the session
+function verify_owner_package(m::Module)
+    while true
+        p = Base.parentmodule(m)
+        (p === m || p === Core.Main) && return m
+        m = p
+    end
+end
+
 # The "no method"s counted (rule 15), by the package that owns their frame, in one line
 function verify_print_counted(io::IO, counted::Vector{Any})
     owners = Any[]
     ns = Int[]
     for nm in counted
         m = (nm::NoMethod).owner
-        o = m isa Method ? Base.moduleroot(m.module) : nothing
+        o = m isa Method ? verify_owner_package(m.module) : nothing
         k = 0
         for j in 1:length(owners)
             owners[j] === o && (k = j; break)
