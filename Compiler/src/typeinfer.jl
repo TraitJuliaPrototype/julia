@@ -2309,7 +2309,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         end
         latest > 0 && closed_build_reinfer!(latest)
         closed_used_reset!()
-        empty!(CLOSED_SITE_STATS)
         CLOSED_REPORT[] = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
     end
 
@@ -2380,7 +2379,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     end
     trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
     trim_mode != TRIM_NO && latest > 0 && closed_report_saturated()
-    trim_mode != TRIM_NO && latest > 0 && closed_report_sites()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
     if trim_mode != TRIM_NO && latest > 0 && ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
         mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), latest)
@@ -2499,8 +2497,6 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             end
         end
         rounds = 0
-        saturated = false
-        empty!(CLOSED_SATURATED)
         while true
             empty!(CLOSED_CANDIDATE_COUNTS)
             # a kept check's first round compares the members with those its splits were inferred with
@@ -2520,12 +2516,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # in a kept check's first round, members that differ from its splits' (an edit)
             changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
             # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
-            again = rounds < 16 && (changed || closed_candidates_grew())
-            # a set still growing after the last round is saturated, as in a build (compiler §7.6)
-            if !again && !saturated && rounds >= 16 && closed_saturate_grown!()
-                saturated = again = true
-            end
-            again || (!owner.package && closed_no_member_round(rounds)) || break
+            (rounds < 16 && (changed || closed_candidates_grew())) || (!owner.package && closed_no_member_round(rounds)) || break
             rounds += 1
             # the check's code holds from round to round (its trees are kept): every instance whose inference read the
             # members, in this round or an earlier one, is inferred again, with its callers
