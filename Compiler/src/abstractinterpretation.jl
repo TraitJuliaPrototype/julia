@@ -3206,6 +3206,11 @@ end
                 # `typeintersect` may be unable narrow down `Type`-type
                 thentype = tty_ub
             end
+            # narrowing to a set never leaves the set (compiler §4.10): where the intersection cannot say the part
+            # inside it (a kind and a set of type values), the branch's value is of the set
+            if thentype !== Bottom && closed_set_place(tty_ub) && !(thentype <: tty_ub)
+                thentype = tty_ub
+            end
             valid_as_lattice(thentype, true) || (thentype = Bottom)
             elsetype = typesubtract(tty, tty_lb, max_union_splitting)
             return ConditionalTypes(thentype, elsetype)
