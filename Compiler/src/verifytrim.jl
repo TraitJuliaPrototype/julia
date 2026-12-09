@@ -17,7 +17,7 @@ using ..Compiler:
      pop!, popfirst!, push!, pushfirst!, reinterpret, reverse!, reverse, setindex!,
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
-     findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck,
+     findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
      IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER,
      # misc
      @nospecialize, @assert, C_NULL
@@ -321,9 +321,15 @@ function verify_no_method(interp::NativeInterpreter, stmt::Expr, codeinfo::CodeI
     tt === Union{} && return ""
     result = findall(tt, method_table(interp); limit = -1)
     result === nothing && return ""      # (more methods than a lookup lists: some apply)
-    isempty(result.matches) && return "no method: no method of the call applies at the types it knows"
-    (result.ambig && isdispatchtuple(tt)) && return "no method: the call is ambiguous at the types it knows"
-    return ""
+    isempty(result.matches) || return ""
+    # (a lookup at concrete types lists no method where the call is ambiguous: the ambiguous ones, asked apart)
+    if isdispatchtuple(tt)
+        has = Base.RefValue{Int32}(0)
+        amb = Base._methods_by_ftype(tt, nothing, -1, get_inference_world(interp), true, Base.RefValue{UInt}(Base.typemin(UInt)),
+                                     Base.RefValue{UInt}(Base.typemax(UInt)), has)
+        (amb isa Vector && !isempty(amb)) && return "no method: the call is ambiguous at the types it knows"
+    end
+    return "no method: no method of the call applies at the types it knows"
 end
 
 function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance, codeinfo::CodeInfo, inspected::IdSet{CodeInstance}, caches::IdDict{MethodInstance,CodeInstance}, parents::ParentMap, errors::ErrorList,
