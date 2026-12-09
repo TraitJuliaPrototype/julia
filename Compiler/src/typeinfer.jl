@@ -1982,7 +1982,8 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
                 U = unwrap_unionall(O)
                 i = (U isa DataType && isstructtype(U) && !(U <: Tuple) && nm isa Const) ?
                     (nm.val isa Symbol ? fieldindex(U, nm.val, false) : nm.val isa Int ? nm.val : 0) : 0
-                if !(1 <= i <= fieldcount(U))
+                nf = U isa DataType ? datatype_fieldcount(U) : nothing
+                if nf === nothing || !(1 <= i <= nf)
                     push!(out, T)
                 elseif isconcretetype(O)
                     push!(out, closed_field_site(O, i))

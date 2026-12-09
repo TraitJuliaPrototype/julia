@@ -2396,11 +2396,17 @@ function maybe_get_const_prop_profitable(interp::AbstractInterpreter,
     match::MethodMatch, sv::AbsIntState)
     method = match.method
     force = force_const_prop(interp, f, method)
+    # (a closed build's widened instance of a `@nospecializeinfer` method, at a call whose own types are narrower:
+    # the result at the call's own types is propagated here, not made by an instance of its own, compiler §7.6)
+    edge = result.edge
+    closedwide = closed_build(interp) && is_nospecializeinfer(method) && edge !== nothing &&
+                 get_ci_mi(edge).specTypes != match.spec_types
+    force |= closedwide
     if !const_prop_rettype_heuristic(interp, result, si, sv, force)
         # N.B. remarks are emitted within `const_prop_rettype_heuristic`
         return nothing
     end
-    if !const_prop_argument_heuristic(interp, arginfo, sv)
+    if !closedwide && !const_prop_argument_heuristic(interp, arginfo, sv)
         add_remark!(interp, sv, "[constprop] Disabled by argument heuristics")
         return nothing
     end
@@ -2411,7 +2417,6 @@ function maybe_get_const_prop_profitable(interp::AbstractInterpreter,
     end
     force |= all_overridden
     # (a closed build's `@nospecializeinfer` method: the instance the call chose, widened or at the call's types)
-    edge = result.edge
     mi = closed_build(interp) && is_nospecializeinfer(method) && edge !== nothing ? get_ci_mi(edge) :
          specialize_method(match; preexisting=!force)
     if mi === nothing
