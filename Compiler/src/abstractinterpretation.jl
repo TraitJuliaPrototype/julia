@@ -851,6 +851,23 @@ function closed_choice_bits(argtypes::Vector{Any}, applicable::Vector{MethodMatc
     return bits
 end
 
+# The arguments known only by their trait (typed by a set instance, or a record known by its family), bit `i - 2` for
+# the argument `i`
+function closed_set_bits(argtypes::Vector{Any})
+    bits = UInt32(0)
+    for i = 2:min(length(argtypes), 33)
+        a = argtypes[i]
+        isvarargtype(a) && break
+        T = widenconst(a)
+        (isconcretetype(T) || has_free_typevars(T)) && continue
+        u = unwrap_unionall(T)
+        if closed_record_family(T) || (u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0)
+            bits |= UInt32(1) << (i - 2)
+        end
+    end
+    return bits
+end
+
 # whether a method's type at an argument is no set, so that the member's type chooses it: a struct, a family,
 # a kept form, or a union with such a component (`f::Union{NonlinearFunction, ODEFunction}`); each component
 # read with its own variables
@@ -1243,6 +1260,16 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # (in a closed build, a call at a value known only by its trait is one a later member may resolve)
     closed_process(interp) && closed_has_set_argument(argtypes) && note_closed_operation!(sv)
     if isa(matches, FailedMethodMatch)
+        # a closed build (compiler §7.6): a call at a value known only by its trait that more methods take at the set
+        # than a match lists (a function outside the contract, `getindex` at a `Column`) branches over the members, each
+        # branch the call at the member's type, as dispatch runs it when the program runs
+        if member_split && closed_build(interp)
+            sbits = closed_set_bits(argtypes)
+            if sbits != 0
+                ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, sbits, operation)
+                ssplit === nothing || return ssplit
+            end
+        end
         add_remark!(interp, sv, matches.reason)
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
@@ -5968,6 +5995,9 @@ function conditional_change(𝕃ᵢ::AbstractLattice, currstate::VarTable, condt
         # approximate test for `typ ∩ oldtyp` being better than `oldtyp`
         # since we probably formed these types with `typesubstract`,
         # the comparison is likely simple
+    elseif newtyp isa Type && closed_set_place(newtyp)
+        # narrowing to a set never leaves the set (compiler §4.10): a set of type values is under no kind in the
+        # lattice (`CellType` and `Type`), and the test proved the value a member
     elseif condt.isdefined && then_or_else === :then && vtype.undef
          # For `@isdefined slot`, the type may not be a refinement
          # but the `.undef` information still can be
