@@ -380,6 +380,40 @@ function closed_set_place(@nospecialize(P))
     u.name === (unwrap_unionall(Core.All)::DataType).name && return true
     return ccall(:jl_is_open_set, Cint, (Any,), u) != 0
 end
+# A place a build names by its site, not by its type (compiler §7.6): an instance's argument (`k ≥ 1`) or result
+# (`k = 0`), a struct type's field, a memory's elements, where the place is typed by an abstract type that is no
+# set. Its type alone would join every value the program keeps at any place of that type (`AbstractVector`,
+# `Any`). Its values flow to its type's place too, so a value whose site the build cannot follow still counts them.
+struct ClosedSite
+    key::Any
+    k::Int
+end
+const CLOSED_SITE_TYPES = IdDict{Any,Any}()       # a site, with its type
+# whether a place typed `T` is named by its site: an abstract type, no set, no record's family, none in a union
+function closed_site_typed(@nospecialize(T))
+    T isa Type || return false
+    (closed_keeps_type(T) || has_free_typevars(T)) && return false
+    return !closed_typed_by_set(T)
+end
+closed_typed_by_set(@nospecialize(T)) =
+    T isa Union ? (closed_typed_by_set(T.a) || closed_typed_by_set(T.b)) : (closed_set_place(T) || closed_record_family(T))
+# the place of the site `(key, k)` typed `T`: the site, where it is named by its site; else the type's place
+function closed_site(@nospecialize(key), k::Int, @nospecialize(T))
+    closed_site_typed(T) || return T
+    s = ClosedSite(key, k)
+    old = get(CLOSED_SITE_TYPES, s, nothing)
+    if old === nothing
+        CLOSED_SITE_TYPES[s] = T
+        note_closed_flow!(s, T)
+    elseif !(T <: old)
+        # (a callee's result seen at the types of several of its code instances: the site holds each)
+        CLOSED_SITE_TYPES[s] = Union{old, T}
+        note_closed_flow!(s, T)
+    end
+    return s
+end
+closed_place_type(@nospecialize(P)) = P isa ClosedSite ? get(CLOSED_SITE_TYPES, P, Any) : P
+
 # the object that stands for the type `P` as a place: two equal types with free variables are one place
 function closed_place(@nospecialize(P))
     c = get(CLOSED_PLACE_OF, P, nothing)
@@ -407,8 +441,8 @@ function note_used_type!(@nospecialize(T), @nospecialize(P))
     elseif P isa Union
         note_used_type!(T, P.a)
         note_used_type!(T, P.b)
-    elseif T isa DataType && isconcretetype(T) && P isa Type && !closed_keeps_type(P) && T <: P
-        P = closed_place(P)
+    elseif T isa DataType && isconcretetype(T) && (P isa ClosedSite || (P isa Type && !closed_keeps_type(P) && T <: P))
+        P isa ClosedSite || (P = closed_place(P))
         at = get(CLOSED_USED_AT, T, nothing)
         if at === nothing
             at = Any[]
@@ -433,9 +467,10 @@ function note_closed_flow!(@nospecialize(S), @nospecialize(P))
     elseif P isa Union
         note_closed_flow!(S, P.a)
         note_closed_flow!(S, P.b)
-    elseif S isa Type && P isa Type && S !== Union{} && !closed_keeps_type(S) && !closed_keeps_type(P)
-        S = closed_place(S)
-        P = closed_place(P)
+    elseif (S isa ClosedSite || (S isa Type && S !== Union{} && !closed_keeps_type(S))) &&
+           (P isa ClosedSite || (P isa Type && !closed_keeps_type(P)))
+        S isa ClosedSite || (S = closed_place(S))
+        P isa ClosedSite || (P = closed_place(P))
         S === P && return nothing
         from = get(CLOSED_FLOWS, P, nothing)
         if from === nothing
@@ -443,7 +478,7 @@ function note_closed_flow!(@nospecialize(S), @nospecialize(P))
             CLOSED_FLOWS[P] = from
         end
         S in from && return nothing
-        hasintersect(S, P) || return nothing
+        hasintersect(closed_place_type(S), closed_place_type(P)) || return nothing
         push!(from, S)
         CLOSED_USED_PAIRS[] += 1
         CLOSED_REPORT[] && (CLOSED_FLOW_SITES[Pair{Any,Any}(S, P)] = CLOSED_NOTING[])
@@ -467,6 +502,7 @@ function closed_used_reset!()
     empty!(CLOSED_SET_PLACES)
     empty!(CLOSED_PLACE_OF)
     empty!(CLOSED_UNIONALL_PLACES)
+    empty!(CLOSED_SITE_TYPES)
     CLOSED_USED_PAIRS[] = 0
     closed_memo_reset!()
     return nothing

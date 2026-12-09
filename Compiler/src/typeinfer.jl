@@ -1929,37 +1929,93 @@ end
 # a value that goes to a place of type `P`, which may not keep its type: noted with `P`; of a constant,
 # also what it holds in fields and elements that do not keep their types (a table built while the
 # program loaded)
-function closed_note_value!(@nospecialize(x), @nospecialize(P), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any})
+function closed_note_value!(@nospecialize(x), @nospecialize(P), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
+                            @nospecialize(mi = nothing))
     t = argextype(x, src, sptypes, argts)
     if t isa Const
         closed_note_constant!(t.val, P, 0)
     else
         t = widenconst(t)
-        if t isa Type && P isa Type
+        if t isa Type && (P isa Type || P isa ClosedSite)
             note_used_type!(t, P)
-            # and a value whose type is lost already, passed on: its place flows to `P`
-            note_closed_flow!(t, P)
+            # and a value whose type is lost already, passed on: the places it comes from flow to `P` (each one's
+            # site where the code names it: an argument, a callee's result, a field, a memory's elements)
+            closed_keeps_type(t) && return nothing
+            for o in closed_origins!(Any[], x, src, sptypes, argts, mi, BitSet())
+                o isa DataType && isconcretetype(o) ? note_used_type!(o, P) : note_closed_flow!(o, P)
+            end
         end
     end
     return nothing
 end
+# The places the value `x` comes from in the code of `mi` (compiler §7.6): an argument's site, a callee's result's,
+# a field's, a memory's elements', followed through φ-nodes and narrowings; else the value's type's place.
+function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
+                         @nospecialize(mi), visited::BitSet)
+    if x isa Argument
+        T = widenconst(argts[x.n])
+        m = mi isa MethodInstance ? mi.def : nothing
+        site = m isa Method && x.n >= 1 && !(m.isva && x.n >= Int(m.nargs))
+        push!(out, site ? closed_site(mi, x.n, T) : T)
+    elseif x isa SSAValue
+        x.id in visited && return out
+        push!(visited, x.id)
+        stmt = src.code[x.id]
+        isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+        T = widenconst((src.ssavaluetypes::Vector{Any})[x.id])
+        if stmt isa PhiNode
+            for k = 1:length(stmt.values)
+                isassigned(stmt.values, k) && closed_origins!(out, stmt.values[k], src, sptypes, argts, mi, visited)
+            end
+        elseif stmt isa PiNode
+            closed_origins!(out, stmt.val, src, sptypes, argts, mi, visited)
+        elseif isexpr(stmt, :invoke)
+            edge = stmt.args[1]
+            cmi = edge isa CodeInstance ? get_ci_mi(edge) : edge
+            # (the site at the callee's own result type, as its code returns there)
+            push!(out, cmi isa MethodInstance ? closed_site(cmi, 0, edge isa CodeInstance ? widenconst(edge.rettype) : T) : T)
+        elseif isexpr(stmt, :call) && length(stmt.args) >= 3
+            f = singleton_type(widenconst(argextype(stmt.args[1], src, sptypes, argts)))
+            if f === getfield
+                O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
+                nm = argextype(stmt.args[3], src, sptypes, argts)
+                i = (O isa DataType && isconcretetype(O) && nm isa Const) ?
+                    (nm.val isa Symbol ? fieldindex(O, nm.val, false) : nm.val isa Int ? nm.val : 0) : 0
+                push!(out, 1 <= i <= fieldcount(O) ? closed_site(O, i, fieldtype(O, i)) : T)
+            elseif f === Core.memoryrefget
+                R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
+                push!(out, R isa DataType && isconcretetype(R) && R <: GenericMemoryRef ? closed_site(R, 0, R.parameters[2]) : T)
+            else
+                push!(out, T)
+            end
+        else
+            push!(out, T)
+        end
+    else
+        push!(out, widenconst(argextype(x, src, sptypes, argts)))
+    end
+    return out
+end
 function closed_note_constant!(@nospecialize(v), @nospecialize(P), depth::Int)
     T = typeof(v)
-    P isa Type && note_used_type!(T, P)
+    (P isa Type || P isa ClosedSite) && note_used_type!(T, P)
     (depth >= 3 || !(T isa DataType)) && return nothing
     if v isa Array || v isa GenericMemory
         E = eltype(v)
         # (a field or element whose type keeps its values' types forgets none itself, but a value in it
         # may hold one in a field of its own: a box's object; only an isbits type holds none)
         closed_holds_none(E) && return nothing
+        # the elements' site, as a read of them names it: their memory's reference type
+        R = typeof(v isa Array ? getfield(v, :ref) : Core.memoryrefnew(v))
+        EP = closed_site(R, 0, E)
         for i = 1:min(length(v), 4096)
-            isassigned(v, i) && closed_note_constant!(v[i], E, depth + 1)
+            isassigned(v, i) && closed_note_constant!(v[i], EP, depth + 1)
         end
     elseif isstructtype(T) && !(v isa Type) && !(v isa Module) && !(v isa Method) && !(v isa MethodInstance) && !(v isa CodeInstance)
         for i = 1:fieldcount(T)
             F = fieldtype(T, i)
             closed_holds_none(F) && continue
-            isdefined(v, i) && closed_note_constant!(getfield(v, i), F, depth + 1)
+            isdefined(v, i) && closed_note_constant!(getfield(v, i), isconcretetype(T) ? closed_site(T, i, F) : F, depth + 1)
         end
     end
     return nothing
@@ -2018,13 +2074,15 @@ function closed_note_used!(codeinfos::Vector{Any})
     rt = Any
     sptypes = VarState[]
     spec = nothing
+    curmi = nothing
     seen = IdSet{Any}()
     for item in codeinfos
         if item isa CodeInstance
             rt = item.rettype
-            sptypes = sptypes_from_meth_instance(get_ci_mi(item))
-            spec = unwrap_unionall(get_ci_mi(item).specTypes)
-            CLOSED_NOTING[] = get_ci_mi(item)
+            curmi = get_ci_mi(item)
+            sptypes = sptypes_from_meth_instance(curmi)
+            spec = unwrap_unionall(curmi.specTypes)
+            CLOSED_NOTING[] = curmi
             continue
         end
         item isa CodeInfo || continue
@@ -2053,23 +2111,30 @@ function closed_note_used!(codeinfos::Vector{Any})
                     closed_note_held!(stmt.args[k], src, sptypes, argts, seen)
                 end
             end
+            # (each place named by its site where it is typed by an abstract type that is no set: the result's, a
+            # field's, a callee's argument's, a memory's elements'; a φ-node or a narrowing to such a type is no
+            # place, the value's own places flow on; compiler §7.6)
             if stmt isa ReturnNode
-                isdefined(stmt, :val) && closed_note_value!(stmt.val, rt, src, sptypes, argts)
+                isdefined(stmt, :val) && closed_note_value!(stmt.val, curmi isa MethodInstance ? closed_site(curmi, 0, rt) : rt,
+                                                         src, sptypes, argts, curmi)
             elseif stmt isa PhiNode
                 T = widenconst(tys[i])
+                closed_site_typed(T) && continue
                 for k = 1:length(stmt.values)
-                    isassigned(stmt.values, k) && closed_note_value!(stmt.values[k], T, src, sptypes, argts)
+                    isassigned(stmt.values, k) && closed_note_value!(stmt.values[k], T, src, sptypes, argts, curmi)
                 end
             elseif stmt isa PiNode
                 # a value of a known type taken at a type that does not keep it (`x::Shape` at a `Circle`);
                 # and a test that narrows a wider value: its place flows to the narrowed type's
-                closed_note_value!(stmt.val, widenconst(stmt.typ), src, sptypes, argts)
+                T = widenconst(stmt.typ)
+                closed_site_typed(T) && continue
+                closed_note_value!(stmt.val, T, src, sptypes, argts, curmi)
             elseif isexpr(stmt, :new)
                 T = widenconst(tys[i])
                 if T isa DataType && isconcretetype(T)
                     for k = 2:length(stmt.args)
                         k - 1 <= fieldcount(T) || break
-                        closed_note_value!(stmt.args[k], fieldtype(T, k - 1), src, sptypes, argts)
+                        closed_note_value!(stmt.args[k], closed_site(T, k - 1, fieldtype(T, k - 1)), src, sptypes, argts, curmi)
                     end
                 end
             elseif isexpr(stmt, :invoke)
@@ -2078,17 +2143,21 @@ function closed_note_used!(codeinfos::Vector{Any})
                 spec = mi isa MethodInstance ? unwrap_unionall(mi.specTypes) : nothing
                 (spec isa DataType && !isempty(spec.parameters)) || continue
                 np = length(spec.parameters)
+                m = mi.def
                 for k = 2:length(stmt.args)
                     P = spec.parameters[min(k - 1, np)]
                     isvarargtype(P) && (P = unwrapva(P))
-                    closed_note_value!(stmt.args[k], P, src, sptypes, argts)
+                    # (a varargs method's tail is a tuple in the callee: its type's place)
+                    sited = m isa Method && !(m.isva && k - 1 >= Int(m.nargs))
+                    closed_note_value!(stmt.args[k], sited ? closed_site(mi, k - 1, P) : P, src, sptypes, argts, curmi)
                 end
             elseif isexpr(stmt, :call)
                 ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
                 ft <: Core.Builtin || continue
                 f = singleton_type(ft)
                 if f === typeassert && length(stmt.args) >= 3
-                    closed_note_value!(stmt.args[2], widenconst(tys[i]), src, sptypes, argts)
+                    T = widenconst(tys[i])
+                    closed_site_typed(T) || closed_note_value!(stmt.args[2], T, src, sptypes, argts, curmi)
                 elseif f === getfield && length(stmt.args) >= 3 &&
                        !(argextype(stmt.args[3], src, sptypes, argts) isa Const)
                     # a tuple's element read at an index the code does not know (a loop over a tuple, as
@@ -2104,12 +2173,15 @@ function closed_note_used!(codeinfos::Vector{Any})
                     end
                 elseif (f === Core.memoryrefset! || f === Core.memoryrefswap!) && length(stmt.args) >= 3
                     R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
-                    R isa DataType && R <: GenericMemoryRef && closed_note_value!(stmt.args[3], R.parameters[2], src, sptypes, argts)
+                    R isa DataType && R <: GenericMemoryRef &&
+                        closed_note_value!(stmt.args[3], isconcretetype(R) ? closed_site(R, 0, R.parameters[2]) : R.parameters[2],
+                                           src, sptypes, argts, curmi)
                 elseif (f === setfield! || f === Core.swapfield!) && length(stmt.args) >= 4
                     O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
                     nm = argextype(stmt.args[3], src, sptypes, argts)
                     if O isa DataType && isconcretetype(O) && nm isa Const && nm.val isa Symbol && fieldindex(O, nm.val, false) != 0
-                        closed_note_value!(stmt.args[4], fieldtype(O, nm.val), src, sptypes, argts)
+                        fi = fieldindex(O, nm.val, false)
+                        closed_note_value!(stmt.args[4], closed_site(O, fi, fieldtype(O, fi)), src, sptypes, argts, curmi)
                     end
                 end
             end
