@@ -424,9 +424,12 @@ mutable struct ClosedCheck
     # call at a set with no member is typed by its declared result (a build branches over the members there),
     # not a "no method" fact, and the code after it is checked (traits §14)
     package::Bool
+    # the program's own code (rule 15; compiler §2.7): the modules of the check's entry methods, each with its
+    # submodules. The check is asked for, so a "no method" there is refused; set by `closed_check`
+    program::Vector{Any}
 end
 ClosedCheck(@nospecialize(overlay); package::Bool = false) =
-    ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package)
+    ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[])
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();

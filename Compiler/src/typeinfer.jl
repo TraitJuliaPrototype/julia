@@ -2525,6 +2525,11 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             push!(members, Pair{Any,Vector{Any}}(X, mx))
         end
         keep === nothing || merge!(owner.counts, CLOSED_CANDIDATE_COUNTS)
+        # the program's own code: the entry methods' modules (rule 15; compiler §2.7)
+        empty!(owner.program)
+        for mi in mis
+            mi isa MethodInstance && mi.def isa Method && push!(owner.program, (mi.def::Method).module)
+        end
         errors, parents = Core._call_in_world(_verify_trim_world_age[], TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         return errors, parents, members, rounds + 1
     finally
@@ -2543,6 +2548,18 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
 end
 
 const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
+
+# The program's own code in a build that asks to be fully typed (rule 15; compiler §2.7, traits §16): the modules of
+# its entry methods, each with its submodules, given by the build's driver (`make_executable`, `make_library`). Empty
+# for a plain build: there a "no method" in the program's own code is a warning, as on Julia without the design
+const TRIM_PROGRAM = Any[]
+"""
+    trim_program!(m::Module)
+
+A build's driver asks for its program to be fully typed (rule 15; compiler §2.7): a call that no method takes at the
+types it knows, in the code of `m` or its submodules, is refused, as `fully_typed` at the program's entry refuses it.
+"""
+trim_program!(m::Module) = (push!(TRIM_PROGRAM, m); nothing)
 verify_typeinf_trim(codeinfos::Vector{Any}, onlywarn::Bool) = Core._call_in_world(_verify_trim_world_age[], verify_typeinf_trim, Base.stderr, codeinfos, onlywarn)
 
 function return_type(@nospecialize(f), t::DataType) # this method has a special tfunc
