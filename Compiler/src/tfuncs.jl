@@ -1685,8 +1685,52 @@ add_tfunc(fieldtype, 2, 3, fieldtype_tfunc, 0)
     return Const(Core.declared_fieldtype(X.val, name.val, :const))
 end
 @nospecs function declared_fieldtype_tfunc(𝕃::AbstractLattice, X, name)
-    (isa(X, Const) && isa(X.val, Type) && isa(name, Const) && isa(name.val, Symbol)) || return Any
-    return Const(Core.declared_fieldtype(X.val, name.val))
+    (isa(X, Const) && isa(X.val, Type)) || return Any
+    isa(name, Const) && isa(name.val, Symbol) && return Const(Core.declared_fieldtype(X.val, name.val))
+    # at a name not constant, the union of the declared types and `nothing`, as `fieldtype` gives the union of a
+    # struct's field types
+    widenconst(name) ⊑ Symbol || return Any
+    ts = declared_field_types(X.val)
+    ts === nothing && return Any
+    isempty(ts) && return Const(nothing)
+    return Union{Nothing, Any[Type{T} for T in ts]...}
+end
+# The declared types of every field of the set instance `X`, from its TypeName's declared fields, its supertraits' and
+# its declared supertypes' (compiler §4.1), at most 16; `nothing` where they cannot be listed
+function declared_field_types(@nospecialize(X))
+    isa(X, Type) || return nothing
+    u = unwrap_unionall(X)
+    u isa DataType || return nothing
+    out = Any[]
+    comps = u.name === (unwrap_unionall(Core.All)::DataType).name ? (u.parameters[1]::DataType).parameters : Any[u]
+    for c in comps
+        declared_field_types!(out, unwrap_unionall(c), 0) || return nothing
+    end
+    length(out) <= 16 || return nothing
+    return out
+end
+function declared_field_types!(out::Vector{Any}, @nospecialize(c), depth::Int)
+    while c isa DataType && c !== Any
+        tn = c.name
+        if isdefined(tn, :declared_fields)
+            df = tn.declared_fields::SimpleVector
+            names = df[1]::SimpleVector
+            for k in 1:length(names)
+                nk = names[k]
+                nk isa TypeVar && (nk = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), nk, tn.wrapper, c.parameters))
+                nk isa Symbol || return false
+                T = Core.declared_fieldtype(c, nk)
+                T === nothing || push!(out, T)
+            end
+        end
+        if depth < 8 && ccall(:jl_is_open_set, Cint, (Any,), c) != 0
+            for s in ccall(:jl_supertrait_instances, Any, (Any,), c)::Vector{Any}
+                declared_field_types!(out, unwrap_unionall(s), depth + 1) || return false
+            end
+        end
+        c = c.super
+    end
+    return true
 end
 add_tfunc(Core.declared_fieldtype, 2, 3, declared_fieldtype_tfunc, 1)
 
