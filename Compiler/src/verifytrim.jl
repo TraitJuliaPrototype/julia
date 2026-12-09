@@ -337,7 +337,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                     (error = string("unresolved invoke: neither the code it names nor its instance's code of the policy it asks is compiled",
                                     " (asks ", want == 0x02 ? "facts" : want == 0x01 ? "plain" : "another owner's",
                                     ", compiled ", get(policies, emi, 0x00), ", its code ",
-                                    (@atomic :monotonic edge.inferred) === nothing ? "without source" : "inferred", ")"))
+                                    getfield(edge, :inferred, :monotonic) === nothing ? "without source" : "inferred", ")"))
             end
             # TODO: check for calls to Base.atexit?
         elseif isexpr(stmt, :call)
