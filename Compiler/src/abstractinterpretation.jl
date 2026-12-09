@@ -438,15 +438,16 @@ function closed_field_site(T::DataType, i::Int)
 end
 
 # A global variable is a place (compiler §7.6): its binding, the one its module declares (a name imported is its owner's
-# binding), typed by its declared type. Its values are those the output's code stores there, and the value the image
+# binding), named by the owner's `GlobalRef` (a binding itself would print its backedges), typed by its declared type. Its values are those the output's code stores there, and the value the image
 # holds where no code run at the program's start assigns it: a global an `__init__` assigns is made again when the
 # program starts, and the build's own value never reaches the program.
-const CLOSED_GLOBALS_READ = IdDict{Any,Any}()    # a binding the output's code reads, with its place
-const CLOSED_GLOBALS_AT_STARTUP = IdSet{Any}()   # the bindings that code run at the program's start assigns
-# each global's value before the build's script ran, set by the build's driver: where the script assigns a global that
-# the program's start assigns again, the build warns (`closed_warn_script_globals`)
+const CLOSED_GLOBALS_READ = IdDict{Any,Any}()    # a global the output's code reads, with its place
+const CLOSED_GLOBALS_AT_STARTUP = IdSet{Any}()   # the globals that code run at the program's start assigns
+# the globals the build's script assigned, with the value it left, set by the build's driver from the values before and
+# after the script ran: where one is a global the program's start assigns again, the build warns
 const CLOSED_SCRIPT_GLOBALS = IdDict{Any,Any}()
-# the binding a global's name `s` in `m` stands for, where it is a variable (no constant), with its declared type
+# the global a name `s` in `m` stands for, where it is a variable (no constant): its owner's `GlobalRef`, with its
+# declared type
 function closed_global_binding(m::Module, s::Symbol)
     world = get_world_counter()
     b = convert(Core.Binding, GlobalRef(m, s))
@@ -454,7 +455,7 @@ function closed_global_binding(m::Module, s::Symbol)
     kind = binding_kind(owner.second)
     kind == PARTITION_KIND_GLOBAL || kind == PARTITION_KIND_DECLARED || return nothing
     T = kind == PARTITION_KIND_DECLARED ? Any : partition_restriction(owner.second)
-    return Pair{Any,Any}(owner.first, T)
+    return Pair{Any,Any}((owner.first::Core.Binding).globalref, T)
 end
 # the place of the global `s` in `m`: `nothing` for a constant or a name with no variable
 function closed_global_place(m::Module, s::Symbol)
@@ -465,12 +466,9 @@ end
 # The build warns where its script assigned a global that the program's start assigns again: the program sees the value
 # its start makes, not the script's (`redirect_stdout` in the script that builds a program)
 function closed_warn_script_globals()
-    for b in CLOSED_GLOBALS_AT_STARTUP
-        old = get(CLOSED_SCRIPT_GLOBALS, b, CLOSED_SCRIPT_GLOBALS)
-        old === CLOSED_SCRIPT_GLOBALS && continue
-        gr = (b::Core.Binding).globalref
-        new = isdefinedglobal(gr.mod, gr.name) ? getglobal(gr.mod, gr.name) : nothing
-        new === old && continue
+    for gr in CLOSED_GLOBALS_AT_STARTUP
+        haskey(CLOSED_SCRIPT_GLOBALS, gr) || continue
+        gr = gr::GlobalRef
         Core.println(Core.stderr, "WARNING: the build's script assigned the global `", gr.mod, ".", gr.name,
                      "`, which the program assigns again when it starts (an `__init__`): the program does not see the script's value")
     end

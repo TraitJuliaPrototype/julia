@@ -2266,9 +2266,9 @@ function closed_note_used!(codeinfos::Vector{Any})
         end
     end
     # the value the image holds in each global the code reads, where no code run at the program's start assigns it
-    for (b, P) in CLOSED_GLOBALS_READ
-        b in CLOSED_GLOBALS_AT_STARTUP && continue
-        gr = (b::Core.Binding).globalref
+    for (gr, P) in CLOSED_GLOBALS_READ
+        gr in CLOSED_GLOBALS_AT_STARTUP && continue
+        gr = gr::GlobalRef
         isdefinedglobal(gr.mod, gr.name) && closed_note_constant!(getglobal(gr.mod, gr.name), P, 0)
     end
     grew = CLOSED_USED_PAIRS[] > n

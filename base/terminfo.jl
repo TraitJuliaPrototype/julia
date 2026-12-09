@@ -258,10 +258,12 @@ function find_terminfo_file(term::String)
     else
         String[]
     end
+    # (each directory a `String`: `replace` over the split's substrings with a `String` would make the list's
+    # elements `AbstractString`, which a trimmed program that writes to a terminal cannot convert back)
     haskey(ENV, "TERMINFO_DIRS") &&
-        append!(terminfo_dirs,
-                replace(split(ENV["TERMINFO_DIRS"], ':'),
-                        "" => "/usr/share/terminfo"))
+        for d in split(ENV["TERMINFO_DIRS"], ':')
+            push!(terminfo_dirs, isempty(d) ? "/usr/share/terminfo" : String(d))
+        end
     push!(terminfo_dirs, normpath(Sys.BINDIR, DATAROOTDIR, "julia", "terminfo"))
     Sys.isunix() &&
         push!(terminfo_dirs, "/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo")

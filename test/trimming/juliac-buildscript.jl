@@ -22,25 +22,28 @@ end
 
 include(joinpath(@__DIR__, "abi_export.jl"))
 
-# The globals' values before the program's script runs: where the script assigns one that the program assigns again
-# when it starts (an `__init__`, `stdout`), the build warns (compiler §7.6)
-let snap = Core.Compiler.CLOSED_SCRIPT_GLOBALS, seen = Base.IdSet{Module}()
-    function snapshot(m::Module)
+# The globals' values before and after the program's script runs: where the script assigns one that the program assigns
+# again when it starts (an `__init__`, `stdout`), the build warns (compiler §7.6)
+function globals_snapshot()
+    snap, seen = IdDict{Any,Any}(), Base.IdSet{Module}()
+    function walk(m::Module)
         m in seen && return
         push!(seen, m)
         for s in names(m; all = true)
             isdefinedglobal(m, s) || continue
             x = getglobal(m, s)
             if x isa Module && parentmodule(x) === m && x !== m
-                snapshot(x)
+                walk(x)
             elseif !isconst(m, s)
                 bt = Core.Compiler.closed_global_binding(m, s)
                 bt === nothing || (snap[bt.first] = x)
             end
         end
     end
-    foreach(snapshot, Base.loaded_modules_array())
+    foreach(walk, Base.loaded_modules_array())
+    return snap
 end
+const globals_before_script = globals_snapshot()
 
 # Load user code
 
@@ -57,6 +60,11 @@ end
 
 let include_result = Base.include(Main, ARGS[1])
     Core.@latestworld
+    # (the globals the script assigned: of the modules loaded before it, those whose value it changed)
+    for (gr, x) in globals_snapshot()
+        old = get(globals_before_script, gr, globals_before_script)
+        old === globals_before_script || old === x || (Core.Compiler.CLOSED_SCRIPT_GLOBALS[gr] = x)
+    end
     if ARGS[2] == "--output-exe"
         have_cmain = false
         if isdefined(Main, :main)
