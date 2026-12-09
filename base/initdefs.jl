@@ -492,7 +492,7 @@ end
 # members of `Core.Callable` the program stores in `atexit_hooks` (compiler §7.6)
 function _run_atexit_hook(f::F, exitcode::Cint) where {F}
     try
-        if hasmethod(f, (Cint,))
+        if hasmethod(f, Tuple{Cint})
             f(exitcode)
         else
             f()
