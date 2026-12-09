@@ -324,9 +324,10 @@ function frame_in_fully_typed_mode(sv::AbsIntState)
     def = frame_instance(sv).def
     return def isa Method && method_fully_typed(def) != 0
 end
-# The package check reads declarations though its rules are a closed build's (FT-4, the implementation plan §3.1):
-# its interpreter answers true here.
+# The package check reads declarations though its rules are a closed build's (compiler §2.7): a call of a declared
+# function at an open value is typed by its declaration, as in fully typed code; a program's build reads none.
 closed_package_check(::AbstractInterpreter) = false
+closed_package_check(interp::NativeInterpreter) = closed_package(interp)
 
 # The entries for the function type `ft` of the sets a type `p` is typed by: a set's own (its TypeName's
 # `operations`), its supertraits' (from the set's own memberships, `jl_supertrait_instances`), each
@@ -361,51 +362,11 @@ end
 
 # The declared type of field `name` of a value of type `X`, typed by a set or an intersection and
 # not by a concrete member (compiler §7.1): from the set's declared fields, or a supertrait's,
-# instantiated at `X`'s parameters; `nothing` where none declares it.
+# instantiated at `X`'s parameters; `nothing` where none declares it. The runtime's answer, the builtin
+# `Core.declared_fieldtype` (§4.1), which the library's box reads too.
 function declared_field_type(@nospecialize(X), name::Symbol)
-    (isconcretetype(X) || ccall(:jl_has_open_set, Cint, (Any,), X) == 0) && return nothing
-    u = unwrap_unionall(X)
-    u isa DataType || return nothing
-    comps = u.name === (unwrap_unionall(Core.All)::DataType).name ? (u.parameters[1]::DataType).parameters : Any[u]
-    for c in comps
-        T = declared_field_in(unwrap_unionall(c), name, 0)
-        T === nothing && continue
-        return has_free_typevars(T) ? rewrap_unionall(T, X) : T
-    end
-    return nothing
-end
-
-# The declared type of the field `name` at the set instance `c`: on its TypeName, its declared
-# supertypes' or its supertraits' (their instances at `c`'s parameters). A field named by an input
-# parameter (`HasProperty{N, R}`'s `N`) is named by that parameter's value at `c`.
-function declared_field_in(@nospecialize(c), name::Symbol, depth::Int)
-    while c isa DataType && c !== Any
-        tn = c.name
-        if isdefined(tn, :declared_fields)
-            df = tn.declared_fields::SimpleVector
-            names = df[1]::SimpleVector
-            for k in 1:length(names)
-                nk = names[k]
-                if nk isa TypeVar
-                    nk = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), nk, tn.wrapper, c.parameters)
-                end
-                nk === name || continue
-                # (the types' vector asserted: an untyped read is a call left to run time, which taints the
-                # lookup's effects, so a check under an overlay of methods does not evaluate it, §2.7)
-                T = (df[2]::SimpleVector)[k]
-                has_free_typevars(T) || return T
-                return ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, tn.wrapper, c.parameters)
-            end
-        end
-        if depth < 8 && ccall(:jl_is_open_set, Cint, (Any,), c) != 0
-            for s in ccall(:jl_supertrait_instances, Any, (Any,), c)::Vector{Any}
-                T = declared_field_in(unwrap_unionall(s), name, depth + 1)
-                T === nothing || return T
-            end
-        end
-        c = c.super
-    end
-    return nothing
+    T = Core.declared_fieldtype(X, name)
+    return T === nothing ? nothing : T
 end
 
 const MAX_OPERATION_SPLITS = 4
@@ -462,6 +423,33 @@ closed_process(interp::NativeInterpreter) = interp.closed !== nothing || closed_
 # no "no method" fact: an operation's call there is typed by its declared result and the code after it is checked
 closed_package(::AbstractInterpreter) = false
 closed_package(interp::NativeInterpreter) = (c = interp.closed; c isa ClosedCheck && c.package)
+# The closed rules that are a program's property (compiler §2.7, §7.6): every set's members are final, so a split over
+# them, a fold on a membership's absence, a choice among methods at a set evaluated at compile time. Another package's
+# membership changes each answer, so a package's check takes none of them. The rules that are the compiler's (a join
+# within the split's bound, a call compiled at its own argument types, `@nospecializeinfer`, an invoke's policy, the
+# call in the latest world) read `closed_build(interp)`: no package changes them.
+closed_program(interp::AbstractInterpreter) = closed_build(interp) && !closed_package(interp)
+
+# The boundary pass of a package's check (compiler §2.7; traits §14.3): at each known call that takes an open value
+# (a value known by its set, a box's object, a stand-in, at any depth), the library's hook on the check,
+# `hook(interp, f, argtypes, sv)`, which judges where the call goes. A builtin resolves at every type and passes
+# unasked. Every other interpreter, and a check without a hook, pays one field's read.
+function closed_boundary_hook(interp::NativeInterpreter, @nospecialize(f), argtypes::Vector{Any}, sv::AbsIntState)
+    c = interp.closed
+    c isa ClosedCheck || return nothing
+    h = c.hook
+    h === nothing && return nothing
+    (f isa Builtin || f isa IntrinsicFunction) && return nothing
+    for i = 2:length(argtypes)
+        a = argtypes[i]
+        p = isvarargtype(a) ? unwrapva(a) : widenconst(a)
+        if declared_open_argument(interp, p)
+            Core.invokelatest(h, interp, f, argtypes, sv)
+            return nothing
+        end
+    end
+    return nothing
+end
 
 # The types a closed build forgets, and where (compiler §7.6): the concrete type of each value its
 # compiled code passes to a place whose type does not keep it (a field, an array's element, a variable,
@@ -1528,14 +1516,16 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     if operation
         dcrt = declared_call_result(interp, atype, sv)
         if dcrt !== nothing
-            dcrt === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true, false)))
+            # (in a package's check the dynamic call is one a program's build branches over the members at: resolved)
+            pk = closed_package(interp)
+            dcrt === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true, pk)))
             dceffects = dcrt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
-            return Future(CallMeta(dcrt, Any, dceffects, DeclaredResultInfo(dcrt, true, false)))
+            return Future(CallMeta(dcrt, Any, dceffects, DeclaredResultInfo(dcrt, true, pk)))
         end
     end
     # (a closed build lists the methods a call at a value known only by its trait takes, up to the
     # bound of a split, not Julia's few: the methods are final, §7.6)
-    closedset = closed_build(interp) && member_split && closed_has_set_argument(argtypes)
+    closedset = closed_program(interp) && member_split && closed_has_set_argument(argtypes)
     closedset && (max_methods = max(max_methods, MAX_CLOSED_SPLITS))
     # (and splits a call at unions of kept forms over each combination, up to that bound: the call at the
     # boxes where an argument's members hold a wrapper beside its box, §7.6)
@@ -1548,7 +1538,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # a closed build (compiler §7.6): a call at a value known only by its trait that more methods take at the set
         # than a match lists (a function outside the contract, `getindex` at a `Column`) branches over the members, each
         # branch the call at the member's type, as dispatch runs it when the program runs
-        if member_split && closed_build(interp)
+        if member_split && closed_program(interp)
             sbits = closed_set_bits(argtypes)
             if sbits != 0
                 ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, sbits, operation)
@@ -1565,7 +1555,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # `Compiled{<:X}`, each branch the call at a member's wrapper; and so does a call at such a value
     # where the member's type chooses the method (`closed_choice_bits`). A session leaves such a call
     # to dispatch when it runs.
-    if member_split && closed_build(interp)
+    if member_split && closed_program(interp)
         sbits = closed_sparam_bits(argtypes, matches.applicable) | closed_wrapper_bits(argtypes) |
                 closed_choice_bits(argtypes, matches.applicable)
         if sbits != 0
@@ -1700,7 +1690,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 # memberships (`typeintersect`, `==` of types, whatever asserts its consistency): it is not
                 # consistent, and is not evaluated at compile time (compiler §4.8, `concrete_eval_eligible`)
                 # (a closed build has no other world: its members are final, compiler §7.6)
-                if effects.consistent !== ALWAYS_FALSE && !closed_build(interp) && names_open_set_const(this_argtypes)
+                if effects.consistent !== ALWAYS_FALSE && !closed_program(interp) && names_open_set_const(this_argtypes)
                     effects = Effects(effects; consistent = ALWAYS_FALSE)
                 end
                 state.all_effects = merge_effects(state.all_effects, effects)
@@ -1766,7 +1756,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # a method chosen when the call runs, among matches at a set, answers by the world's memberships:
             # not consistent, so no compile-time evaluation folds the choice (compiler §4.8); in a closed build
             # the memberships are final (§7.6) and the choice is consistent
-            if state.all_effects.consistent !== ALWAYS_FALSE && !closed_build(interp) &&
+            if state.all_effects.consistent !== ALWAYS_FALSE && !closed_program(interp) &&
                choice_rests_on_memberships(applicable, fully_covering(state.matches))
                 state.all_effects = Effects(state.all_effects; consistent = ALWAYS_FALSE)
             end
@@ -2505,7 +2495,7 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
             return :none
         end
     end
-    if !closed_build(interp) && names_open_set_const(arginfo.argtypes)
+    if !closed_program(interp) && names_open_set_const(arginfo.argtypes)
         # its answer may differ in another world, and compile-time evaluation records nothing for it (a closed build has
         # no other world: its members are final, compiler §7.6)
         add_remark!(interp, sv, "[constprop] Concrete eval disabled for a set given as a constant")
@@ -3376,7 +3366,7 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
     if !isa(aft, Const) && !isa(aft, PartialOpaque) && (!isType(aftw) || has_free_typevars(aftw))
         # (a closed build infers the call of a function known only by its signature, compiler §7.4,
         # §7.6: it branches over the signature's members)
-        if (!isconcretetype(aftw) || (aftw <: Builtin)) && !(closed_build(interp) && callable_set_type(aftw))
+        if (!isconcretetype(aftw) || (aftw <: Builtin)) && !(closed_program(interp) && callable_set_type(aftw))
             add_remark!(interp, sv, "Core._apply_iterate called on a function of a non-concrete type")
             # bail now, since it seems unlikely that abstract_call will be able to do any better after splitting
             # this also ensures we don't call abstract_call_gf_by_type below on an IntrinsicFunction or Builtin
@@ -4364,6 +4354,9 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     # the definition-time check (compiler §6.7): the library's hook records the call; no other
     # interpreter reaches this, and the test folds for each of them
     isa(interp, DefinitionCheckInterpreter) && Core.invokelatest(interp.hook, interp, f, argtypes, sv)
+    # a package's check (compiler §2.7): the boundary pass, the library's hook, at each known call that takes an open
+    # value (traits §14.3)
+    isa(interp, NativeInterpreter) && closed_boundary_hook(interp, f, argtypes, sv)
     # a closed build (compiler §7.6): nothing is defined after it, so the latest world is the build's and
     # `invokelatest(f, args…)` is the call `f(args…)`; the inliner makes the statement that call
     if f === Core.invokelatest && la >= 2 && closed_build(interp)
@@ -4685,6 +4678,10 @@ end
 function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @nospecialize(S),
                                arginfo::ArgInfo, si::StmtInfo, sv::AbsIntState, max_methods::Int)
     (isconcretetype(ft) || has_free_typevars(ft)) && return nothing
+    # a package's check (§2.7): the call at its declared signature's result, `S`, unsplit, as an operation's call: the
+    # members are the program's (traits §14); with no signature, the call as it is
+    closed_package(interp) && return S === nothing ? nothing :
+        Future(CallMeta(S, Any, callable_effects(interp, S), CallableCallInfo(S, nothing, true)))
     cands = closed_candidates(ft)
     cands === nothing && return nothing
     CLOSED_CANDIDATE_COUNTS[ft] = length(cands)

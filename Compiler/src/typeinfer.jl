@@ -2479,6 +2479,12 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
                 end
             end
         end
+        # the members the check assumes at its places (traits §14.1): counted as a build counts what its code forgets at
+        # a place, with no definition made for them
+        for a in owner.assumed
+            a = a::Pair
+            note_used_type!(a.first, a.second)
+        end
         rounds = 0
         while true
             empty!(CLOSED_CANDIDATE_COUNTS)
@@ -2533,10 +2539,14 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         errors, parents = Core._call_in_world(_verify_trim_world_age[], TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         return errors, parents, members, rounds + 1
     finally
-        # the check's code ends with the check, unless it is kept
+        # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
+        # after it holds none of it (traits §14.1)
         if keep === nothing
             for item in codeinfos
-                item isa CodeInstance && item.owner === owner && closed_end_code!(item, world)
+                if item isa CodeInstance && item.owner === owner
+                    closed_end_code!(item, world)
+                    closed_unlink_code!(item)
+                end
             end
         end
         empty!(CLOSED_OPERATION_INSTANCES)
@@ -2546,6 +2556,10 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
 end
+
+# A check's code instance taken out of its instance's cache (the check leaves nothing in the world, traits §14.1), under
+# the method's lock (`jl_mi_cache_remove`)
+closed_unlink_code!(ci::CodeInstance) = ccall(:jl_mi_cache_remove, Cvoid, (Any, Any), get_ci_mi(ci), ci)
 
 const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
 

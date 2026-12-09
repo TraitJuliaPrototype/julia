@@ -196,6 +196,9 @@ static void *to_seroder_entry(size_t idx) JL_NOTSAFEPOINT
 }
 
 static htable_t new_methtables;
+// the methods of an incremental image whose instances at a stand-in are left out (traits §14.1: the check leaves
+// nothing in the world), pruned with the other instances they hold once everything reachable is queued
+static arraylist_t standin_pruned_methods;
 //static size_t precompilation_world;
 
 static int ptr_cmp(const void *l, const void *r) JL_NOTSAFEPOINT
@@ -914,6 +917,33 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         jl_queue_module_for_serialization(s, (jl_module_t*)v);
     }
     else if (layout->nfields > 0) {
+        if (!jl_options.trim && s->incremental && jl_is_method(v)) {
+            // an instance at a stand-in of the library's check (compiler §7.1) is the check's, never the program's: the
+            // image keeps the method's other instances (traits §14.1)
+            jl_method_t *m = (jl_method_t *)v;
+            jl_value_t *sp = jl_atomic_load_relaxed(&m->specializations);
+            if (jl_is_svec(sp)) {
+                size_t i, l = jl_svec_len(sp);
+                int any = 0;
+                for (i = 0; i < l; i++) {
+                    jl_value_t *mi = jl_svecref(sp, i);
+                    if (mi != jl_nothing && jl_is_method_instance(mi) && jl_has_standin_type(((jl_method_instance_t*)mi)->specTypes, 0))
+                        any = 1;
+                }
+                if (any) {
+                    jl_queue_for_serialization_(s, sp, 0, 1);
+                    for (i = 0; i < l; i++) {
+                        jl_value_t *mi = jl_svecref(sp, i);
+                        if (mi != jl_nothing && !(jl_is_method_instance(mi) && jl_has_standin_type(((jl_method_instance_t*)mi)->specTypes, 0)))
+                            jl_queue_for_serialization(s, mi);
+                    }
+                    arraylist_push(&standin_pruned_methods, m);
+                }
+            }
+            else if (sp && jl_is_method_instance(sp) && jl_has_standin_type(((jl_method_instance_t*)sp)->specTypes, 0)) {
+                record_field_change((jl_value_t **)&m->specializations, (jl_value_t*)jl_emptysvec);
+            }
+        }
         if (jl_options.trim) {
             if (jl_is_method(v)) {
                 jl_method_t *m = (jl_method_t *)v;
@@ -3042,6 +3072,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     arraylist_new(&object_worklist, 0);
     arraylist_new(&deferred_supers, 0);
     arraylist_new(&serialization_queue, 0);
+    arraylist_new(&standin_pruned_methods, 0);
     ios_t sysimg, const_data, symbols, relocs, gvar_record, fptr_record;
     ios_mem(&sysimg, 0);
     ios_mem(&const_data, 0);
@@ -3165,6 +3196,9 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
             jl_serialize_reachable(&s);
         }
         // step 1.5: prune (garbage collect) some special weak references known caches
+        // (the instances at a stand-in of an incremental image's methods, traits §14.1)
+        for (i = 0; i < standin_pruned_methods.len; i++)
+            jl_prune_method_specializations((jl_method_t*)standin_pruned_methods.items[i]);
         for (i = 0; i < serialization_queue.len; i++) {
             jl_value_t *v = (jl_value_t*)serialization_queue.items[i];
             if (jl_is_method(v)) {
@@ -3342,6 +3376,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     assert(deferred_supers.len == 0);
     arraylist_free(&deferred_supers);
     arraylist_free(&serialization_queue);
+    arraylist_free(&standin_pruned_methods);
     arraylist_free(&layout_table);
     arraylist_free(&s.uniquing_types);
     arraylist_free(&s.uniquing_super);

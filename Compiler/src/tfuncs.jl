@@ -1675,6 +1675,21 @@ end
 end
 add_tfunc(fieldtype, 2, 3, fieldtype_tfunc, 0)
 
+# The set's counterpart of `fieldtype` (compiler §4.1; traits §14.1): the declared type of a field of a set instance,
+# or `nothing`; with `:const`, whether it is declared `@const`. A contract is fixed at its declaration: at a constant
+# set and a constant name the answer folds, with no edge. (A question about a set's declaration is no question about its
+# members, compiler §4.8.)
+@nospecs function declared_fieldtype_tfunc(𝕃::AbstractLattice, X, name, what)
+    (isa(what, Const) && what.val === :const) || return Bool
+    (isa(X, Const) && isa(X.val, Type) && isa(name, Const) && isa(name.val, Symbol)) || return Bool
+    return Const(Core.declared_fieldtype(X.val, name.val, :const))
+end
+@nospecs function declared_fieldtype_tfunc(𝕃::AbstractLattice, X, name)
+    (isa(X, Const) && isa(X.val, Type) && isa(name, Const) && isa(name.val, Symbol)) || return Any
+    return Const(Core.declared_fieldtype(X.val, name.val))
+end
+add_tfunc(Core.declared_fieldtype, 2, 3, declared_fieldtype_tfunc, 1)
+
 # Like `valid_tparam`, but in the type domain.
 valid_tparam_type(T::DataType) = valid_typeof_tparam(T)
 valid_tparam_type(U::Union) = valid_tparam_type(U.a) && valid_tparam_type(U.b)
@@ -2326,6 +2341,9 @@ function _builtin_nothrow(𝕃::AbstractLattice, @nospecialize(f::Builtin), argt
     elseif f === fieldtype
         na == 2 || return false
         return fieldtype_nothrow(𝕃, argtypes[1], argtypes[2])
+    elseif f === Core.declared_fieldtype
+        (na == 2 || (na == 3 && argtypes[3] === Const(:const))) || return false
+        return argtypes[1] ⊑ Type && argtypes[2] ⊑ Symbol
     elseif f === apply_type
         return apply_type_nothrow(𝕃, argtypes, rt)
     elseif f === isa
@@ -2383,6 +2401,7 @@ const _CONSISTENT_BUILTINS = Any[
     typeof,
     nfields,
     fieldtype,
+    Core.declared_fieldtype,  # a contract is fixed at its declaration (compiler §4.1)
     apply_type,
     isa,
     UnionAll,
@@ -2403,6 +2422,7 @@ const _CONSISTENT_BUILTINS = Any[
 # known to be effect-free (but not necessarily nothrow)
 const _EFFECT_FREE_BUILTINS = [
     fieldtype,
+    Core.declared_fieldtype,
     apply_type,
     isa,
     UnionAll,
@@ -2428,6 +2448,7 @@ const _EFFECT_FREE_BUILTINS = [
 
 const _INACCESSIBLEMEM_BUILTINS = Any[
     (<:),
+    Core.declared_fieldtype,
     (===),
     apply_type,
     Core.ifelse,
@@ -2629,6 +2650,7 @@ const _EFFECTS_KNOWN_BUILTINS = Any[
     Core.throw_methoderror,
     applicable,
     fieldtype,
+    Core.declared_fieldtype,
     getfield,
     getglobal,
     # invoke,

@@ -1073,6 +1073,8 @@ STATIC_INLINE int jl_is_all_type(jl_value_t *v) JL_NOTSAFEPOINT
            ((jl_datatype_t*)v)->name == ((jl_datatype_t*)((jl_unionall_t*)jl_all_type)->body)->name;
 }
 JL_DLLEXPORT jl_value_t *jl_type_all(jl_value_t **ts, size_t n);
+JL_DLLEXPORT jl_value_t *jl_supertrait_instances(jl_value_t *x);
+JL_DLLEXPORT int jl_has_standin_type(jl_value_t *t, int depth) JL_NOTSAFEPOINT;
 // dispatch at a declaration (gf.c; compiler §5.4, §5.5): replay "insert m with the
 // member substituted" for every method m at the set or a set the member joins, and
 // report the ambiguities the member's set-join creates. Call under
@@ -1563,6 +1565,7 @@ JL_DLLEXPORT jl_method_instance_t *jl_specializations_get_linfo(
 jl_method_instance_t *jl_specializations_get_or_insert(jl_method_instance_t *mi_ins JL_PROPAGATES_ROOT);
 JL_DLLEXPORT void jl_method_instance_add_backedge(jl_method_instance_t *callee, jl_value_t *invokesig, jl_code_instance_t *caller);
 JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance_t *caller);
+JL_DLLEXPORT void jl_mi_cache_remove(jl_method_instance_t *mi, jl_code_instance_t *ci);
 JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi JL_ROOTING_ARGUMENT,
                                      jl_code_instance_t *ci JL_ROOTED_ARGUMENT JL_MAYBE_UNROOTED);
 JL_DLLEXPORT int jl_mi_try_insert(jl_method_instance_t *mi JL_ROOTING_ARGUMENT,

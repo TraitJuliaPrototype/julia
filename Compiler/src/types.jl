@@ -427,9 +427,17 @@ mutable struct ClosedCheck
     # the program's own code (rule 15; compiler §2.7): the modules of the check's entry methods, each with its
     # submodules. The check is asked for, so a "no method" there is refused; set by `closed_check`
     program::Vector{Any}
+    # the boundary pass of a package's check (compiler §2.7; traits §14.3): `hook(interp, f, argtypes, sv)`, the
+    # library's, called at each known call that takes an open value (a set's value, a stand-in, at any depth), or
+    # `nothing`
+    hook::Any
+    # the members the check assumes at each place, its input, not definitions (traits §14.1): `member => place` pairs,
+    # counted as members by use in every round, as a build counts what its code forgets at a place
+    assumed::Vector{Any}
 end
-ClosedCheck(@nospecialize(overlay); package::Bool = false) =
-    ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[])
+ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[]) =
+    ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[],
+                hook, assumed)
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();
@@ -497,6 +505,9 @@ function add_remark! end
 
 may_optimize(::AbstractInterpreter) = true
 may_compress(::AbstractInterpreter) = true
+# the code of a closed build's check is never run nor saved: compressed, it would add roots to the methods it was
+# inferred for, which a package's image keeps (traits §14.1, "the check leaves nothing in the world")
+may_compress(interp::NativeInterpreter) = !isa(interp.closed, ClosedCheck)
 may_discard_trees(::AbstractInterpreter) = true
 # a closed build's check in a session keeps its code's trees: the check reads them, and a kept check reads them again at
 # its next call instead of inferring the code again (open issue 258)

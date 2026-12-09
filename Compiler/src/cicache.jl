@@ -17,7 +17,9 @@ InternalCodeCache(@nospecialize owner) = InternalCodeCache(owner, Cint(-1))
 function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstance)
     @assert ci.owner === cache.owner
     m = mi.def
-    if isa(m, Method)
+    # (the code of a closed build's check in a session is the check's, never run: an image written while it runs holds
+    # none of it, traits §14.1, "the check leaves nothing in the world")
+    if isa(m, Method) && !isa(cache.owner, ClosedCheck)
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
     end
     ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)

@@ -1564,15 +1564,16 @@ JL_DLLEXPORT void jl_set_input_params(jl_value_t *T, uint8_t mask)
 
 // Write a set's declared fields (compiler §7.1), once: their names and types, the types in the
 // variables of the set's wrapper.
-JL_DLLEXPORT void jl_set_declared_fields(jl_value_t *T, jl_value_t *names, jl_value_t *types)
+JL_DLLEXPORT void jl_set_declared_fields(jl_value_t *T, jl_value_t *names, jl_value_t *types, jl_value_t *consts)
 {
     jl_value_t *uw = jl_unwrap_unionall(T);
     if (!jl_is_datatype(uw) || !((jl_datatype_t*)uw)->name->open_set)
         jl_error("only a set has declared fields");
-    if (!jl_is_svec(names) || !jl_is_svec(types) || jl_svec_len(names) != jl_svec_len(types))
-        jl_error("declared fields: an svec of names and an svec of types of the same length");
+    if (!jl_is_svec(names) || !jl_is_svec(types) || !jl_is_svec(consts) || jl_svec_len(names) != jl_svec_len(types) ||
+        jl_svec_len(names) != jl_svec_len(consts))
+        jl_error("declared fields: svecs of names, types and @const flags of the same length");
     jl_typename_t *tn = ((jl_datatype_t*)uw)->name;
-    jl_value_t *df = (jl_value_t*)jl_svec2(names, types);
+    jl_value_t *df = (jl_value_t*)jl_svec(3, names, types, consts);
     JL_GC_PUSH1(&df);
     jl_value_t *expected = NULL;
     if (!jl_atomic_cmpswap(&tn->declared_fields, &expected, df)) {
@@ -1711,6 +1712,31 @@ JL_DLLEXPORT void jl_set_standin(jl_value_t *T)
     if (!jl_is_datatype(uw) || ((jl_datatype_t*)uw)->name->abstract || ((jl_datatype_t*)uw)->name->open_set)
         jl_error("only a concrete type can be a stand-in");
     ((jl_datatype_t*)uw)->name->standin = 1;
+}
+
+// Whether a stand-in occurs in `t` at any depth (an instance at a stand-in is the library's check's, traits §14.1)
+JL_DLLEXPORT int jl_has_standin_type(jl_value_t *t, int depth) JL_NOTSAFEPOINT
+{
+    if (depth > 12)
+        return 0;
+    if (jl_is_unionall(t))
+        return jl_has_standin_type(((jl_unionall_t*)t)->body, depth + 1) || jl_has_standin_type((jl_value_t*)((jl_unionall_t*)t)->var->ub, depth + 1);
+    if (jl_is_uniontype(t))
+        return jl_has_standin_type(((jl_uniontype_t*)t)->a, depth + 1) || jl_has_standin_type(((jl_uniontype_t*)t)->b, depth + 1);
+    if (jl_is_vararg(t)) {
+        jl_value_t *T = ((jl_vararg_t*)t)->T;
+        return T != NULL && jl_has_standin_type(T, depth + 1);
+    }
+    if (!jl_is_datatype(t))
+        return 0;
+    if (((jl_datatype_t*)t)->name->standin)
+        return 1;
+    size_t i, n = jl_nparams(t);
+    for (i = 0; i < n; i++) {
+        if (jl_has_standin_type(jl_tparam(t, i), depth + 1))
+            return 1;
+    }
+    return 0;
 }
 
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T)
