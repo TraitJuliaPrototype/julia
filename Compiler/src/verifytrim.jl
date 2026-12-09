@@ -1062,6 +1062,8 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
         if counts[1] > 0
             severity = 1
         end
+        # (the stream is flushed: a build that ends without an error writes its warnings and counts too)
+        Base.flush(io)
         # messages classified as errors are fatal, warnings are not
         0 < severity <= 1 && !onlywarn && throw(Core.TrimFailure())
     end
