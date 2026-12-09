@@ -354,6 +354,16 @@ const CLOSED_SET_PLACES = Any[]                  # the places typed by a set: an
 const CLOSED_PLACE_OF = IdDict{Any,Any}()        # a type, with the object that stands for it as a place
 const CLOSED_UNIONALL_PLACES = Any[]
 const CLOSED_CANDIDATES_MEMO = IdDict{Any,Any}()
+# a set type, with the union of its members of that type and their number; a set, with the union of its members'
+# wrappers and their number (`closed_member_type`): made once per set while its members stay, not at each call
+const CLOSED_MEMBER_UNIONS = IdDict{Any,Any}()
+const CLOSED_WRAPPER_UNIONS = IdDict{Any,Any}()
+function closed_memo_reset!()
+    empty!(CLOSED_CANDIDATES_MEMO)
+    empty!(CLOSED_MEMBER_UNIONS)
+    empty!(CLOSED_WRAPPER_UNIONS)
+    return nothing
+end
 # for the build's report (`JULIA_CLOSED_BUILD_REPORT`): the instance whose code first made each flow, `(S, P)`
 # from a place typed `S` to one typed `P`; the instance whose code is read is `CLOSED_NOTING`
 const CLOSED_FLOW_SITES = IdDict{Any,Any}()
@@ -458,7 +468,7 @@ function closed_used_reset!()
     empty!(CLOSED_PLACE_OF)
     empty!(CLOSED_UNIONALL_PLACES)
     CLOSED_USED_PAIRS[] = 0
-    empty!(CLOSED_CANDIDATES_MEMO)
+    closed_memo_reset!()
     return nothing
 end
 
@@ -684,13 +694,17 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         wcands = closed_candidates(W)
         wcands === nothing && return nothing
         CLOSED_CANDIDATE_COUNTS[W] = length(wcands)
-        WU = Union{}
-        nw = 0
-        for C in wcands
-            (C <: W && !(C <: Core.Dynamic) && !(C <: Core.Compiled)) || continue
-            WU = Union{WU, Core.Compiled{C}}
-            nw += 1
+        wm = get(CLOSED_WRAPPER_UNIONS, W, nothing)
+        if wm === nothing
+            ws = Any[]
+            for C in wcands
+                (C <: W && !(C <: Core.Dynamic) && !(C <: Core.Compiled)) || continue
+                push!(ws, Core.Compiled{C})
+            end
+            wm = (Union{ws...}, length(ws))
+            CLOSED_WRAPPER_UNIONS[W] = wm
         end
+        WU, nw = wm::Tuple{Any,Int}
         nw <= MAX_CLOSED_MEMBERS || return nothing
         nw == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         return (WU, nw, nothing)
@@ -705,13 +719,16 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     cands === nothing && return nothing
     # (the count before the test: a set with no member yet gains them in a later round)
     CLOSED_CANDIDATE_COUNTS[T] = length(cands)
-    U = Union{}
-    n = 0
-    for C in cands
-        C <: T || continue
-        U = Union{U, C}
-        n += 1
+    um = get(CLOSED_MEMBER_UNIONS, T, nothing)
+    if um === nothing
+        cs = Any[]
+        for C in cands
+            C <: T && push!(cs, C)
+        end
+        um = (Union{cs...}, length(cs))
+        CLOSED_MEMBER_UNIONS[T] = um
     end
+    U, n = um::Tuple{Any,Int}
     n <= MAX_CLOSED_MEMBERS || return nothing
     n == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
     return (U, n, family ? nothing : closed_wrapper_of(T))
@@ -769,7 +786,7 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
     note_used_type!(R, P)
     note_closed_flow!(R, P)
     CLOSED_NOTING[] = noting
-    CLOSED_USED_PAIRS[] > n && empty!(CLOSED_CANDIDATES_MEMO)
+    CLOSED_USED_PAIRS[] > n && closed_memo_reset!()
     return nothing
 end
 

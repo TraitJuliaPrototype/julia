@@ -2116,7 +2116,7 @@ function closed_note_used!(codeinfos::Vector{Any})
         end
     end
     grew = CLOSED_USED_PAIRS[] > n
-    grew && empty!(CLOSED_CANDIDATES_MEMO)
+    grew && closed_memo_reset!()
     return grew
 end
 
