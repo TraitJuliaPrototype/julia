@@ -518,6 +518,7 @@ static void member_check_enter(void);
 static void member_check_leave(void);
 static int member_in_check(void);
 static int member_wait_queue(void);
+static int member_trace(void);
 extern jl_array_t *jl_member_pending;
 // whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
 // is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
@@ -650,6 +651,11 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // Julia code: `ci` stays rooted across it (a CodeInstance not put in the cache has no other root).
     int again = 0;
     if (outermost) {
+        if (member_trace()) {
+            jl_safe_printf("[member] inferred (outermost) task %p: ", (void*)ct);
+            jl_static_show_func_sig((JL_STREAM*)STDERR_FILENO, (jl_value_t*)mi->specTypes);
+            jl_safe_printf("\n");
+        }
         again = jl_member_queue_drain() > 0;
         jl_atomic_fetch_add(&member_inferring, -1);
         again |= member_wait_queue(); // checks in progress on another thread: looked up again once they end
@@ -7858,6 +7864,12 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
         jl_value_t *hook = jl_member_hook;
         JL_LOCK(&jl_member_state_lock);
         jl_value_t *st = member_state_get(T, X);
+        if (member_trace()) {
+            jl_safe_printf("[member] drain task %p: state %s for ", (void*)ct,
+                st == NULL ? "none" : st == jl_true ? "passed" : st == jl_false ? "failed" : "in progress");
+            jl_static_show((JL_STREAM*)STDERR_FILENO, T);
+            jl_safe_printf("\n");
+        }
         if (st == jl_nothing)
             member_triple_push(&jl_member_pending, T, X, roots[4]);
         else if (st == NULL && hook != NULL)
@@ -7983,8 +7995,25 @@ static int member_may_wait(void)
              (ct->reentrant_timing & 0b1110) != 0 || jl_base_module == NULL);
 }
 
+// (FT-6b's diagnosis of C-179: JULIA_MEMBER_TRACE=1 prints each wait's state; removed once the window is found)
+static int member_trace_on = -1;
+static int member_trace(void)
+{
+    if (member_trace_on < 0)
+        member_trace_on = getenv("JULIA_MEMBER_TRACE") != NULL;
+    return member_trace_on;
+}
 static int member_wait_queue(void)
 {
+    if (member_trace()) {
+        jl_task_t *ct = jl_current_task;
+        jl_ptls_t ptls = ct->ptls;
+        jl_safe_printf("[member] wait? task %p tid %d finalizer %d pure %d locks %d reentrant %d in_check %d running %d inferring %d pending %d\n",
+            (void*)ct, (int)ptls->tid, (int)ptls->in_finalizer, (int)ptls->in_pure_callback, (int)ptls->locks.len,
+            (int)(ct->reentrant_timing & 0b1110), member_in_check(), jl_atomic_load_acquire(&member_checks_running),
+            jl_atomic_load_acquire(&member_inferring),
+            jl_member_pending == NULL ? 0 : (int)jl_array_nrows(jl_member_pending));
+    }
     if (!member_may_wait() || member_in_check())
         return 0;
     int waited = 0;
