@@ -429,6 +429,13 @@ closed_package(interp::NativeInterpreter) = (c = interp.closed; c isa ClosedChec
 # within the split's bound, a call compiled at its own argument types, `@nospecializeinfer`, an invoke's policy, the
 # call in the latest world) read `closed_build(interp)`: no package changes them.
 closed_program(interp::AbstractInterpreter) = closed_build(interp) && !closed_package(interp)
+# `Compiled{<:X}` where the call is the wrapper's constructor at a value known only by its trait `X`; else nothing
+function closed_wrapper_of(@nospecialize(func), argtypes::Vector{Any})
+    (func === Core.Compiled && length(argtypes) == 2) || return nothing
+    X = widenconst(argtypes[2])
+    (!isconcretetype(X) && ccall(:jl_has_open_set, Cint, (Any,), X) != 0) || return nothing
+    return Core.Compiled{<:X}
+end
 
 # The boundary pass of a package's check (compiler §2.7; traits §14.3): at each known call that takes an open value
 # (a value known by its set, a box's object, a stand-in, at any depth), the library's hook on the check,
@@ -1572,8 +1579,12 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         closed_choice_bits(argtypes, matches.applicable)) != 0
         call = abstract_call_gf_by_type(interp, func, arginfo, si, atype, sv, max_methods;
                                         max_union_splitting, operation = false, member_split = false)::Future
+        # (the wrapper of a value known only by its trait `X` is the wrapper of one of its members: `Compiled{<:X}`, as
+        # a program's build joins it)
+        wX = closed_wrapper_of(func, argtypes)
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
             rt = widenconst(call.rt)
+            wX === nothing || (rt = typeintersect(rt, wX))
             CallMeta(rt, Any, Effects(), DeclaredResultInfo(rt, false, true))
         end
     end
