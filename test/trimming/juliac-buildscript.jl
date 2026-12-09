@@ -55,14 +55,18 @@ function _main(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
     setglobal!(Base, :PROGRAM_FILE, args[1])
     popfirst!(args)
     append!(Base.ARGS, args)
-    # the program's standard streams are flushed when it ends, as Julia's exit flushes them (a file at `stdout` is an
-    # `IOStream`, which buffers); its `atexit` hooks and the finalizers at exit are not run (compiler §7.6)
-    try
-        return Main.main(args)
-    finally
+    # the program ends as Julia ends one (compiler §7.6): by Julia's exit path, which runs the `atexit` hooks, then the
+    # finalizers, which flush and close the streams (a file at `stdout` is an `IOStream`, which buffers). Where `main`
+    # throws, the hooks run and the streams are flushed before the error leaves the program, as before.
+    code = try
+        Main.main(args)
+    catch
+        Base._atexit(Cint(1))
         flush(stdout)
         flush(stderr)
+        rethrow()
     end
+    exit(code)
 end
 
 let include_result = Base.include(Main, ARGS[1])
@@ -117,6 +121,8 @@ end
 #entrypoint(join, (Base.GenericIOBuffer{Memory{UInt8}}, Array{Base.SubString{String}, 1}, String))
 #entrypoint(join, (Base.GenericIOBuffer{Memory{UInt8}}, Array{String, 1}, Char))
 entrypoint(Base.task_done_hook, (Task,))
+# Julia's exit path calls the `atexit` hooks through `Base._atexit` (`jl_atexit_hook`)
+entrypoint(Base._atexit, (Cint,))
 entrypoint(Base.wait, ())
 entrypoint(Base.wait_forever, ())
 entrypoint(Base.trypoptask, (Base.StickyWorkqueue,))

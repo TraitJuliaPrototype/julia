@@ -24,6 +24,45 @@ end
         end
     end
     wait_forever() = while true; wait(); end
+    # Base's default `show` at the value's own type (the design's rule 21): the session compiles it once, at `Any`, and
+    # reads each field as `Any` (`show_default`'s `inferencebarrier`), a call a build cannot resolve; the build compiles
+    # it per type, each field read with its declared type, so a field's `show` is a call at that type
+    show(io::IO, x) = show_default(io, x)
+    show_default(io::IO, x) = _show_default_typed(io, x)
+    function _show_default_typed(io::IO, x::T) where {T}
+        show(io, T)
+        print(io, '(')
+        nf = fieldcount(T)
+        if nf != 0 || sizeof(T) == 0
+            if !show_circular(io, x)
+                recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, x), Pair{Symbol,Any}(:typeinfo, Any))
+                _show_fields_typed(io, recur_io, x)
+            end
+        else
+            print(io, "0x")
+            r = Ref(x)
+            GC.@preserve r begin
+                p = unsafe_convert(Ptr{Cvoid}, r)
+                for i in (sizeof(T) - 1):-1:0
+                    print(io, string(unsafe_load(convert(Ptr{UInt8}, p + i)), base = 16, pad = 2))
+                end
+            end
+        end
+        print(io, ')')
+    end
+    # the fields one by one, each at a constant index: its read is typed by the field's declared type
+    @generated function _show_fields_typed(io::IO, recur_io::IO, x)
+        n = fieldcount(x)
+        ex = Expr(:block)
+        for i in 1:n
+            push!(ex.args, :(isdefined(x, $i) ? show(recur_io, getfield(x, $i)) : print(io, undef_ref_str)))
+            i < n && push!(ex.args, :(print(io, ", ")))
+        end
+        push!(ex.args, nothing)
+        return ex
+    end
+    # an `atexit` hook's error: a trimmed program prints it by `jl_static_show`, whatever its type (open issue 272)
+    _atexit_report(@nospecialize(ex)) = showerror_nostdio(ex, "atexit hook threw an error")
     JuliaSyntax.enable_in_core!() = nothing
     init_active_project() = ACTIVE_PROJECT[] = nothing
     set_active_project(projfile::Union{AbstractString,Nothing}) = ACTIVE_PROJECT[] = projfile
