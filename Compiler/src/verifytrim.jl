@@ -392,12 +392,14 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 continue
             elseif ftyp <: Builtin
                 if Core.throw_methoderror isa ftyp
-                    # a call no method takes is an error of its own kind (traits §14); a statement no value
-                    # reaches (a closed build's set with no member, compiler §7.6) is none
+                    # a call no method takes is a fault of its own kind (traits §14); a statement no value
+                    # reaches (a closed build's set with no member, compiler §7.6) is none. An error of the build's
+                    # check in a session (`fully_typed`, the modes, compiler §2.7); a warning of a build, which keeps
+                    # Julia's verdict on a call that can only throw
                     flags = codeinfo.ssaflags
                     (i <= length(flags) && has_flag(flags[i], IR_FLAG_NO_MEMBER)) && continue
                     nm = verify_no_method(interp, stmt, codeinfo, sptypes, mi)
-                    isempty(nm) || push!(errors, false => CallMissing(codeinst, codeinfo, sptypes, i, nm))
+                    isempty(nm) || push!(errors, !(interp.closed isa ClosedCheck) => CallMissing(codeinst, codeinfo, sptypes, i, nm))
                     continue
                 end
                 if !may_dispatch(ftyp)
