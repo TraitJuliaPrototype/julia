@@ -422,6 +422,7 @@
     XX(jl_set_module_compile) \
     XX(jl_set_module_infer) \
     XX(jl_set_open_set) \
+    XX(jl_set_standin) \
     XX(jl_set_module_nospecialize) \
     XX(jl_set_module_optlevel) \
     XX(jl_set_module_uuid) \

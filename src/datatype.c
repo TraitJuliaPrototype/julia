@@ -85,7 +85,7 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     tn->_unused2 = 0;
     tn->open_set = 0;
     tn->erases = 0;
-    tn->_unused = 0;
+    tn->standin = 0;
     tn->never_member = 0;
     tn->abstract = abstract;
     tn->mutabl = mutabl;
@@ -1701,6 +1701,17 @@ JL_DLLEXPORT int jl_set_erases(jl_value_t *T)
     return jl_is_datatype(uw) && ((jl_datatype_t*)uw)->name->erases;
 }
 
+
+// An opaque stand-in (compiler §7.1): a concrete type the library's check puts for an open variable, with no
+// method but those at `Any`. Inference reads a value of it as one known by its set: a call of a declared function
+// that takes it reads the declaration (`declared_open_argument`). Set once by the library, where it defines the type.
+JL_DLLEXPORT void jl_set_standin(jl_value_t *T)
+{
+    jl_value_t *uw = jl_unwrap_unionall(T);
+    if (!jl_is_datatype(uw) || ((jl_datatype_t*)uw)->name->abstract || ((jl_datatype_t*)uw)->name->open_set)
+        jl_error("only a concrete type can be a stand-in");
+    ((jl_datatype_t*)uw)->name->standin = 1;
+}
 
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T)
 {

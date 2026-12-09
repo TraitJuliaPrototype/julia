@@ -1011,6 +1011,7 @@ STATIC_INLINE int jl_has_open_set_in(jl_value_t *v) JL_NOTSAFEPOINT
 JL_DLLEXPORT int jl_has_open_set(jl_value_t *v);
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_open_set(jl_value_t *T);
+JL_DLLEXPORT void jl_set_standin(jl_value_t *T);
 JL_DLLEXPORT void jl_set_contract(jl_value_t *T, jl_value_t *contract);
 JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops);
 JL_DLLEXPORT void jl_declare_signature(jl_value_t *f, jl_value_t *entry);
