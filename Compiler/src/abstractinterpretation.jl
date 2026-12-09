@@ -3193,14 +3193,13 @@ end
         if !has_free_typevars(tty_lb) && !has_free_typevars(tty_ub)
             if negative_fold_blocked(tty, tty_ub)
                 # compiler §4.8: no negative is folded here. The test itself proves the positive when it
-                # runs: in its branch the value is of the set, and of what was known of it where the
-                # intersection says that part inside the set (narrowing to a set never leaves the set, §4.10:
-                # a `Type` tested against a set of type values is of the set)
+                # runs: where the set is under what is known of the value, the value is of the set there;
+                # and where the intersection cannot say the part inside the set (a kind and a set of type
+                # values, `Type` and `CellType`), the value is of the set there too (§4.10). An intersection
+                # inside the set is this world's, and would drop a type that may join: not taken
                 ti = typeintersect(tty, tty_ub)
-                thentype = (ti !== Bottom && ti <: tty_ub) ? ti : tty_ub
-                valid_as_lattice(thentype, true) || return nothing
-                thentype === tty && return nothing
-                return ConditionalTypes(thentype, tty)
+                (ti !== Bottom && !(ti <: tty_ub)) && return ConditionalTypes(tty_ub, tty)
+                return (tty_ub <: tty && tty_ub !== tty) ? ConditionalTypes(tty_ub, tty) : nothing
             end
             thentype = typeintersect(tty, tty_ub)
             if iskindtype(tty_ub) && thentype !== Bottom
