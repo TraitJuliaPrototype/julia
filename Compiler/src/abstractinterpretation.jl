@@ -469,7 +469,7 @@ function closed_warn_script_globals()
     for gr in CLOSED_GLOBALS_AT_STARTUP
         haskey(CLOSED_SCRIPT_GLOBALS, gr) || continue
         gr = gr::GlobalRef
-        Core.println(Core.stderr, "WARNING: the build's script assigned the global `", gr.mod, ".", String(gr.name),
+        Core.println(Core.stderr, "WARNING: the build's script assigned the global `", gr,
                      "`, which the program assigns again when it starts (an `__init__`): the program does not see the script's value")
     end
     return nothing
