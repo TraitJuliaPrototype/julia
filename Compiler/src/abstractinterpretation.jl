@@ -567,6 +567,8 @@ function closed_used_reset!()
     empty!(CLOSED_GLOBALS_READ)
     empty!(CLOSED_GLOBALS_AT_STARTUP)
     CLOSED_USED_PAIRS[] = 0
+    CLOSED_UNFOLLOWED_FLOWS[] = 0
+    empty!(CLOSED_UNFOLLOWED_AT)
     closed_memo_reset!()
     return nothing
 end
@@ -907,7 +909,8 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
     CLOSED_REPORT[] && sv isa AbsIntState && (CLOSED_NOTING[] = frame_instance(sv))
     note_used_type!(R, P)
     for x in notes
-        x === Union{} || note_closed_flow!(x, P)
+        # (a result no branch was listed for yet, typed by an abstract type that is no set, counts no value)
+        x === Union{} || (closed_site_typed(x) ? closed_unfollowed_flow!(x, P) : note_closed_flow!(x, P))
     end
     CLOSED_NOTING[] = noting
     CLOSED_USED_PAIRS[] > n && closed_memo_reset!()

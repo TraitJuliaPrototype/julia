@@ -1942,7 +1942,16 @@ function closed_note_value!(@nospecialize(x), @nospecialize(P), src::CodeInfo, s
             # site where the code names it: an argument, a callee's result, a field, a memory's elements)
             closed_keeps_type(t) && return nothing
             for o in closed_origins!(Any[], x, src, sptypes, argts, mi, BitSet())
-                o isa DataType && isconcretetype(o) ? note_used_type!(o, P) : note_closed_flow!(o, P)
+                if o isa DataType && isconcretetype(o)
+                    note_used_type!(o, P)
+                elseif closed_site_typed(o)
+                    # a value no site was followed for, typed by an abstract type that is no set: it counts no value
+                    # (its type's place would join every value the program keeps at a place of that type, and the
+                    # members' own code would add to it round after round); the report lists it (compiler §7.6)
+                    closed_unfollowed_flow!(o, P)
+                else
+                    note_closed_flow!(o, P)
+                end
             end
         end
     end
@@ -1958,6 +1967,18 @@ function closed_unfollowed!(@nospecialize(T), id::Int, @nospecialize(stmt))
     v === nothing && (v = Any[]; CLOSED_UNFOLLOWED[key] = v)
     v = v::Vector{Any}
     length(v) < 8 && !any(p -> (p::Pair{Int,Any}).first == id, v) && push!(v, Pair{Int,Any}(id, stmt))
+    return nothing
+end
+# the flows from a value no site was followed for, which count no value (compiler §7.6): their number, and for the
+# report each one's type's place, the place it went to and the instance whose code made it
+const CLOSED_UNFOLLOWED_FLOWS = RefValue{Int}(0)
+const CLOSED_UNFOLLOWED_AT = IdDict{Any,Int}()
+function closed_unfollowed_flow!(@nospecialize(S), @nospecialize(P))
+    CLOSED_UNFOLLOWED_FLOWS[] += 1
+    if CLOSED_REPORT[]
+        key = Pair{Any,Any}(S, CLOSED_NOTING[])
+        CLOSED_UNFOLLOWED_AT[key] = get(CLOSED_UNFOLLOWED_AT, key, 0) + 1
+    end
     return nothing
 end
 # The exception a `catch` reads is a place (compiler §7.6): the values the code throws, `throw`'s argument
@@ -2286,7 +2307,7 @@ function closed_note_used!(codeinfos::Vector{Any})
                         for F in O.parameters
                             isvarargtype(F) && (F = unwrapva(F))
                             note_used_type!(F, R)
-                            note_closed_flow!(F, R)
+                            closed_site_typed(F) ? closed_unfollowed_flow!(F, R) : note_closed_flow!(F, R)
                         end
                     end
                 elseif (f === Core.memoryrefset! || f === Core.memoryrefswap!) && length(stmt.args) >= 3
@@ -2558,7 +2579,15 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
             nflows += length(from)
         end
         Core.println(Core.stderr, "closed build: ", rounds + 1, " rounds, ", length(CLOSED_USED_TYPES),
-                     " types forgotten, ", nflows, " flows between places")
+                     " types forgotten, ", nflows, " flows between places, ", CLOSED_UNFOLLOWED_FLOWS[],
+                     " flows from values no site was followed for (", length(CLOSED_UNFOLLOWED_AT), " by type and code)")
+        for (key, n) in CLOSED_UNFOLLOWED_AT
+            key = key::Pair{Any,Any}
+            Core.println(Core.stderr, "  unfollowed: ", n, " at ", key.first, "   (in ", key.second, ")")
+            for st in get(CLOSED_UNFOLLOWED, key, Any[])
+                Core.println(Core.stderr, "      %", (st::Pair{Int,Any}).first, " = ", st.second)
+            end
+        end
         for (X, n) in CLOSED_CANDIDATE_COUNTS
             c = closed_candidates(X)
             # (its members of its type, as the check lists them: a box that reaches a place by a flow from a wider
