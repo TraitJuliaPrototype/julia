@@ -2035,9 +2035,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     return typeinf_edge(interp, method, sig, sparams, sv, edgecycle, edgelimited)
 end
 
-    # (a closed build propagates the call's own argument types also into a `@nospecializeinfer` method's widened
-    # instance: the result is the call's, as at its own types, and no instance is made per call)
-    closed_build(interp) || (argtypes = get_nospecializeinfer_argtypes(argtypes, cache_argtypes, mi.def::Method))# A closed build infers a `@nospecializeinfer` method as a session does, at its widened signature, where that code
+# A closed build infers a `@nospecializeinfer` method as a session does, at its widened signature, where that code
 # leaves no call to dispatch when it runs (its effects' `nodyncall`): the widening loses nothing there (`UnionAll`'s
 # constructor, a `ccall`). Where the widened code leaves a call to dispatch, the build infers the call at its own
 # types, so the call it passes the argument to is resolved (compiler §6.2, §7.6).
