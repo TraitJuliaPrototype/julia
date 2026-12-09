@@ -632,6 +632,80 @@ function sync_end(c::Channel{Any})
     nothing
 end
 
+# What `@sync` waits for (open issue 271): its tasks typed, in a list of their own, so that waiting on one is a call at
+# `Task`, which a trimmed program resolves; any other waitable (Distributed's `Future`) kept as a function that waits on
+# it, a member of `Core.Callable`, so that a closed build branches over the waitables the program registers, and over
+# none where it registers none. A task registers from any thread (a `@spawn` in a spawned task of the block), so the
+# lists are behind a lock, and the block ends atomically: a registration after its end raises, as a closed `Channel`'s
+# `put!` does.
+mutable struct SyncTasks
+    const lock::Threads.SpinLock
+    const tasks::Vector{Task}
+    const others::Vector{Core.Callable}
+    closed::Bool
+    SyncTasks() = new(Threads.SpinLock(), Task[], Core.Callable[], false)
+end
+
+function put!(s::SyncTasks, t::Task)
+    @lock s.lock begin
+        s.closed && throw(InvalidStateException("the `@sync` block has ended", :closed))
+        push!(s.tasks, t)
+    end
+    return t
+end
+function put!(s::SyncTasks, x::T) where {T}
+    w = () -> (wait(x); nothing)
+    @lock s.lock begin
+        s.closed && throw(InvalidStateException("the `@sync` block has ended", :closed))
+        push!(s.others, w)
+    end
+    return x
+end
+
+function sync_end(s::SyncTasks)
+    local c_ex
+    i = j = 1
+    while true
+        t = nothing
+        w = nothing
+        @lock s.lock begin
+            if i <= length(s.tasks)
+                t = s.tasks[i]
+                i += 1
+            elseif j <= length(s.others)
+                w = s.others[j]
+                j += 1
+            else
+                s.closed = true
+            end
+        end
+        if t !== nothing
+            _wait(t)
+            if istaskfailed(t)
+                if !@isdefined(c_ex)
+                    c_ex = CompositeException()
+                end
+                push!(c_ex, TaskFailedException(t))
+            end
+        elseif w !== nothing
+            try
+                w()
+            catch e
+                if !@isdefined(c_ex)
+                    c_ex = CompositeException()
+                end
+                push!(c_ex, e)
+            end
+        else
+            break
+        end
+    end
+    if @isdefined(c_ex)
+        throw(c_ex)
+    end
+    nothing
+end
+
 const sync_varname = gensym(:sync)
 
 """
@@ -658,7 +732,7 @@ Thread-id 1, task 2
 macro sync(block)
     var = esc(sync_varname)
     quote
-        let $var = Channel(Inf)
+        let $var = SyncTasks()
             v = $(esc(block))
             sync_end($var)
             v
