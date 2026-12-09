@@ -316,8 +316,14 @@ struct IOContext{IO_t <: IO} <: AbstractPipe
     end
 end
 
+# The properties Base's printing reads from an `IO`'s context, each by its accessor, typed as its readers use it (the
+# design's rule 21; compiler §7.6): a context holds a value of any type under a key, so the accessor asserts the type,
+# and the code that reads it is typed. `:typeinfo` is the type the context already prints, `:color` whether to colour.
+io_typeinfo(io::IO) = get(io, :typeinfo, Any)::Type
+io_color(io::IO) = get(io, :color, false)::Bool
+
 # (Note that TTY and TTYTerminal io types have an implied :color property.)
-ioproperties(io::IO) = get(io, :color, false) ? ImmutableDict{Symbol,Any}(:color, true) : ImmutableDict{Symbol,Any}()
+ioproperties(io::IO) = io_color(io) ? ImmutableDict{Symbol,Any}(:color, true) : ImmutableDict{Symbol,Any}()
 ioproperties(io::IOContext) = io.dict
 # these can probably be deprecated, but there is a use in the ecosystem for them
 unwrapcontext(io::IO) = (io,)
@@ -1316,7 +1322,7 @@ function show(io::IO, tn::Core.TypeName)
     print(io, ")")
 end
 
-nonnothing_nonmissing_typeinfo(io::IO) = nonmissingtype(nonnothingtype(get(io, :typeinfo, Any)))
+nonnothing_nonmissing_typeinfo(io::IO) = nonmissingtype(nonnothingtype(io_typeinfo(io)))
 show(io::IO, b::Bool) = print(io, nonnothing_nonmissing_typeinfo(io) === Bool ? (b ? "1" : "0") : (b ? "true" : "false"))
 show(io::IO, ::Nothing) = print(io, "nothing")
 show(io::IO, n::Signed) = (write(io, string(n)); nothing)
@@ -1332,10 +1338,10 @@ isdelimited(io::IO, x::Function) = !isoperator(Symbol(x))
 
 # !isdelimited means that the Pair is printed with "=>" (like in "1 => 2"),
 # without its explicit type (like in "Pair{Integer,Integer}(1, 2)")
-isdelimited(io::IO, p::Pair) = !(has_tight_type(p) || get(io, :typeinfo, Any) == typeof(p))
+isdelimited(io::IO, p::Pair) = !(has_tight_type(p) || io_typeinfo(io) == typeof(p))
 
 function gettypeinfos(io::IO, p::Pair)
-    typeinfo = get(io, :typeinfo, Any)
+    typeinfo = io_typeinfo(io)
     p isa typeinfo <: Pair ?
         fieldtype(typeinfo, 1) => fieldtype(typeinfo, 2) :
         Any => Any
@@ -1484,7 +1490,7 @@ function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax
             i1 -= 1
         end
         if y !== nothing
-            typeinfo = get(io, :typeinfo, Any)
+            typeinfo = io_typeinfo(io)
             while true
                 x = y[1]
                 y = iterate(itr, y[2])

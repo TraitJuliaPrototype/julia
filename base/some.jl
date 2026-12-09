@@ -37,7 +37,7 @@ convert(::Type{Some{T}}, x::Some{T}) where {T} = x
 convert(::Type{Some{T}}, x::Some) where {T} = Some{T}(convert(T, x.value))::Some{T}
 
 function show(io::IO, x::Some)
-    if get(io, :typeinfo, Any) == typeof(x)
+    if io_typeinfo(io) == typeof(x)
         show(io, x.value)
     else
         print(io, "Some(")

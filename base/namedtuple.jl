@@ -210,7 +210,7 @@ function show(io::IO, t::NamedTuple)
     if n == 0
         print(io, "NamedTuple()")
     else
-        typeinfo = get(io, :typeinfo, Any)
+        typeinfo = io_typeinfo(io)
         print(io, "(")
         for i = 1:n
             show_sym(io, fieldname(typeof(t), i))
