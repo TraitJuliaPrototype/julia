@@ -160,6 +160,14 @@ end
         return __cat(A, shape, catdims, X...)
     end
 end
+# A trimmed program compiles nothing when it runs: it has no session store, and registers no hook to save one
+@eval Base.SessionStore begin
+    enabled() = false
+end
+# nor a `julia` to start: the temporary directories a program could not remove at its end stay where they are
+@eval Base.Filesystem begin
+    temp_cleanup_postprocess(cleanup_dirs) = nothing
+end
 @eval Base.Sys begin
     __init_build() = nothing # VersionNumber parsing is not supported yet
 end
