@@ -208,6 +208,108 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     return rt
 end
 
+# A call of a declared function (compiler §6.8; traits §6.5) whose types do not settle it, in code that reads
+# declarations (`reads_declarations`): its result is the declared result of the entries its types fall under, their
+# intersection where several apply (they nest, so it is the narrowest's), read from the TypeName of the function's
+# type. A call with keywords (`Core.kwcall`) falls under an entry where its positional types do and each keyword is
+# declared, its type within the declared one. `nothing` where the function has no entry, no argument is open
+# (`declared_open_argument`), or no entry applies.
+function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype))
+    tt = unwrap_unionall(atype)
+    tt isa DataType || return nothing
+    ps = tt.parameters
+    isempty(ps) && return nothing
+    ft = ps[1]
+    fi = 2
+    nt = nothing
+    if ft === typeof(Core.kwcall)
+        length(ps) >= 3 || return nothing
+        nt = ps[2]
+        ft = ps[3]
+        fi = 4
+    end
+    ft isa DataType || return nothing
+    tn = ft.name
+    isdefined(tn, :declared) || return nothing
+    open = false
+    for i = fi:length(ps)
+        p = ps[i]
+        p = isvarargtype(p) ? unwrapva(p) : p
+        if declared_open_argument(interp, p)
+            open = true
+            break
+        end
+    end
+    open || return nothing
+    patype = atype
+    if fi == 4
+        pps = Any[ft]
+        for i = fi:length(ps)
+            push!(pps, ps[i])
+        end
+        patype = Tuple{pps...}
+    end
+    rt = nothing
+    for e in tn.declared::SimpleVector
+        e = e::SimpleVector
+        sig = e[1]
+        patype <: sig || continue
+        declared_keywords_within(nt, e[3], sig) || continue
+        r = declared_result_at(sig, e[2], patype)
+        rt = rt === nothing ? r : typeintersect(rt, r)
+    end
+    return rt
+end
+
+# Whether an argument's type leaves a call unsettled, so that the call reads a declaration (compiler §6.8): a
+# value known by its set, not a concrete member (a set instance, an intersection, a box's object after `unwrap`).
+# The package check (FT-4) adds its opaque stand-ins here.
+declared_open_argument(::AbstractInterpreter, @nospecialize(p)) =
+    !isconcretetype(p) && ccall(:jl_has_open_set, Cint, (Any,), p) != 0
+
+# Whether the call's keywords, `nt` (a NamedTuple type, or nothing for a call without keywords), are declared by
+# the entry's keywords `kw`: each name declared, its type within the declared one (bounded by the variables of `sig`)
+function declared_keywords_within(@nospecialize(nt), @nospecialize(kw), @nospecialize(sig))
+    nt === nothing && return true
+    nt = unwrap_unionall(nt)
+    (nt isa DataType && nt <: NamedTuple && length(nt.parameters) == 2) || return false
+    names = nt.parameters[1]
+    names isa Tuple || return false
+    isempty(names) && return true
+    kw === nothing && return false
+    ukw = unwrap_unionall(kw)::DataType
+    knames = ukw.parameters[1]::Tuple
+    vtypes = nt.parameters[2]
+    vtypes isa DataType || return false
+    ktypes = ukw.parameters[2]
+    for j in 1:length(names)
+        n = names[j]
+        k = 0
+        for i in 1:length(knames)
+            knames[i] === n && (k = i; break)
+        end
+        k == 0 && return false
+        T = vtypes.parameters[j]
+        D = (ktypes::DataType).parameters[k]
+        has_free_typevars(D) && (D = rewrap_unionall(D, sig))
+        T <: D || return false
+    end
+    return true
+end
+
+# Whether the frame reads declared signatures (compiler §6.8): a frame whose method is in fully typed mode, in a
+# session. A closed build reads none: it branches over the members at such a call and asserts nothing (§7.6). Plain
+# code, and code compiled by facts outside the modes, read none, so their inference is Julia's.
+reads_declarations(interp::AbstractInterpreter, sv::AbsIntState) =
+    closed_build(interp) ? closed_package_check(interp) : frame_in_fully_typed_mode(sv)
+function frame_in_fully_typed_mode(sv::AbsIntState)
+    def = frame_instance(sv).def
+    return def isa Method && method_fully_typed(def) != 0
+end
+# The package check reads declarations though its rules are a closed build's (FT-4, the implementation plan §3.1):
+# its interpreter answers true here.
+closed_package_check(::AbstractInterpreter) = false
+
 # The entries for the function type `ft` of the sets a type `p` is typed by: a set's own (its TypeName's
 # `operations`), its supertraits' (from the set's own memberships, `jl_supertrait_instances`), each
 # component's of an intersection. The contract is fixed at the declaration and read without an edge.
@@ -1387,6 +1489,17 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # (a closed build: the branches' results are forgotten at the declared result, a place)
             closed && closed_note_result!(call.rt, drtbox[], interp, sv, call.info)
             CallMeta(drtbox[], Any, opeffects, SplitCallInfo(call.info, drtbox[], closed))
+        end
+    end
+    # a declared function's call at a value whose type does not settle it, in fully typed code (compiler §6.8): its
+    # declared result, the dynamic call and the check (`handle_declared_result!`); a result `Nothing` is not used.
+    # (trusted as an operation's: a member's own instance is checked against no declaration, §7.4)
+    if operation && reads_declarations(interp, sv)
+        dcrt = declared_call_result(interp, atype)
+        if dcrt !== nothing
+            dcrt === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true)))
+            dceffects = dcrt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
+            return Future(CallMeta(dcrt, Any, dceffects, DeclaredResultInfo(dcrt, true)))
         end
     end
     # (a closed build lists the methods a call at a value known only by its trait takes, up to the

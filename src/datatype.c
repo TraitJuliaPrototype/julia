@@ -103,6 +103,7 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     jl_atomic_store_relaxed(&tn->contract, NULL);
     jl_atomic_store_relaxed(&tn->declared_fields, NULL);
     jl_atomic_store_relaxed(&tn->operations, NULL);
+    jl_atomic_store_relaxed(&tn->declared, NULL);
     return tn;
 }
 
@@ -1610,6 +1611,73 @@ JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops)
     if (!jl_atomic_cmpswap(&tn->operations, &expected, ops))
         jl_errorf("the operations of %s are written once", jl_symbol_name(tn->name));
     jl_gc_wb(tn, ops);
+}
+
+// A function's declared signatures (compiler §6.8): add the entry svec(sig, rt, kw, module, file, line) to the
+// entries on the TypeName of `f`'s type, or replace the entry whose signature and keywords are the same (a
+// redeclaration). `sig` is a tuple type whose first parameter is `f`'s type, `rt` a type or a variable of `sig`'s,
+// `kw` a NamedTuple type or nothing. The entries are replaced copy-on-write, so a reader takes no lock. The
+// declaring module is the function's owner's (the library checks who); a declaration while an image is written
+// is kept by that image only where the image defines the function.
+JL_DLLEXPORT void jl_declare_signature(jl_value_t *f, jl_value_t *entry)
+{
+    jl_value_t *ft = jl_typeof(f);
+    if (!jl_is_datatype(ft) || !jl_is_concrete_type(ft) || jl_is_kind(ft))
+        jl_error("a declared signature is of a function, a value of a concrete type");
+    JL_TYPECHK(jl_declare_signature, simplevector, entry);
+    if (jl_svec_len(entry) != 6)
+        jl_error("a declared signature's entry is svec(sig, rt, kw, module, file, line)");
+    jl_value_t *sig = jl_svecref(entry, 0);
+    jl_value_t *usig = jl_unwrap_unionall(sig);
+    jl_value_t *rt = jl_svecref(entry, 1);
+    jl_value_t *kw = jl_svecref(entry, 2);
+    if (!jl_is_tuple_type(usig) || jl_nparams(usig) < 1 || jl_tparam0(usig) != ft)
+        jl_error("a declared signature is a tuple type of the function's type and its arguments");
+    if (!jl_is_type(rt) && !jl_is_typevar(rt))
+        jl_error("a declared result is a type");
+    if (kw != jl_nothing && !(jl_is_type(kw) && jl_is_namedtuple_type(jl_unwrap_unionall(kw))))
+        jl_error("a declared signature's keywords are a NamedTuple type, or nothing");
+    if (!jl_is_module(jl_svecref(entry, 3)))
+        jl_error("a declared signature names its declaring module");
+    jl_typename_t *tn = ((jl_datatype_t*)ft)->name;
+    // an image keeps the entries of the functions it defines: a declaration on another image's function would be lost
+    if (jl_generating_output() && jl_options.incremental && jl_object_in_image((jl_value_t*)tn))
+        jl_errorf("the signatures of %s are declared in the image that defines it", jl_symbol_name(tn->name));
+    jl_svec_t *nw = NULL;
+    jl_value_t *old = NULL;
+    JL_GC_PUSH2(&nw, &old);
+    while (1) {
+        old = jl_atomic_load_acquire(&tn->declared);
+        size_t n = old == NULL ? 0 : jl_svec_len(old);
+        size_t at = n;
+        for (size_t i = 0; i < n; i++) {
+            jl_value_t *e = jl_svecref(old, i);
+            if (jl_types_equal(jl_svecref(e, 0), sig) &&
+                (jl_svecref(e, 2) == kw || (kw != jl_nothing && jl_svecref(e, 2) != jl_nothing &&
+                                            jl_types_equal(jl_svecref(e, 2), kw)))) {
+                at = i;
+                break;
+            }
+        }
+        nw = jl_alloc_svec(at == n ? n + 1 : n);
+        for (size_t i = 0; i < n; i++)
+            jl_svecset(nw, i, jl_svecref(old, i));
+        jl_svecset(nw, at, entry);
+        if (jl_atomic_cmpswap(&tn->declared, &old, (jl_value_t*)nw))
+            break;
+    }
+    jl_gc_wb(tn, nw);
+    JL_GC_POP();
+}
+
+// the declared signatures of the function `f`, an svec of entries, or nothing
+JL_DLLEXPORT jl_value_t *jl_declared_signatures(jl_value_t *f)
+{
+    jl_value_t *ft = jl_typeof(f);
+    if (!jl_is_datatype(ft))
+        return jl_nothing;
+    jl_value_t *d = jl_atomic_load_acquire(&((jl_datatype_t*)ft)->name->declared);
+    return d == NULL ? jl_nothing : d;
 }
 
 // Write a set's contract (compiler §4.1), once.

@@ -489,6 +489,19 @@ _callable_argcheck(@nospecialize(f), @nospecialize(A), @nospecialize(args...)) =
 # compiler invokes it after the call
 _callable_result(@nospecialize(r), @nospecialize(T)) =
     isa(r, T) ? r : throw(TypeError(:Callable, T === Nothing ? "end the function with `nothing`" : "", T, r))
+# a call of a declared function whose result fully typed code took from a declared signature (compiler §6.8, §7.1):
+# its result is of the declared type `T`, or the call raises `TypeError`, its context naming the call, the method
+# and the declaration (Base's method of `_declared_context`); the compiler emits it after the dynamic call
+function _declared_context end
+function _declared_result(@nospecialize(r), @nospecialize(T), @nospecialize(f), @nospecialize(args...))
+    isa(r, T) && return r
+    ctx = try
+        _declared_context(f, args, T)
+    catch
+        ""
+    end
+    throw(TypeError(:declared, ctx, T, r))
+end
 struct UndefKeywordError <: Exception
     var::Symbol
 end

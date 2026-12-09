@@ -96,12 +96,68 @@ function showerror(io::IO, ex::TypeError)
             ctx = "in $(ex.func) of global binding `$(gr.mod).$(gr.name)`"
         elseif ex.func === :var"keyword argument"
             ctx = "in keyword argument $(ex.context)"
+        elseif ex.func === :declared
+            ctx = "in the declared result: $(ex.context)"
         else
             ctx = "in $(ex.func), in $(ex.context)"
         end
         print(io, ctx, ", expected ", ex.expected, ", got ", targs...)
     end
     Experimental.show_error_hints(io, ex)
+end
+
+# The context of the `TypeError` a declared result raises (compiler §6.8, §7.1): the call, the method that ran, and
+# the declared signatures it falls under. Built when the error is raised, from the call's values.
+function Core._declared_context(@nospecialize(f), @nospecialize(args::Tuple), @nospecialize(T))
+    kws = nothing
+    if f === Core.kwcall && length(args) >= 2
+        kws = args[1]; f = args[2]; args = args[3:end]
+    end
+    tt = Tuple{Core.Typeof(f), Any[Core.Typeof(a) for a in args]...}
+    name = f isa Function ? nameof(f) : Symbol(string(Core.Typeof(f)))
+    call = sprint(show_tuple_as_call, name, tt)
+    m = try which(tt) catch; nothing end
+    io = IOBuffer()
+    print(io, "the call `", call, "`")
+    m isa Method && print(io, " ran the method `", m, "`")
+    ds = ccall(:jl_declared_signatures, Any, (Any,), f)
+    if ds isa Core.SimpleVector
+        decl = String[]
+        for e in ds
+            e = e::Core.SimpleVector
+            tt <: e[1] || continue
+            push!(decl, string("`", sprint(show_declared_signature, name, e[1], e[2]), "` (",
+                               e[4], ", ", basename(string(e[5])), ":", e[6], ")"))
+        end
+        isempty(decl) || print(io, "; declared ", join(decl, ", "))
+    end
+    return String(take!(io))
+end
+# `f(::A, ::B)::R where {T <: X}`: a declared signature as written
+function show_declared_signature(io::IO, name::Symbol, @nospecialize(sig), @nospecialize(rt))
+    vars = TypeVar[]
+    s = sig
+    while s isa UnionAll
+        push!(vars, s.var)
+        s = s.body
+    end
+    ps = (s::DataType).parameters
+    print(io, name, "(")
+    for i in 2:length(ps)
+        i > 2 && print(io, ", ")
+        print(io, "::", ps[i])
+    end
+    print(io, ")::", rt)
+    if !isempty(vars)
+        print(io, " where {")
+        for (i, v) in enumerate(vars)
+            i > 1 && print(io, ", ")
+            show(io, v)
+            v.ub === Any || print(io, " <: ", v.ub)
+        end
+        print(io, "}")
+    end
+    return nothing
 end
 
 function showerror(io::IO, ex, bt; backtrace=true)

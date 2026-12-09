@@ -594,6 +594,13 @@ typedef struct {
     // declared signature and result as types in the set's and the operation's variables, the default's method
     // or nothing. Written once by the library at the declaration, read by inference (§7.1); nothing until then
     _Atomic(jl_value_t*) operations;
+    // a function's declared signatures (compiler §6.8; traits §6.5), on its type's TypeName: an svec of
+    // entries svec(sig, rt, kw, module, file, line): the declared signature a tuple type of the function's
+    // type and its arguments, wrapped in the declaration's variables; the declared result in the same
+    // variables; the keywords a NamedTuple type in them, or nothing; the declaring module, file and line.
+    // Written by the function's owner (`jl_declare_signature`), replaced copy-on-write; read by inference in
+    // fully typed code (§7.1); nothing until the first
+    _Atomic(jl_value_t*) declared;
 } jl_typename_t;
 
 // one declared membership of a member type in a set (compiler §4.2), kept on the

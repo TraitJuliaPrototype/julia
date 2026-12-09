@@ -29,10 +29,15 @@ add_edges_impl(::Vector{Any}, ::NoCallInfo) = nothing
 
 A call of an operation of a set at a receiver typed by the set (compiler §7.1): inferred as the
 operation's declared result `rt`. The call stays a dynamic call and its result is asserted to `rt`.
+With `declared`, a call of a declared function in fully typed code at a value whose type does not settle
+the call (§6.8): its result is checked by `Core._declared_result`, whose error names the call, the method and
+the declaration; a declared result `Nothing` is not used, and the call's value is `nothing`.
 """
 struct DeclaredResultInfo <: CallInfo
     rt::Any
+    declared::Bool
 end
+DeclaredResultInfo(@nospecialize(rt)) = DeclaredResultInfo(rt, false)
 add_edges_impl(::Vector{Any}, ::DeclaredResultInfo) = nothing
 
 """

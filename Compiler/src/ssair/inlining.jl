@@ -2021,10 +2021,18 @@ end
 # An operation's call at a receiver typed by its set (compiler §7.1), or a `Callable`'s (§7.4): the
 # dynamic call, its result asserted to the declared result (traits §7.9), which inference took as the
 # call's type.
+# A declared function's call (§6.8) is checked by `Core._declared_result`, which names the call; a declared result
+# `Nothing` is not used: the call is made for its effect, and its value is `nothing`.
 function handle_declared_result!(ir::IRCode, idx::Int, stmt::Expr, info::DeclaredResultInfo)
     inst = ir[SSAValue(idx)]
     call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, Any, NoCallInfo(), inst[:line], nothing))
-    inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), call, info.rt)
+    if info.declared && info.rt === Nothing
+        inst[:stmt] = nothing
+    elseif info.declared
+        inst[:stmt] = Expr(:call, GlobalRef(Core, :_declared_result), call, info.rt, stmt.args...)
+    else
+        inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), call, info.rt)
+    end
     inst[:info] = NoCallInfo()
     inst[:flag] = IR_FLAG_NULL
     return nothing

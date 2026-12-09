@@ -1012,6 +1012,8 @@ JL_DLLEXPORT int jl_is_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_contract(jl_value_t *T, jl_value_t *contract);
 JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops);
+JL_DLLEXPORT void jl_declare_signature(jl_value_t *f, jl_value_t *entry);
+JL_DLLEXPORT jl_value_t *jl_declared_signatures(jl_value_t *f);
 JL_DLLEXPORT int jl_could_join(jl_value_t *S, jl_value_t *X);
 JL_DLLEXPORT jl_value_t *jl_entry_intersection(jl_value_t *x, jl_value_t *y);
 // negatives relied on (compiler §4.8): final negatives and their cells

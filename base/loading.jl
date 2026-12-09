@@ -4526,3 +4526,5 @@ precompile(create_expr_cache, (PkgId, String, String, Nothing, typeof(_concrete_
 # call that passed one on to code compiled for the function's own type (compiler §7.4): in the system image, so that
 # no session compiles it
 precompile(Core._callable_result, (Any, Any)) || @assert false
+# and the check after a call of a declared function at a value whose type does not settle the call (compiler §6.8)
+precompile(Core._declared_result, (Any, Any, Any, Vararg{Any})) || @assert false
