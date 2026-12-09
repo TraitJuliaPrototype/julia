@@ -2284,6 +2284,57 @@ function closed_no_member_round(rounds::Int)
     return true
 end
 
+# The members of `X` a round added (the report): each with the place, of those whose values reach `X`, where the build
+# forgot it, the instance that forgot it there, and the flows from that place to a place typed by `X`
+const CLOSED_REPORT_PREV = IdDict{Any,Vector{Any}}()
+function closed_report_new_members(@nospecialize(X), c::Vector{Any})
+    prev = get(CLOSED_REPORT_PREV, X, Any[])
+    # the places that reach `X`, each with the place its values flow to on the way (`closed_reaching_places`)
+    parent = IdDict{Any,Any}()
+    work = Any[]
+    for Q in CLOSED_SET_PLACES
+        if Q <: X
+            parent[Q] = nothing
+            push!(work, Q)
+        end
+    end
+    while !isempty(work)
+        Q = pop!(work)
+        from = get(CLOSED_FLOWS, Q, nothing)
+        from === nothing && continue
+        for S in from
+            haskey(parent, S) && continue
+            parent[S] = Q
+            push!(work, S)
+        end
+    end
+    shown = 0
+    for T in c
+        any(p -> p === T, prev) && continue
+        shown += 1
+        shown > 60 && continue
+        Core.println(Core.stderr, "    new: ", T)
+        at = get(CLOSED_USED_AT, T, nothing)
+        at === nothing && continue
+        for P in at
+            haskey(parent, P) || continue
+            Core.println(Core.stderr, "      at ", P, "   (in ", get(CLOSED_USED_SITES, Pair{Any,Any}(T, P), nothing), ")")
+            Q = parent[P]
+            k = 0
+            while Q !== nothing && k < 12
+                Core.println(Core.stderr, "        -> ", Q, "   (in ", get(CLOSED_FLOW_SITES, Pair{Any,Any}(P, Q), nothing), ")")
+                P = Q
+                Q = parent[Q]
+                k += 1
+            end
+            break
+        end
+    end
+    shown > 60 && Core.println(Core.stderr, "    (", shown - 60, " more)")
+    CLOSED_REPORT_PREV[X] = copy(c)
+    return nothing
+end
+
 # The build's report of a round (`JULIA_CLOSED_BUILD_REPORT`): its phases' times, the instances it compiled and how
 # many it inferred, the sets whose members grew, and the methods with the most instances
 function closed_round_report(rounds::Int, codeinfos::Vector{Any}, t0::UInt64, t1::UInt64, t2::UInt64, ninferred::Int)
@@ -2295,12 +2346,14 @@ function closed_round_report(rounds::Int, codeinfos::Vector{Any}, t0::UInt64, t1
         m = get_ci_mi(item).def
         per[m] = get(per, m, 0) + 1
     end
-    Core.println(Core.stderr, "closed round ", rounds, ": compile ", (t1 - t0) ÷ 1000000, " ms, note ", (t2 - t1) ÷ 1000000,
+    Core.println(Core.stderr, "closed round ", rounds, ": compile ", Int((t1 - t0) ÷ 1000000), " ms, note ", Int((t2 - t1) ÷ 1000000),
                  " ms; instances ", nci, ", inferred ", ninferred, ", noted at a split ", length(CLOSED_OPERATION_INSTANCES))
     for (X, n) in CLOSED_CANDIDATE_COUNTS
         c = closed_candidates(X)
         c === nothing && continue
-        length(c) > n && Core.println(Core.stderr, "  grew: ", X, " ", n, " -> ", length(c))
+        length(c) > n || continue
+        Core.println(Core.stderr, "  grew: ", X, " ", n, " -> ", length(c))
+        closed_report_new_members(X, c)
     end
     v = Any[]
     for (m, n) in per
@@ -2406,7 +2459,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         nop = length(stale)
         closed_invalidate_callers!(codeinfos, stale, latest)
         CLOSED_REPORT[] && Core.println(Core.stderr, "  ended: ", nop, " noted, ", length(stale), " with their callers, in ",
-                                        (ccall(:jl_hrtime, UInt64, ()) - t3) ÷ 1000000, " ms")
+                                        Int((ccall(:jl_hrtime, UInt64, ()) - t3) ÷ 1000000), " ms")
     end
     trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
@@ -2461,7 +2514,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     if trim_mode != TRIM_NO && trim_mode != TRIM_UNSAFE
         tv = ccall(:jl_hrtime, UInt64, ())
         verify_typeinf_trim(codeinfos, trim_mode == TRIM_UNSAFE_WARN)
-        CLOSED_REPORT[] && Core.println(Core.stderr, "closed build: verifier ", (ccall(:jl_hrtime, UInt64, ()) - tv) ÷ 1000000, " ms")
+        CLOSED_REPORT[] && Core.println(Core.stderr, "closed build: verifier ", Int((ccall(:jl_hrtime, UInt64, ()) - tv) ÷ 1000000), " ms")
     end
     return codeinfos
 end
