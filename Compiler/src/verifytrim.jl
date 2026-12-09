@@ -18,7 +18,7 @@ using ..Compiler:
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
-     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM,
+     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM, has_standin,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -457,11 +457,37 @@ function verify_frame_severity(m::Method, cx::NoMethodContext)
     return (NOMETHOD_COUNTED, "in code of no mode, not the program's: it raises `MethodError` as in a session")
 end
 
-# The stand-in clause of rule 15: in a package's check, a "no method" whose call holds a stand-in or a set of the
-# checked module is that module's, in whatever frame it is (`sum` over a type with `+` and no `zero`: the remedy is
-# the contract). The package check's (W-192 FT-4), with the opaque stand-in (FT-2): until then no statement is the
-# checked module's by its types alone
-verify_standin_owned(types::Vector{Any}, cx::NoMethodContext) = false
+# The stand-in clause of rule 15 (compiler §2.7): in a package's check, a "no method" whose call holds a stand-in, or a
+# set of the checked module, at any depth, is that module's, in whatever frame it is (`sum` over a type with `+` and no
+# `zero`: the remedy is the contract). The stand-in exists only in the check, standing for any type within the
+# package's bound; a set of the module is the module's own open type
+function verify_standin_owned(types::Vector{Any}, cx::NoMethodContext)
+    for t in types
+        has_standin(t) && return true
+        verify_set_of(t, cx.program, 0) && return true
+    end
+    return false
+end
+function verify_set_of(@nospecialize(t), program::Vector{Any}, depth::Int)
+    depth > 8 && return false
+    if t isa Union
+        return verify_set_of(t.a, program, depth + 1) || verify_set_of(t.b, program, depth + 1)
+    elseif t isa Core.UnionAll
+        return verify_set_of(t.body, program, depth + 1)
+    elseif isvarargtype(t)
+        return isdefined(t, :T) && verify_set_of(t.T, program, depth + 1)
+    end
+    t isa DataType || return false
+    if ccall(:jl_is_open_set, Cint, (Any,), t) != 0
+        for p in program
+            p isa Module && verify_in_module(t.name.module, p) && return true
+        end
+    end
+    for q in t.parameters
+        verify_set_of(q, program, depth + 1) && return true
+    end
+    return false
+end
 
 # the owners of a type's names, at any depth (Lemma O, facts §3): a function's type names the function's owner
 function verify_type_modules!(mods::Vector{Any}, @nospecialize(t), depth::Int = 0)

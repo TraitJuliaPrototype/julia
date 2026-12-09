@@ -36,6 +36,7 @@ extern "C" {
     XX(getfield,"getfield") \
     XX(getglobal,"getglobal") \
     XX(declare_global,"declare_global") \
+    XX(declared_fieldtype,"declared_fieldtype") \
     XX(ifelse,"ifelse") \
     XX(intrinsic_call,"intrinsic_call") \
     XX(invoke,"invoke") \

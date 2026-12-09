@@ -926,6 +926,32 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit(jl_method_instance_t *mi
     return codeinst;
 }
 
+// A code instance taken out of its instance's cache, under the method's lock, as `jl_mi_cache_insert` puts one in:
+// the code of a closed build's check in a session, which leaves nothing in the world (compiler §2.7; traits §14.1).
+// A reader walking the list without the lock sees it before or after.
+JL_DLLEXPORT void jl_mi_cache_remove(jl_method_instance_t *mi, jl_code_instance_t *ci)
+{
+    if (jl_is_method(mi->def.method))
+        JL_LOCK(&mi->def.method->writelock);
+    jl_value_t *parent = (jl_value_t*)mi;
+    _Atomic(jl_code_instance_t*) *slot = &mi->cache;
+    jl_code_instance_t *cur = jl_atomic_load_relaxed(slot);
+    while (cur) {
+        if (cur == ci) {
+            jl_code_instance_t *next = jl_atomic_load_relaxed(&ci->next);
+            jl_atomic_store_release(slot, next);
+            if (next)
+                jl_gc_wb(parent, next);
+            break;
+        }
+        parent = (jl_value_t*)cur;
+        slot = &cur->next;
+        cur = jl_atomic_load_relaxed(slot);
+    }
+    if (jl_is_method(mi->def.method))
+        JL_UNLOCK(&mi->def.method->writelock);
+}
+
 JL_DLLEXPORT void jl_mi_cache_insert(jl_method_instance_t *mi JL_ROOTING_ARGUMENT,
                                      jl_code_instance_t *ci JL_ROOTED_ARGUMENT JL_MAYBE_UNROOTED)
 {

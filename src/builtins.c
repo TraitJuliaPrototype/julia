@@ -1352,6 +1352,99 @@ JL_CALLABLE(jl_f_fieldtype)
     return get_fieldtype(args[0], args[1], 1);
 }
 
+// The declared field `name` of a set instance (compiler §4.1; traits §14.1), the set's counterpart of `fieldtype`: the
+// field's declared type, from the set's TypeName, its supertraits' instances and its declared supertypes', or
+// `nothing` where none declares it; with `:const`, whether it is declared `@const`. A contract is fixed at its
+// declaration, so inference folds it at a constant set with no edge (`declared_fieldtype_tfunc`).
+static jl_value_t *declared_field_in(jl_value_t *c, jl_sym_t *name, int depth, int want_const)
+{
+    jl_value_t *r = NULL, *sup = NULL;
+    JL_GC_PUSH2(&r, &sup);
+    while (jl_is_datatype(c) && c != (jl_value_t*)jl_any_type) {
+        jl_typename_t *tn = ((jl_datatype_t*)c)->name;
+        jl_value_t *df = jl_atomic_load_relaxed(&tn->declared_fields);
+        if (df != NULL && jl_is_svec(df) && jl_svec_len(df) >= 2) {
+            jl_svec_t *names = (jl_svec_t*)jl_svecref(df, 0);
+            jl_svec_t *types = (jl_svec_t*)jl_svecref(df, 1);
+            jl_svec_t *consts = jl_svec_len(df) >= 3 ? (jl_svec_t*)jl_svecref(df, 2) : NULL;
+            for (size_t k = 0; k < jl_svec_len(names); k++) {
+                jl_value_t *nk = jl_svecref(names, k);
+                if (jl_is_typevar(nk))
+                    nk = jl_instantiate_type_in_env(nk, (jl_unionall_t*)tn->wrapper, jl_svec_data(((jl_datatype_t*)c)->parameters));
+                if (nk != (jl_value_t*)name)
+                    continue;
+                if (want_const) {
+                    r = (consts != NULL && k < jl_svec_len(consts) && jl_svecref(consts, k) == jl_true) ? jl_true : jl_false;
+                }
+                else {
+                    r = jl_svecref(types, k);
+                    if (jl_has_free_typevars(r))
+                        r = jl_instantiate_type_in_env(r, (jl_unionall_t*)tn->wrapper, jl_svec_data(((jl_datatype_t*)c)->parameters));
+                }
+                JL_GC_POP();
+                return r;
+            }
+        }
+        if (depth < 8 && tn->open_set) {
+            sup = jl_supertrait_instances(c);
+            size_t n = jl_array_nrows((jl_array_t*)sup);
+            for (size_t i = 0; i < n; i++) {
+                r = declared_field_in(jl_unwrap_unionall(jl_array_ptr_ref((jl_array_t*)sup, i)), name, depth + 1, want_const);
+                if (r != NULL) {
+                    JL_GC_POP();
+                    return r;
+                }
+            }
+        }
+        c = (jl_value_t*)((jl_datatype_t*)c)->super;
+    }
+    JL_GC_POP();
+    return NULL;
+}
+
+JL_DLLEXPORT jl_value_t *jl_declared_fieldtype(jl_value_t *X, jl_sym_t *name, int want_const)
+{
+    jl_value_t *none = want_const ? jl_false : jl_nothing;
+    if (!jl_is_type(X) || jl_is_concrete_type(X) || !jl_has_open_set_in(X))
+        return none;
+    jl_value_t *u = jl_unwrap_unionall(X);
+    if (!jl_is_datatype(u))
+        return none;
+    jl_value_t *r = NULL;
+    JL_GC_PUSH1(&r);
+    if (jl_is_all_type(u)) {
+        jl_value_t *comps = jl_tparam0(u);
+        if (jl_is_datatype(comps)) {
+            for (size_t i = 0; i < jl_nparams(comps) && r == NULL; i++)
+                r = declared_field_in(jl_unwrap_unionall(jl_tparam(comps, i)), name, 0, want_const);
+        }
+    }
+    else {
+        r = declared_field_in(u, name, 0, want_const);
+    }
+    if (r == NULL)
+        r = none;
+    else if (!want_const && jl_has_free_typevars(r))
+        r = jl_rewrap_unionall(r, X);
+    JL_GC_POP();
+    return r;
+}
+
+JL_CALLABLE(jl_f_declared_fieldtype)
+{
+    JL_NARGS(declared_fieldtype, 2, 3);
+    JL_TYPECHK(declared_fieldtype, type, args[0]);
+    JL_TYPECHK(declared_fieldtype, symbol, args[1]);
+    int want_const = 0;
+    if (nargs == 3) {
+        JL_TYPECHK(declared_fieldtype, symbol, args[2]);
+        if (args[2] != (jl_value_t*)jl_symbol("const"))
+            jl_error("declared_fieldtype: the third argument is `:const`");
+        want_const = 1;
+    }
+    return jl_declared_fieldtype(args[0], (jl_sym_t*)args[1], want_const);
+}
+
 JL_CALLABLE(jl_f_nfields)
 {
     JL_NARGS(nfields, 1, 1);

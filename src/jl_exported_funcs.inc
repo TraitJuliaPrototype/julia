@@ -314,6 +314,7 @@
     XX(jl_method_table_insert) \
     XX(jl_methtable_lookup) \
     XX(jl_mi_cache_insert) \
+    XX(jl_mi_cache_remove) \
     XX(jl_module_build_id) \
     XX(jl_module_exports_p) \
     XX(jl_module_globalref) \
