@@ -1564,7 +1564,23 @@ JL_DLLEXPORT void jl_set_input_params(jl_value_t *T, uint8_t mask)
 
 // Write a set's declared fields (compiler §7.1), once: their names and types, the types in the
 // variables of the set's wrapper.
-JL_DLLEXPORT void jl_set_declared_fields(jl_value_t *T, jl_value_t *names, jl_value_t *types, jl_value_t *consts)
+// (the declared fields without their `@const` flags: each read as writable by `Core.declared_fieldtype(X, name, :const)`)
+JL_DLLEXPORT void jl_set_declared_fields_const(jl_value_t *T, jl_value_t *names, jl_value_t *types, jl_value_t *consts);
+JL_DLLEXPORT void jl_set_declared_fields(jl_value_t *T, jl_value_t *names, jl_value_t *types)
+{
+    jl_value_t *consts = NULL;
+    JL_GC_PUSH1(&consts);
+    size_t n = jl_is_svec(names) ? jl_svec_len(names) : 0;
+    consts = (jl_value_t*)jl_alloc_svec(n);
+    for (size_t i = 0; i < n; i++)
+        jl_svecset(consts, i, jl_false);
+    jl_set_declared_fields_const(T, names, types, consts);
+    JL_GC_POP();
+}
+
+// A set's declared fields (compiler §4.1), once: their names, types and `@const` flags, read by inference and by the
+// builtin `Core.declared_fieldtype`
+JL_DLLEXPORT void jl_set_declared_fields_const(jl_value_t *T, jl_value_t *names, jl_value_t *types, jl_value_t *consts)
 {
     jl_value_t *uw = jl_unwrap_unionall(T);
     if (!jl_is_datatype(uw) || !((jl_datatype_t*)uw)->name->open_set)
