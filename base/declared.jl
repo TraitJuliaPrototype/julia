@@ -94,3 +94,10 @@ end
 _declare_base(!,         (BoolLike,),          BoolLike, (), @__LINE__)
 _declare_base(&,         (BoolLike, BoolLike), BoolLike, (), @__LINE__)
 _declare_base(|,         (BoolLike, BoolLike), BoolLike, (), @__LINE__)
+
+# Tier 3 (the plan's §5.2), without `convert` (open issue 274) and `string` (open: `string(s::AbstractString)` returns
+# its argument). `length` is `HasTLength{L}`'s operation, its result the member's length type (BaseTraits).
+_declare_base(ndims,       (Any,),             Int,     (), @__LINE__)
+_declare_base(eltype,      (Any,),             Type,    (), @__LINE__)
+_declare_base(displaysize, (IO,),              Tuple{Int, Int}, (), @__LINE__)
+_declare_base(displaysize, (),                 Tuple{Int, Int}, (), @__LINE__)
