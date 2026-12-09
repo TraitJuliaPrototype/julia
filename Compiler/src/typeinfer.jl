@@ -1960,6 +1960,8 @@ function closed_unfollowed!(@nospecialize(T), id::Int, @nospecialize(stmt))
     length(v) < 8 && !any(p -> (p::Pair{Int,Any}).first == id, v) && push!(v, Pair{Int,Any}(id, stmt))
     return nothing
 end
+# The exception a `catch` reads is a place (compiler §7.6): the values the code throws, `throw`'s argument
+closed_exception_place() = closed_site(throw, 1, Any)
 # a call the code leaves to dispatch when it runs: of a function that is no builtin, or applied to an iterator's
 # elements by `Core._apply_iterate` (the verifier's unresolved calls)
 function closed_dispatched_call(stmt::Expr, src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any})
@@ -2025,6 +2027,14 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
             elseif f === getglobal
                 g = closed_global_read!(argextype(stmt.args[2], src, sptypes, argts), argextype(stmt.args[3], src, sptypes, argts))
                 push!(out, g === nothing ? T : g)
+            elseif f === typeassert
+                # (an assertion's value is its operand's, narrowed: no place of its own)
+                closed_origins!(out, stmt.args[2], src, sptypes, argts, mi, visited)
+            elseif f === Core.ifelse && length(stmt.args) >= 4
+                closed_origins!(out, stmt.args[3], src, sptypes, argts, mi, visited)
+                closed_origins!(out, stmt.args[4], src, sptypes, argts, mi, visited)
+            elseif f === Core.compilerbarrier
+                closed_origins!(out, stmt.args[3], src, sptypes, argts, mi, visited)
             else
                 closed_unfollowed!(T, x.id, stmt)
                 push!(out, T)
@@ -2032,6 +2042,9 @@ function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, spty
         elseif stmt isa GlobalRef
             g = closed_global_read!(Const(stmt.mod), Const(stmt.name))
             push!(out, g === nothing ? T : g)
+        elseif isexpr(stmt, :the_exception)
+            # the exception a `catch` reads: the values the code throws (compiler §7.6)
+            push!(out, closed_exception_place())
         else
             closed_unfollowed!(T, x.id, stmt)
             push!(out, T)
@@ -2258,7 +2271,9 @@ function closed_note_used!(codeinfos::Vector{Any})
                 ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
                 ft <: Core.Builtin || continue
                 f = singleton_type(ft)
-                if f === typeassert && length(stmt.args) >= 3
+                if f === throw && length(stmt.args) >= 2
+                    closed_note_value!(stmt.args[2], closed_exception_place(), src, sptypes, argts, curmi)
+                elseif f === typeassert && length(stmt.args) >= 3
                     T = widenconst(tys[i])
                     closed_site_typed(T) || closed_note_value!(stmt.args[2], T, src, sptypes, argts, curmi)
                 elseif f === getfield && length(stmt.args) >= 3 &&
