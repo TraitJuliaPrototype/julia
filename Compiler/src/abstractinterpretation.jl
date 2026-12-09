@@ -817,6 +817,7 @@ function closed_candidates(@nospecialize(p))
     haskey(CLOSED_SATURATED, p) && return nothing
     memo = get(CLOSED_CANDIDATES_MEMO, p, missing)
     memo === missing || return memo::Union{Nothing,Vector{Any}}
+    p isa ClosedSites && return (CLOSED_CANDIDATES_MEMO[p] = closed_site_members(p))
     X = closed_set_of(p)
     out = nothing
     if X === nothing && closed_record_family(p)
@@ -844,6 +845,150 @@ function closed_candidates(@nospecialize(p))
     end
     CLOSED_CANDIDATES_MEMO[p] = out
     return out
+end
+# A place typed by an abstract type that is no set is a set by use where it is closed (compiler §7.6, C-180): the
+# types counted at its sites, where every value stored at them comes from a flow the build follows. A call's argument
+# read from such sites (`closed_arg_sites`) is keyed by them and its type: the members are the types under the type
+# that reach a site, none where a place that reaches one is not closed (`nothing`).
+struct ClosedSites
+    sites::SimpleVector
+    T::Any
+end
+# for the build's summary (E-573): each argument's sites met at a call, with its members (-1: not closed)
+const CLOSED_SITE_STATS = IdDict{Any,Int}()
+function closed_report_sites()
+    isempty(CLOSED_SITE_STATS) && return nothing
+    nclosed = 0; nopen = 0; nmax = 0; n64 = 0; nzero = 0
+    for (_, n) in CLOSED_SITE_STATS
+        if n < 0
+            nopen += 1
+        else
+            nclosed += 1
+            n > nmax && (nmax = n)
+            n > 64 && (n64 += 1)
+            n == 0 && (nzero += 1)
+        end
+    end
+    Core.println(Core.stderr, "closed build: calls at an abstract place: ", nclosed + nopen, " argument sites, ", nclosed,
+                 " closed (", nzero, " with no member, ", n64, " past 64 members, at most ", nmax, "), ", nopen, " not closed")
+    if ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
+        for (k, n) in CLOSED_SITE_STATS
+            k = k::ClosedSites
+            Core.println(Core.stderr, "  sites: ", n < 0 ? "not closed" : n, " at ", k.T, ": ", k.sites)
+        end
+    end
+    return nothing
+end
+function closed_site_members(c::ClosedSites)
+    R = IdSet{Any}()
+    work = Any[]
+    for x in c.sites
+        x in R && continue
+        push!(R, x)
+        push!(work, x)
+    end
+    while !isempty(work)
+        from = get(CLOSED_FLOWS, pop!(work), nothing)
+        from === nothing && continue
+        for S in from
+            S in R && continue
+            push!(R, S)
+            push!(work, S)
+        end
+    end
+    closed_any_open(R) && return nothing
+    out = Any[]
+    T = c.T
+    for U in CLOSED_USED_TYPES
+        U <: T && closed_reaches(U, R) && push!(out, U)
+    end
+    return out
+end
+# The sites the argument `i` of a call is read from in the code being inferred (compiler §7.6): the frame's own
+# argument, a callee's result (each instance the call reached), a field of a concrete struct read at a constant name
+# (`getfield`, or Base's `getproperty` of a struct). `nothing` where it comes from elsewhere (a variable assigned, a
+# builtin's result): such a value is not followed, and the call stays as it is.
+function closed_arg_sites(arginfo::ArgInfo, i::Int, sv::AbsIntState)
+    fargs = arginfo.fargs
+    (fargs !== nothing && sv isa InferenceState && i <= length(fargs)) || return nothing
+    x = fargs[i]
+    mi = frame_instance(sv)
+    mi isa MethodInstance || return nothing
+    m = mi.def
+    m isa Method || return nothing
+    T = widenconst(arginfo.argtypes[i])
+    n = x isa Argument ? x.n : x isa SlotNumber ? x.id : 0
+    if n != 0
+        # an argument of the frame's method that no statement assigns (an argument's slot that one assigns is a variable)
+        (1 <= n <= Int(m.nargs) && !(m.isva && n >= Int(m.nargs))) || return nothing
+        x isa SlotNumber && (sv.src.slotflags[n] & 0x02) != 0 && return nothing   # (0x02: the slot is assigned)
+        A = widenconst(sv.result.argtypes[n])
+        return Any[closed_site(mi, n, A)]
+    end
+    x isa SSAValue || return nothing
+    stmt = sv.src.code[x.id]
+    isexpr(stmt, :call) || return nothing
+    ft = widenconst(argextype(stmt.args[1], sv.src, sv.sptypes))
+    f = singleton_type(ft)
+    if (f === getfield || f === getproperty) && length(stmt.args) == 3
+        O = widenconst(argextype(stmt.args[2], sv.src, sv.sptypes))
+        nm = argextype(stmt.args[3], sv.src, sv.sptypes)
+        (O isa DataType && isconcretetype(O) && isstructtype(O) && !(O <: Tuple) && nm isa Const) || return nothing
+        k = nm.val isa Symbol ? fieldindex(O, nm.val, false) : nm.val isa Int ? nm.val : 0
+        1 <= k <= fieldcount(O) || return nothing
+        if f === getproperty
+            # the default `getproperty(x, f::Symbol)`, a field's read: the one method the call reached is no struct's own
+            es = Any[]
+            add_edges!(es, sv.stmt_info[x.id])
+            length(es) == 1 || return nothing
+            e = es[1]
+            cmi = e isa CodeInstance ? get_ci_mi(e) : e
+            (cmi isa MethodInstance && cmi.def isa Method && (cmi.def::Method).sig === Tuple{typeof(getproperty), Any, Symbol}) || return nothing
+        end
+        return Any[closed_field_site(O, k)]
+    end
+    ft <: Core.Builtin && return nothing
+    info = sv.stmt_info[x.id]
+    es = Any[]
+    add_edges!(es, info)
+    isempty(es) && return nothing
+    out = Any[]
+    for e in es
+        cmi = e isa CodeInstance ? get_ci_mi(e) : e
+        cmi isa MethodInstance || return nothing
+        push!(out, closed_site(cmi, 0, T))
+    end
+    return out
+end
+# The arguments of a call that no one method resolves, each typed by an abstract type that is no set and read from
+# closed sites: bit `i - 2` for the argument `i`, and the split of each (`closed_member_type`'s shape). `nothing` where
+# there is none.
+function closed_site_splits(arginfo::ArgInfo, sv::AbsIntState)
+    argtypes = arginfo.argtypes
+    bits = UInt32(0)
+    splits = nothing
+    for i = 2:min(length(argtypes), 33)
+        a = argtypes[i]
+        isvarargtype(a) && break
+        T = widenconst(a)
+        closed_site_typed(T) || continue
+        sites = closed_arg_sites(arginfo, i, sv)
+        sites === nothing && continue
+        key = ClosedSites(Core.svec(sites...), T)
+        cands = closed_candidates(key)
+        CLOSED_SITE_STATS[key] = cands === nothing ? -1 : length(cands)
+        cands === nothing && continue
+        note_closed_operation!(sv)
+        CLOSED_CANDIDATE_COUNTS[key] = length(cands)
+        n = length(cands)
+        n <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(key, n, :bound); continue)
+        n == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; continue)
+        splits === nothing && (splits = Vector{Any}(undef, length(argtypes)))
+        splits[i] = (Union{cands...}, n, nothing)
+        bits |= UInt32(1) << (i - 2)
+    end
+    bits == 0 && return nothing
+    return (bits, splits)
 end
 # A record's family (compiler §7.6; traits §8.2): `T` is a struct's family, not one of its types, and the
 # struct has a parameter bounded by a set (`Trip{C <: Callable{…}, …}`): its types record the form of each
@@ -1360,7 +1505,8 @@ end
 # `nothing` where no argument can be split.
 function closed_member_split(interp::AbstractInterpreter, @nospecialize(func), arginfo::ArgInfo,
                              si::StmtInfo, sv::AbsIntState, max_methods::Int, bits::UInt32, operation::Bool,
-                             applicable::Vector{MethodMatchTarget} = MethodMatchTarget[])
+                             applicable::Vector{MethodMatchTarget} = MethodMatchTarget[],
+                             sitesplits::Union{Nothing,Vector{Any}} = nothing)
     argtypes = arginfo.argtypes
     newargs = nothing
     bound = nothing
@@ -1370,7 +1516,7 @@ function closed_member_split(interp::AbstractInterpreter, @nospecialize(func), a
     for i = 2:min(length(argtypes), 33)
         (bits & (UInt32(1) << (i - 2))) != 0 || continue
         isvarargtype(argtypes[i]) && break
-        bsplit = closed_member_type(argtypes, i)
+        bsplit = (sitesplits !== nothing && isassigned(sitesplits, i)) ? sitesplits[i] : closed_member_type(argtypes, i)
         bsplit === nothing && continue
         bU, n, b = bsplit::Tuple{Type,Int,Any}
         if bU !== Union{} && closed_box_object(arginfo, i, sv)
@@ -1647,6 +1793,13 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, sbits, operation)
                 ssplit === nothing || return ssplit
             end
+            # an argument read from closed sites: the types counted there (C-180)
+            cs = closed_site_splits(arginfo, sv)
+            if cs !== nothing
+                ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, cs[1], operation,
+                                             MethodMatchTarget[], cs[2])
+                ssplit === nothing || return ssplit
+            end
         end
         add_remark!(interp, sv, matches.reason)
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
@@ -1665,6 +1818,15 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, sbits, operation,
                                          matches.applicable)
             ssplit === nothing || return ssplit
+        end
+        # a call that no one method resolves, at an argument read from closed sites: the types counted there (C-180)
+        if !(length(matches.applicable) == 1 && fully_covering(matches))
+            cs = closed_site_splits(arginfo, sv)
+            if cs !== nothing
+                ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, cs[1], operation,
+                                             matches.applicable, cs[2])
+                ssplit === nothing || return ssplit
+            end
         end
     end
 
