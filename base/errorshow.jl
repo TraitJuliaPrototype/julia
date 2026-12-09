@@ -145,14 +145,15 @@ function show_declared_signature(io::IO, name::Symbol, @nospecialize(sig), @nosp
     print(io, name, "(")
     for i in 2:length(ps)
         i > 2 && print(io, ", ")
-        print(io, "::", ps[i])
+        p = ps[i]
+        print(io, "::", p isa TypeVar ? p.name : p)
     end
     print(io, ")::", rt)
     if !isempty(vars)
         print(io, " where {")
         for (i, v) in enumerate(vars)
             i > 1 && print(io, ", ")
-            show(io, v)
+            print(io, v.name)
             v.ub === Any || print(io, " <: ", v.ub)
         end
         print(io, "}")
