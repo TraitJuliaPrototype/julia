@@ -132,6 +132,9 @@ lengthtype(::Type) = Int
 # constant types, so the value folds where the code is compiled.
 "what `_equation_value` answers where no equation of the trait instance or a supertrait names the function"
 struct NoEquation end
+# every trait adds its method of `_equation_value` at its own instances (lowering §2), in its own module, which may
+# declare `no_pirates`: the protocol is public, as any function other modules extend
+public _equation_value, NoEquation
 _equation_value(f::F, ::Type{X}) where {F, X} =
     X isa DataType && X.name === _ALL_TYPENAME ? _equation_value_first(f, X.parameters[1]) : NoEquation()
 const _ALL_TYPENAME = unwrap_unionall(Core.All).name
