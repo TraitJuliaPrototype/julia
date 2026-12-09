@@ -703,7 +703,7 @@ function closed_reaching_places(@nospecialize(p))
     R = IdSet{Any}()
     work = Any[]
     for Q in CLOSED_SET_PLACES
-        if Q <: p
+        if Q <: p && !closed_inputs_differ(Q, p)
             push!(R, Q)
             push!(work, Q)
         end
@@ -719,6 +719,30 @@ function closed_reaching_places(@nospecialize(p))
         end
     end
     return R
+end
+# For a set with inputs (compiler §7.6), a place's members by use are what flows to it: two instances that differ only
+# in an input share every member (every function is a member of every `Callable{A, S}`, §7.4), so sharing a value pools
+# no places there. A place typed by an instance of the same set that differs from `p` at an input (one fixed where the
+# other is free, or two different values) passes no members to `p` by being a subset; only a flow of its values does.
+function closed_inputs_differ(@nospecialize(Q), @nospecialize(p))
+    uq = unwrap_unionall(Q)
+    up = unwrap_unionall(p)
+    (uq isa DataType && up isa DataType && uq.name === up.name) || return false
+    inputs = getfield(up.name, :input_params)::UInt8
+    inputs == 0x00 && return false
+    n = length(up.parameters)
+    length(uq.parameters) == n || return true
+    for i = 1:min(n, 8)
+        ((inputs >> (i - 1)) & 0x01) == 0x01 || continue
+        a = uq.parameters[i]
+        b = up.parameters[i]
+        if a isa TypeVar || b isa TypeVar
+            (a isa TypeVar && b isa TypeVar) || return true
+        elseif a !== b
+            (a isa Type && b isa Type && a <: b && b <: a) || return true
+        end
+    end
+    return false
 end
 # the set whose entries list the members of the set type `p`: an instance's set, an intersection's first
 # component's
