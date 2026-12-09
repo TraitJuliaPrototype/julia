@@ -21,6 +21,8 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
     end
     ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
+    # code a closed build infers by its own rules (compiler §7.6)
+    cache.owner === nothing && closed_build() && push!(CLOSED_INFERRED, ci)
     return cache
 end
 
@@ -67,7 +69,7 @@ WorldView(wvc::WorldView, wr::WorldRange) = WorldView(wvc.cache, wr)
 WorldView(wvc::WorldView, args...) = WorldView(wvc.cache, args...)
 
 function haskey(wvc::WorldView{InternalCodeCache}, mi::MethodInstance)
-    return ccall(:jl_rettype_inferred_policy, Any, (Any, Any, UInt, UInt, Cint), wvc.cache.owner, mi, first(wvc.worlds), last(wvc.worlds), wvc.cache.policy) !== nothing
+    return get(wvc, mi, nothing) !== nothing
 end
 
 function get(wvc::WorldView{InternalCodeCache}, mi::MethodInstance, default)
@@ -75,7 +77,14 @@ function get(wvc::WorldView{InternalCodeCache}, mi::MethodInstance, default)
     if r === nothing
         return default
     end
-    return r::CodeInstance
+    r = r::CodeInstance
+    # A closed build infers its output by its own rules (compiler §7.6): code inferred by a session's rules (an
+    # image's, or code compiled while the build loaded its program) ends in the build's worlds, and is inferred again
+    if wvc.cache.owner === nothing && closed_build() && !(r in CLOSED_INFERRED)
+        closed_end_session_code!(r, first(wvc.worlds))
+        return get(wvc, mi, default)
+    end
+    return r
 end
 
 function getindex(wvc::WorldView{InternalCodeCache}, mi::MethodInstance)

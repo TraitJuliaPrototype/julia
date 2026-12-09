@@ -304,9 +304,32 @@ those the build has. The rules apply to what the build compiles for its output, 
 """
 closed_build() = CLOSED_OUTPUT[] && JLOptions().trim != 0
 const CLOSED_OUTPUT = RefValue(false)
+# the code a closed build inferred by its own rules, from the start of its output's compile; a lookup in the build
+# ends any other code of Julia's own owner in the build's worlds (`get(::WorldView{InternalCodeCache})`)
+const CLOSED_INFERRED = IdSet{CodeInstance}()
+function closed_end_session_code!(ci::CodeInstance, world::UInt)
+    # (its callers are code of a session's rules too, each ended where the build looks it up: no backedge is followed)
+    ci.max_world >= world && setfield!(ci, :max_world, world - 1, :release)
+    return nothing
+end
 # a closed build's joins (`issimpleenoughtype`): in the build, and while the build's check runs in a session
 const CLOSED_JOINS = RefValue(false)
 closed_joins() = CLOSED_JOINS[] || closed_build()
+# A closed build infers a `@nospecializeinfer` method at the call's types (§6.2, §7.6): the instance a call's
+# inference and its invoke name is the one at the call's types. Base's `specialize_method` widens such a method to
+# its compileable signature, a session's economy, which leaves every call below the argument at `Any`.
+function specialize_method(method::Method, @nospecialize(atype), sparams::SimpleVector; preexisting::Bool=false)
+    @inline
+    (closed_joins() && is_nospecializeinfer(method)) ||
+        return Base.specialize_method(method, atype, sparams; preexisting)
+    if isa(atype, UnionAll)
+        atype, sparams = Base.normalize_typevars(method, atype, sparams)
+    end
+    preexisting && return ccall(:jl_specializations_lookup, Any, (Any, Any), method, atype)::Union{Nothing,MethodInstance}
+    return ccall(:jl_specializations_get_linfo, Ref{MethodInstance}, (Any, Any, Any), method, atype, sparams)
+end
+specialize_method(match::MethodMatch; kwargs...) =
+    specialize_method(match.method, match.spec_types, match.sparams; kwargs...)
 # inference by a closed build's rules: in a build, and in the build's check run in a session (§2.7)
 closed_build(::AbstractInterpreter) = closed_build()
 closed_build(interp::NativeInterpreter) = interp.closed !== nothing || closed_build()
