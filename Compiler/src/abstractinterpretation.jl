@@ -815,15 +815,30 @@ end
 # results are values forgotten at a place of that type (compiler §7.6). Noted while inferring: the optimizer
 # may inline a lone branch, after which no statement of the code forgets its value (`linfactor(ls, W)`, its
 # result typed `Solvable{Float64}`, the one member's `LU` passed straight to `ldiv!`).
-function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(interp = nothing), @nospecialize(sv = nothing))
+function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(interp = nothing), @nospecialize(sv = nothing),
+                             @nospecialize(info = nothing))
     R = widenconst(rt)
     (R isa Type && P isa Type && R !== Union{} && !has_free_typevars(P)) || return nothing
+    # what flows: the result's types where it keeps them; else each branch's result, as its site (the branches' join,
+    # `Any` where no branch is listed yet, would name every value of its type)
+    notes = Any[R]
+    if !closed_keeps_type(R) && info isa CallInfo
+        es = Any[]
+        add_edges!(es, info)
+        for e in es
+            mi = e isa CodeInstance ? get_ci_mi(e) : e
+            mi isa MethodInstance && push!(notes, closed_site(mi, 0, R))
+        end
+        length(notes) > 1 && (notes[1] = Union{})
+    end
     # a check kept between calls replays the note while the code that holds it holds (open issue 258)
     if interp isa NativeInterpreter && interp.closed isa ClosedCheck && sv isa AbsIntState
         mi = frame_instance(closed_holding_frame(sv))
         if mi isa MethodInstance
             v = get!(() -> Any[], (interp.closed::ClosedCheck).results, mi)
-            push!(v, R, P)
+            for x in notes
+                push!(v, x, P)
+            end
         end
     end
     n = CLOSED_USED_PAIRS[]
@@ -831,7 +846,9 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
     noting = CLOSED_NOTING[]
     CLOSED_REPORT[] && sv isa AbsIntState && (CLOSED_NOTING[] = frame_instance(sv))
     note_used_type!(R, P)
-    note_closed_flow!(R, P)
+    for x in notes
+        x === Union{} || note_closed_flow!(x, P)
+    end
     CLOSED_NOTING[] = noting
     CLOSED_USED_PAIRS[] > n && closed_memo_reset!()
     return nothing
@@ -1308,7 +1325,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         drtbox = RefValue{Any}(drt)
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
             # (a closed build: the branches' results are forgotten at the declared result, a place)
-            closed && closed_note_result!(call.rt, drtbox[], interp, sv)
+            closed && closed_note_result!(call.rt, drtbox[], interp, sv, call.info)
             CallMeta(drtbox[], Any, opeffects, SplitCallInfo(call.info, drtbox[], closed))
         end
     end
@@ -4489,7 +4506,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         S = Sbox[]
         # (no signature: the join of the branches, nothing to assert)
         S === nothing && return CallMeta(call.rt, Any, Effects(), SplitCallInfo(call.info, Any, true))
-        closed_note_result!(call.rt, S, interp, sv)
+        closed_note_result!(call.rt, S, interp, sv, call.info)
         rt = widenconst(call.rt) <: S ? call.rt : S
         CallMeta(rt, Any, Effects(), SplitCallInfo(call.info, S, true))
     end
