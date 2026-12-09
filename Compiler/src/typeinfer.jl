@@ -1942,7 +1942,8 @@ function closed_note_value!(@nospecialize(x), @nospecialize(P), src::CodeInfo, s
             # site where the code names it: an argument, a callee's result, a field, a memory's elements)
             closed_keeps_type(t) && return nothing
             for o in closed_origins!(Any[], x, src, sptypes, argts, mi, BitSet())
-                o isa DataType && isconcretetype(o) ? note_used_type!(o, P) : note_closed_flow!(o, P)
+                # (a value no site was followed for, typed by an abstract type that is no set: `P` is not closed)
+                o isa DataType && isconcretetype(o) ? note_used_type!(o, P) : closed_flow_or_open!(o, P)
             end
         end
     end
@@ -2241,7 +2242,7 @@ function closed_note_used!(codeinfos::Vector{Any})
                         for F in O.parameters
                             isvarargtype(F) && (F = unwrapva(F))
                             note_used_type!(F, R)
-                            note_closed_flow!(F, R)
+                            closed_flow_or_open!(F, R)
                         end
                     end
                 elseif (f === Core.memoryrefset! || f === Core.memoryrefswap!) && length(stmt.args) >= 3
@@ -2395,7 +2396,15 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
             nflows += length(from)
         end
         Core.println(Core.stderr, "closed build: ", rounds + 1, " rounds, ", length(CLOSED_USED_TYPES),
-                     " types forgotten, ", nflows, " flows between places")
+                     " types forgotten, ", nflows, " flows between places, ", length(CLOSED_OPEN_PLACES), " places not closed")
+        for (P, S) in CLOSED_OPEN_PLACES
+            site = get(CLOSED_FLOW_SITES, Pair{Any,Any}(S, P), nothing)
+            if site === nothing
+                Core.println(Core.stderr, "  not closed: ", P, " (a value of type ", S, " not followed)")
+            else
+                Core.println(Core.stderr, "  not closed: ", P, " (a value of type ", S, " not followed, in ", site, ")")
+            end
+        end
         for (X, n) in CLOSED_CANDIDATE_COUNTS
             c = closed_candidates(X)
             # (its members of its type, as the check lists them: a box that reaches a place by a flow from a wider
