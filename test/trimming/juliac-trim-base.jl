@@ -61,8 +61,44 @@ end
         push!(ex.args, nothing)
         return ex
     end
-    # an `atexit` hook's error: a trimmed program prints it by `jl_static_show`, whatever its type (open issue 272)
-    _atexit_report(@nospecialize(ex)) = showerror_nostdio(ex, "atexit hook threw an error")
+    # The `atexit` hooks kept as `Core.Callable`s (C-171): a closed build branches over the hooks the program registers,
+    # each run at its own type (`_run_atexit_hook`, whose static parameter the hook binds), where Base's
+    # `Vector{Union{Function, Type}}` leaves the call to dispatch. The program registers its hooks when it runs (Base's
+    # `__init__`, its own code); the build process's own hooks stay in `atexit_hooks` and never run in the program. A
+    # hook's error prints through `showerror_nostdio`, whatever its type.
+    const atexit_hooks_typed = Core.Callable[]
+    function atexit(f::Function)
+        @lock _atexit_hooks_lock begin
+            _atexit_hooks_finished && error("cannot register new atexit hook; already exiting.")
+            pushfirst!(atexit_hooks_typed, f)
+            return nothing
+        end
+    end
+    function _atexit(exitcode::Cint)
+        while true
+            local f
+            @lock _atexit_hooks_lock begin
+                if isempty(atexit_hooks_typed)
+                    global _atexit_hooks_finished = true
+                    break
+                end
+                f = popfirst!(atexit_hooks_typed)
+            end
+            _run_atexit_hook(f, exitcode)
+        end
+    end
+    function _run_atexit_hook(f::F, exitcode::Cint) where {F}
+        try
+            if hasmethod(f, Tuple{Cint})
+                f(exitcode)
+            else
+                f()
+            end
+        catch ex
+            showerror_nostdio(ex, "atexit hook threw an error")
+        end
+        return nothing
+    end
     JuliaSyntax.enable_in_core!() = nothing
     init_active_project() = ACTIVE_PROJECT[] = nothing
     set_active_project(projfile::Union{AbstractString,Nothing}) = ACTIVE_PROJECT[] = projfile
