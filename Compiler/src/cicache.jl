@@ -19,7 +19,9 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
     m = mi.def
     # (the code of a closed build's check in a session is the check's, never run: an image written while it runs holds
     # none of it, traits §14.1, "the check leaves nothing in the world")
-    if isa(m, Method) && !isa(cache.owner, ClosedCheck)
+    if isa(cache.owner, ClosedCheck)
+        push!((cache.owner::ClosedCheck).codes, ci)
+    elseif isa(m, Method)
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
     end
     ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)

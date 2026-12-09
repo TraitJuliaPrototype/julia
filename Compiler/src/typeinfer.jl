@@ -2541,14 +2541,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
     finally
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
         # after it holds none of it (traits §14.1)
-        if keep === nothing
-            for item in codeinfos
-                if item isa CodeInstance && item.owner === owner
-                    closed_end_code!(item, world)
-                    closed_unlink_code!(item)
-                end
-            end
-        end
+        keep === nothing && closed_drop!(owner, world)
         empty!(CLOSED_OPERATION_INSTANCES)
         closed_used_reset!()
         empty!(CLOSED_CANDIDATE_COUNTS)
@@ -2560,6 +2553,22 @@ end
 # A check's code instance taken out of its instance's cache (the check leaves nothing in the world, traits §14.1), under
 # the method's lock (`jl_mi_cache_remove`)
 closed_unlink_code!(ci::CodeInstance) = ccall(:jl_mi_cache_remove, Cvoid, (Any, Any), get_ci_mi(ci), ci)
+
+"""
+    closed_drop!(owner::ClosedCheck, world)
+
+The code a check made, ended in `world` and taken out of its instances' caches (traits §14.1, "the check leaves nothing
+in the world"): a check made afresh does it at its end; a check kept between calls, where its keeper is done with it.
+"""
+function closed_drop!(owner::ClosedCheck, world::UInt)
+    for ci in owner.codes
+        ci = ci::CodeInstance
+        closed_end_code!(ci, world)
+        closed_unlink_code!(ci)
+    end
+    empty!(owner.codes)
+    return nothing
+end
 
 const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
 

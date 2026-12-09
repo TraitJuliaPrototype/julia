@@ -434,10 +434,13 @@ mutable struct ClosedCheck
     # the members the check assumes at each place, its input, not definitions (traits §14.1): `member => place` pairs,
     # counted as members by use in every round, as a build counts what its code forgets at a place
     assumed::Vector{Any}
+    # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
+    # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
+    codes::Vector{Any}
 end
 ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[]) =
     ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[],
-                hook, assumed)
+                hook, assumed, Any[])
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();
