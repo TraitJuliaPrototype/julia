@@ -3366,7 +3366,8 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
     if !isa(aft, Const) && !isa(aft, PartialOpaque) && (!isType(aftw) || has_free_typevars(aftw))
         # (a closed build infers the call of a function known only by its signature, compiler §7.4,
         # §7.6: it branches over the signature's members)
-        if (!isconcretetype(aftw) || (aftw <: Builtin)) && !(closed_program(interp) && callable_set_type(aftw))
+        # (the compiler's rule, not a program's: the call is inferred as a `Callable`'s call, split or not by its own rule)
+        if (!isconcretetype(aftw) || (aftw <: Builtin)) && !(closed_build(interp) && callable_set_type(aftw))
             add_remark!(interp, sv, "Core._apply_iterate called on a function of a non-concrete type")
             # bail now, since it seems unlikely that abstract_call will be able to do any better after splitting
             # this also ensures we don't call abstract_call_gf_by_type below on an IntrinsicFunction or Builtin
