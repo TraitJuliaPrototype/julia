@@ -519,6 +519,7 @@ static void member_check_leave(void);
 static int member_in_check(void);
 static int member_wait_queue(void);
 static int member_trace(void);
+static int member_code_ended(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
 // whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
 // is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
@@ -660,6 +661,10 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
         jl_atomic_fetch_add(&member_inferring, -1);
         again |= member_wait_queue(); // checks in progress on another thread: looked up again once they end
     }
+    // code that rests on code a failed check ended (compiler §10.4) is ended too before it is looked up again: inferred
+    // while the check ran, it took the ended code's answer, and a cache that still holds it would return it
+    if (again && ci != NULL && member_code_ended(ci))
+        jl_invalidate_code_instance(ci, jl_atomic_load_relaxed(&ci->min_world) - 1);
     JL_GC_POP();
     JL_GC_POP();
     if (again)
@@ -6419,7 +6424,7 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
     // code inferred with a member's check pending or in progress (compiler §10.4): its constant is the answer only
     // once the check has passed; code the check ended meanwhile is dispatched again
     if (__unlikely(member_queue_active()) && member_wait_queue() &&
-        jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age)
+        (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m)))
         return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
     return m->rettype_const;
 }
@@ -6447,7 +6452,7 @@ jl_value_t *jl_fptr_wait_for_compiled(jl_value_t *f, jl_value_t **args, uint32_t
         // the first run of code emitted lazily: code inferred on another thread with a member's check pending or in
         // progress runs only once the check has ended, and code the check ended meanwhile is dispatched again
         // (compiler §10.4)
-        if (member_wait_queue() && jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age)
+        if (member_wait_queue() && (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m)))
             return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
         int64_t last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
         int last_errno = errno;
@@ -7993,6 +7998,26 @@ static int member_may_wait(void)
     jl_ptls_t ptls = ct->ptls;
     return !(ptls->in_finalizer || ptls->in_pure_callback || ptls->locks.len != 0 ||
              (ct->reentrant_timing & 0b1110) != 0 || jl_base_module == NULL);
+}
+
+// Whether code rests on code a failed member check ended in every world (compiler §10.4): an edge to a CodeInstance whose
+// worlds are empty, or the code's own. A task that waited for a check runs no such code: its callers' code, inferred
+// while the check ran, took the ended code's answer (an inlined constant), and the walk over backedges that ends code
+// does not reach a caller whose edges were stored around the failure. It is ended too, and its call dispatched again.
+static int member_code_ended(jl_code_instance_t *ci)
+{
+    if (jl_atomic_load_relaxed(&ci->max_world) < jl_atomic_load_relaxed(&ci->min_world))
+        return 1;
+    jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+    if (edges == NULL)
+        return 0;
+    for (size_t j = 0; j < jl_svec_len(edges); j++) {
+        jl_value_t *e = jl_svecref(edges, j);
+        if (jl_is_code_instance(e) &&
+            jl_atomic_load_relaxed(&((jl_code_instance_t*)e)->max_world) < jl_atomic_load_relaxed(&((jl_code_instance_t*)e)->min_world))
+            return 1;
+    }
+    return 0;
 }
 
 // (FT-6b's diagnosis of C-179: JULIA_MEMBER_TRACE=1 prints each wait's state; removed once the window is found)
