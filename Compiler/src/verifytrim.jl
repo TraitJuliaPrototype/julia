@@ -715,6 +715,43 @@ function verify_attribute_no_methods!(errors::ErrorList, cx::NoMethodContext)
     return errors
 end
 
+# The branch the inliner marks where a member's result is disjoint from the declared one (`Core._declared_disjoint`)
+function verify_is_declared_disjoint(@nospecialize(edge))
+    edge isa CodeInstance && (edge = get_ci_mi(edge))
+    edge isa MethodInstance || return false
+    m = edge.def
+    return m isa Method && m.module === Core && m.name === :_declared_disjoint
+end
+
+# "`write(::U, ::UInt8)` returns UInt64, outside Int64, the declared result of `write(::IO, ::UInt8)::Int64`"
+function verify_declared_disjoint_desc(stmt::Expr, codeinfo::CodeInfo, sptypes::Vector{VarState})
+    rt = widenconst(argextype(stmt.args[3], codeinfo, sptypes))
+    T = argextype(stmt.args[4], codeinfo, sptypes)
+    T = T isa Core.Const ? T.val : widenconst(T)
+    call = argextype(stmt.args[5], codeinfo, sptypes)
+    call = call isa Core.Const ? call.val : nothing
+    form(sig) = sig isa DataType && sig <: Tuple && length(sig.parameters) >= 1 ?
+        Base.string(verify_fname(sig.parameters[1]), "(", Base.join(Any[Base.string("::", p) for p in sig.parameters[2:end]], ", "), ")") :
+        Base.string(sig)
+    decl = ""
+    if call isa DataType && call <: Tuple && length(call.parameters) >= 1
+        F = call.parameters[1]
+        if F isa DataType && isdefined(F.name, :declared)
+            for e in F.name.declared::SimpleVector
+                e = e::SimpleVector
+                if call <: e[1]
+                    decl = Base.string(" of `", form(Base.unwrap_unionall(e[1])), "::", e[2], "`")
+                    break
+                end
+            end
+        end
+    end
+    return Base.string("a member's method returns outside the declared result: `", call === nothing ? "?" : form(call),
+                       "` returns ", rt, ", outside ", T, ", the declared result", isempty(decl) ? " of the operation" : decl,
+                       " (a closed build refuses it: compiler §7.6; the method breaks its declaration: traits §6.8)")
+end
+verify_fname(@nospecialize(F)) = F isa DataType && isdefined(F, :instance) ? Base.string(Base.nameof(F.instance)) : Base.string("(::", F, ")")
+
 function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance, codeinfo::CodeInfo, inspected::IdSet{CodeInstance}, caches::IdDict{MethodInstance,CodeInstance}, parents::ParentMap, errors::ErrorList,
                               policies::IdDict{MethodInstance,UInt8} = IdDict{MethodInstance,UInt8}(),
                               callers::IdDict{CodeInstance,Vector{Any}} = IdDict{CodeInstance,Vector{Any}}())
@@ -728,7 +765,13 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
         error = ""
         warn = false
-        if isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
+        if isexpr(stmt, :invoke) && verify_is_declared_disjoint(stmt.args[1])
+            # a branch at a member by use whose method's result is disjoint from the operation's declared result
+            # (compiler §7.6): refused where the program asks, as its "no method"s are; a plain build reports it
+            asked = interp.closed isa ClosedCheck || !isempty(TRIM_PROGRAM)
+            push!(errors, !asked => CallMissing(codeinst, codeinfo, sptypes, i, verify_declared_disjoint_desc(stmt, codeinfo, sptypes)))
+            continue
+        elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
             error = "unresolved invoke"
             edge = stmt.args[1]
             atype = isexpr(stmt, :invoke) ? threads_deferred_call_type(stmt, codeinfo, sptypes) : nothing

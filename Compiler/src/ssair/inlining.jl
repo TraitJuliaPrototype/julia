@@ -689,7 +689,20 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             case = case::ConstantCase
             val = case.val
         end
-        if !isempty(compact.cfg_transform.result_bbs[bb].preds)
+        if !isempty(compact.cfg_transform.result_bbs[bb].preds) && fallback_rt !== nothing &&
+           closed_build(interp) && trusted & IR_FLAG_TRUSTED_CALLABLE == 0 &&
+           declared_disjoint(widenconst(argextype(val, compact)), fallback_rt)
+            # a closed build's branch at a member by use whose method's result is disjoint from the operation's declared
+            # result (compiler §7.6): known when the program is built, refused by the verifier and named, as a "no method"
+            # is; the branch raises the assertion's `TypeError`
+            mi = declared_disjoint_instance(get_inference_world(interp))
+            ex = mi === nothing ? Expr(:call, GlobalRef(Core, :typeassert), val, fallback_rt) :
+                                  Expr(:invoke, mi, GlobalRef(Core, :_declared_disjoint), val, fallback_rt, mtype)
+            val = insert_node_here!(compact, NewInstruction(ex, Union{}, line))
+            push!(pn.edges, bb)
+            push!(pn.values, val)
+            insert_node_here!(compact, NewInstruction(GotoNode(join_bb), Any, line))
+        elseif !isempty(compact.cfg_transform.result_bbs[bb].preds)
             if fallback_rt !== nothing && !⊑(optimizer_lattice(interp), argextype(val, compact), fallback_rt)
                 # a case whose result is not known to be the declared result asserts it
                 val = insert_node_here!(compact, NewInstruction(
@@ -2020,6 +2033,17 @@ function trusted_result_check(@nospecialize(val), @nospecialize(T), trusted::UIn
         return Expr(:call, GlobalRef(Core, :_callable_result), val, T)
     end
     return Expr(:call, GlobalRef(Core, :typeassert), val, T)
+end
+
+# Whether a branch's result type `T` is disjoint from the declared result `RT` (compiler §7.6): it returns, and never
+# within the declaration
+declared_disjoint(@nospecialize(T), @nospecialize(RT)) = T !== Union{} && !hasintersect(T, RT)
+
+function declared_disjoint_instance(world::UInt)
+    isdefined(Core, :_declared_disjoint) || return nothing
+    match, _ = _findsup(Tuple{typeof(Core._declared_disjoint), Any, Any, Any}, nothing, world)
+    match === nothing && return nothing
+    return specialize_method(match::MethodMatch)
 end
 
 function callable_result_instance(world::UInt)

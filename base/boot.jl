@@ -502,6 +502,10 @@ function _declared_result(@nospecialize(r), @nospecialize(T), @nospecialize(f), 
     end
     throw(TypeError(:declared, ctx, T, r))
 end
+# a closed build's branch at a member by use whose method's result is disjoint from the operation's declared result
+# (compiler §7.6): the build's verifier refuses it, naming `call` (the branch's call types) and the declaration; where the
+# build only reports, the branch raises the `TypeError` the assertion would. It makes no call, so a trimmed program keeps it
+_declared_disjoint(@nospecialize(r), @nospecialize(T), @nospecialize(call)) = throw(TypeError(:declared, "", T, r))
 struct UndefKeywordError <: Exception
     var::Symbol
 end
