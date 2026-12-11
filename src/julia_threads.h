@@ -299,6 +299,10 @@ typedef struct _jl_task_t {
     // matching, a declaration); 0 for the task's world age. Saved and restored by exception
     // handlers as world_age is (compiler §4.11)
     size_t membership_world;
+    // the MethodInstance whose generated function's expansion this task runs, or NULL: the code that rests on a member
+    // noted at dispatch where the task holds a runtime lock (compiler §10.4). Set and restored by the expansion, which
+    // roots it; read only during it
+    struct _jl_method_instance_t *member_expansion;
 } jl_task_t;
 
 JL_DLLEXPORT void *jl_get_ptls_states(void);

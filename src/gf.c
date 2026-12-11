@@ -7655,6 +7655,9 @@ jl_array_t *jl_member_pending JL_GLOBALLY_ROOTED = NULL;
 // (member type, set, MethodInstance) of the code inferred with a failed check's use left to dispatch:
 // compiled again once the check passes
 jl_array_t *jl_member_failed_users JL_GLOBALLY_ROOTED = NULL;
+// (member type, set, exception) of each failed check: the failure dispatch raises where the task holds a runtime lock and
+// the hook does not run (member_hook_at_method). Read only where the state is a failure
+jl_array_t *jl_member_failures JL_GLOBALLY_ROOTED = NULL;
 jl_mutex_t jl_member_state_lock;
 
 static jl_value_t *member_state_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOINT
@@ -7698,6 +7701,42 @@ static void member_state_set(jl_value_t *T, jl_value_t *X, jl_value_t *state)
     JL_LOCK(&jl_member_state_lock);
     member_state_put(T, X, state);
     JL_UNLOCK(&jl_member_state_lock);
+}
+
+// a failed check's exception, kept with its state (above); with the lock held
+static void member_failure_put(jl_value_t *T, jl_value_t *X, jl_value_t *exc)
+{
+    if (jl_member_failures == NULL)
+        jl_member_failures = jl_alloc_vec_any(0);
+    jl_array_t *l = jl_member_failures;
+    for (size_t i = 0; i + 2 < jl_array_nrows(l); i += 3) {
+        if (jl_array_ptr_ref(l, i) == T && jl_array_ptr_ref(l, i + 1) == X) {
+            jl_array_ptr_set(l, i + 2, exc);
+            return;
+        }
+    }
+    jl_array_ptr_1d_push(l, T);
+    jl_array_ptr_1d_push(l, X);
+    jl_array_ptr_1d_push(l, exc);
+}
+static jl_value_t *member_failure_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOINT
+{
+    jl_array_t *l = jl_member_failures;
+    for (size_t i = 0; l != NULL && i + 2 < jl_array_nrows(l); i += 3)
+        if (jl_array_ptr_ref(l, i) == T && jl_array_ptr_ref(l, i + 1) == X)
+            return jl_array_ptr_ref(l, i + 2);
+    return NULL;
+}
+// a check's failure: its state and its exception
+static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc)
+{
+    JL_GC_PUSH1(&exc);
+    JL_LOCK(&jl_member_state_lock);
+    member_state_put(T, X, jl_false);
+    if (exc != NULL)
+        member_failure_put(T, X, exc);
+    JL_UNLOCK(&jl_member_state_lock);
+    JL_GC_POP();
 }
 
 // with the lock held
@@ -7956,11 +7995,12 @@ static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
 // failure is kept; the code that noted the pair is invalidated, and its next inference leaves the
 // use to dispatch. A pair whose check is in progress waits for it. Returns the number of uses that
 // failed.
-// The member hook's call `hook(T, X)` (args[0..2]), run as inference runs (jl_type_infer): outside a pure callback's
-// restriction on reflection, in the latest world the caller set. A check inside a generated function's expansion is
-// asked as anywhere else; its answer is kept per (member type, set), independent of the generator's world. Returns 0
-// where the hook raised; with `rethrow`, it raises again once the restriction is back.
-static int member_hook_apply_(jl_value_t **args, int rethrow)
+// The member hook's call `hook(T, X)` (args[0..2]). It runs only where the task holds no runtime lock (compiler §10.4;
+// member_hook_at_method, jl_member_queue_drain), outside a pure callback's restriction on reflection, in the latest
+// world the caller set: a check inside a generated function's expansion that no lock encloses is asked as anywhere else;
+// its answer is kept per (member type, set), independent of the generator's world. Returns 0 where the hook raised, with
+// its exception in `*exc`; with `rethrow`, it raises again once the restriction is back.
+static int member_hook_apply_(jl_value_t **args, int rethrow, jl_value_t **exc)
 {
     int last_pure = jl_current_task->ptls->in_pure_callback;
     jl_current_task->ptls->in_pure_callback = 0;
@@ -7972,27 +8012,25 @@ static int member_hook_apply_(jl_value_t **args, int rethrow)
         jl_current_task->ptls->in_pure_callback = last_pure;
         if (rethrow)
             jl_rethrow();
+        if (exc != NULL)
+            *exc = jl_current_exception(jl_current_task);
         ok = 0;
     }
     if (ok)
         jl_current_task->ptls->in_pure_callback = last_pure;
     return ok;
 }
-static int member_hook_apply(jl_value_t **args)
-{
-    return member_hook_apply_(args, 0);
-}
 
 JL_DLLEXPORT int jl_member_queue_drain(void)
 {
     if (jl_member_pending == NULL || jl_array_nrows(jl_member_pending) == 0)
         return 0;
-    // the hook runs Julia code: not in a finalizer, where the queue keeps its notes for the next drain (compiler §10.4).
-    // Inside a generated function's expansion (a pure callback) it runs as inference runs there, outside the callback's
-    // restriction on reflection (member_hook_apply): a check does not fail for where it ran, and the generator's code is
-    // checked before it runs.
+    // the hook runs Julia code: not in a finalizer, and not where the task holds a runtime lock (inside inference: a
+    // generated function's expansion, a constant's evaluation), where the queue keeps its notes for the next drain, the
+    // outermost inference's after its lock (compiler §10.4). Elsewhere, inside a generated function's expansion too, it
+    // runs outside a pure callback's restriction on reflection (member_hook_apply_): a check does not fail for where it ran.
     jl_ptls_t ptls = jl_current_task->ptls;
-    if (ptls->in_finalizer)
+    if (ptls->in_finalizer || ptls->locks.len != 0)
         return 0;
     jl_array_t *list = NULL;
     JL_LOCK(&jl_member_state_lock);
@@ -8002,7 +8040,7 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
     if (list == NULL)
         return 0;
     jl_value_t **roots;
-    JL_GC_PUSHARGS(roots, 5);
+    JL_GC_PUSHARGS(roots, 6);
     roots[0] = (jl_value_t*)list;
     int nfail = 0, ran = 0;
     jl_task_t *ct = jl_current_task;
@@ -8031,12 +8069,16 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
         int ok = 1;
         member_check_enter();
-        ok = member_hook_apply(&roots[1]);
+        roots[5] = NULL;
+        ok = member_hook_apply_(&roots[1], 0, &roots[5]);
         ct->world_age = last_age;
         ran = 1;
         // the check ends only once its answer and the code it ends are in place (compiler §10.4): a task waiting for it
         // wakes when it leaves, and would otherwise run code the failure is about to end
-        member_state_set(T, X, ok ? jl_true : jl_false);
+        if (ok)
+            member_state_set(T, X, jl_true);
+        else
+            member_state_fail(T, X, roots[5]);
         if (!ok) {
             member_hook_uncache_member(T); // the entries the check's own matching made
             member_failed_user(T, X, roots[4]);
@@ -8223,6 +8265,28 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
             roots[2] = a;
             roots[3] = ((jl_datatype_t*)p)->name->wrapper;
             jl_task_t *ct = jl_current_task;
+            if (ct->ptls->locks.len != 0) {
+                // the task holds a runtime lock (inside inference: a generated function's expansion, a constant's
+                // evaluation): the hook does not run here (compiler §10.4). Dispatch treats the member as inference does: a
+                // kept answer is read, a failure raised; a member with no answer is noted for the queue with the code that
+                // rests on it, the instance whose expansion runs (none for a constant: the frame that evaluates it noted
+                // the use). The outermost inference drains the queue outside its lock, before the code runs.
+                jl_value_t *st, *exc = NULL;
+                JL_LOCK(&jl_member_state_lock);
+                st = member_state_get(roots[2], roots[3]);
+                if (st == jl_false)
+                    exc = member_failure_get(roots[2], roots[3]);
+                else if (st != jl_true)
+                    member_triple_push(&jl_member_pending, roots[2], roots[3],
+                                       ct->member_expansion ? (jl_value_t*)ct->member_expansion : jl_nothing);
+                JL_UNLOCK(&jl_member_state_lock);
+                if (st == jl_false) {
+                    if (exc != NULL)
+                        jl_throw(exc);
+                    jl_error("a member's check failed");
+                }
+                continue;
+            }
             size_t last_age = ct->world_age;
             ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
             // the check's state (above): a member that passed is asked again and stays; a check
@@ -8234,11 +8298,11 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
             JL_UNLOCK(&jl_member_state_lock);
             member_check_enter();
             JL_TRY {
-                member_hook_apply_(&roots[1], 1);
+                member_hook_apply_(&roots[1], 1, NULL);
             }
             JL_CATCH {
                 if (st != jl_nothing)
-                    member_state_set(roots[2], roots[3], jl_false);
+                    member_state_fail(roots[2], roots[3], jl_current_exception(ct));
                 member_hook_uncache(tt);
                 member_hook_uncache_member(roots[2]);
                 member_check_leave(); // (once the failure is in place: see jl_member_queue_drain)

@@ -790,9 +790,11 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi, size_t
     int last_lineno = jl_atomic_load_relaxed(&jl_lineno);
     int last_in = ct->ptls->in_pure_callback;
     size_t last_age = ct->world_age;
+    jl_method_instance_t *last_expansion = ct->member_expansion;
 
     JL_TRY {
         ct->ptls->in_pure_callback = 1;
+        ct->member_expansion = mi; // the code that rests on a member noted under a runtime lock (gf.c, compiler §10.4)
         ct->world_age = jl_atomic_load_relaxed(&def->primary_world);
         if (ct->world_age > jl_atomic_load_acquire(&jl_world_counter))
             jl_error("The generator method cannot run until it is added to a method table.");
@@ -887,11 +889,13 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi, size_t
         }
 
         ct->ptls->in_pure_callback = last_in;
+        ct->member_expansion = last_expansion;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
     }
     JL_CATCH {
         ct->ptls->in_pure_callback = last_in;
+        ct->member_expansion = last_expansion;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         jl_rethrow();
     }

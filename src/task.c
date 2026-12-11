@@ -681,6 +681,10 @@ JL_DLLEXPORT void jl_switch(void) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER
         jl_error("task switch not allowed from inside gc finalizer");
     if (ptls->in_pure_callback)
         jl_error("task switch not allowed from inside staged nor pure functions");
+    // a runtime lock's frame is on the thread's list, and its waiters spin: a task holding one never switches
+    // (compiler §10.4; ctx_switch asserts it, which a release build does not check)
+    if (__unlikely(ptls->locks.len != 0))
+        jl_error("task switch not allowed while the runtime holds a lock");
     if (!jl_set_task_tid(t, jl_atomic_load_relaxed(&ct->tid))) // manually yielding to a task
         jl_error("cannot switch to task running on another thread");
 
@@ -1158,6 +1162,7 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
     t->ptls = NULL;
     t->world_age = ct->world_age;
     t->membership_world = 0;
+    t->member_expansion = NULL;
     t->reentrant_timing = 0;
     t->metrics_enabled = jl_atomic_load_relaxed(&jl_task_metrics_enabled) != 0;
     jl_atomic_store_relaxed(&t->first_enqueued_at, 0);
