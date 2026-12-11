@@ -520,6 +520,7 @@ static int member_in_check(void);
 static int member_wait_queue(void);
 static int member_code_ended(jl_code_instance_t *ci);
 static void member_end_resting_code(jl_code_instance_t *ci);
+static void member_ended_at_fill(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
 // whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
 // is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
@@ -885,6 +886,7 @@ JL_DLLEXPORT void jl_update_codeinst(
     jl_gc_wb(codeinst, inferred);
     jl_atomic_store_relaxed(&codeinst->min_world, min_world); // XXX: these should be unchanged?
     jl_atomic_store_relaxed(&codeinst->max_world, max_world); // since the edges shouldn't change after jl_fill_codeinst
+    member_ended_at_fill(codeinst);
 }
 
 JL_DLLEXPORT void jl_fill_codeinst(
@@ -923,6 +925,7 @@ JL_DLLEXPORT void jl_fill_codeinst(
     jl_atomic_store_release(&codeinst->inferred, jl_nothing);
     jl_atomic_store_release(&codeinst->min_world, min_world);
     jl_atomic_store_release(&codeinst->max_world, max_world);
+    member_ended_at_fill(codeinst);
 }
 
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit(jl_method_instance_t *mi, jl_value_t *owner)
@@ -7867,12 +7870,37 @@ static void member_invalidate_user(jl_value_t *user)
 
 // Code that rests on code a member's failed check ended (compiler §10.4) is ended in every world, with its callers,
 // under world_counter_lock: a task that waited for the check then finds no code to run and compiles the call again.
+// The ending is kept on the code (`JL_CI_FLAGS_MEMBER_ENDED`): code another task has not filled yet (its worlds still
+// the placeholder's) is ended when it is filled, and code ended between its fill and its update stays ended.
 static void member_end_resting_code(jl_code_instance_t *ci)
 {
     JL_LOCK(&world_counter_lock);
+    // (ordered with the fill, member_ended_at_fill: the mark is set before the worlds are read)
+    jl_atomic_store(&member_ended_any, 1);
+    jl_atomic_fetch_or(&ci->flags, JL_CI_FLAGS_MEMBER_ENDED);
+    jl_fence();
     size_t mn = jl_atomic_load_relaxed(&ci->min_world);
     if (jl_atomic_load_relaxed(&ci->max_world) >= mn)
         invalidate_code_instance(ci, mn - 1, 1);
+    JL_UNLOCK(&world_counter_lock);
+}
+
+// At a CodeInstance's fill and update, once its worlds are stored: code a member's failed check ended stays ended in
+// every world (compiler §10.4). An ending applied before the fill finds the placeholder's worlds and marks the code; the
+// fill reads the mark. Each side writes before it reads, with a fence between, so one of them sees the other: either
+// the ending sees the filled worlds and ends them, or the fill sees the mark. Code pays one load until a failure has
+// ended code.
+static void member_ended_at_fill(jl_code_instance_t *ci)
+{
+    jl_fence();
+    if (!jl_atomic_load(&member_ended_any))
+        return;
+    JL_LOCK(&world_counter_lock);
+    if (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_MEMBER_ENDED) {
+        size_t mn = jl_atomic_load_relaxed(&ci->min_world);
+        if (jl_atomic_load_relaxed(&ci->max_world) >= mn)
+            jl_atomic_store_release(&ci->max_world, mn - 1);
+    }
     JL_UNLOCK(&world_counter_lock);
 }
 
@@ -7928,15 +7956,43 @@ static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
 // failure is kept; the code that noted the pair is invalidated, and its next inference leaves the
 // use to dispatch. A pair whose check is in progress waits for it. Returns the number of uses that
 // failed.
+// The member hook's call `hook(T, X)` (args[0..2]), run as inference runs (jl_type_infer): outside a pure callback's
+// restriction on reflection, in the latest world the caller set. A check inside a generated function's expansion is
+// asked as anywhere else; its answer is kept per (member type, set), independent of the generator's world. Returns 0
+// where the hook raised; with `rethrow`, it raises again once the restriction is back.
+static int member_hook_apply_(jl_value_t **args, int rethrow)
+{
+    int last_pure = jl_current_task->ptls->in_pure_callback;
+    jl_current_task->ptls->in_pure_callback = 0;
+    int ok = 1;
+    JL_TRY {
+        jl_apply(args, 3);
+    }
+    JL_CATCH {
+        jl_current_task->ptls->in_pure_callback = last_pure;
+        if (rethrow)
+            jl_rethrow();
+        ok = 0;
+    }
+    if (ok)
+        jl_current_task->ptls->in_pure_callback = last_pure;
+    return ok;
+}
+static int member_hook_apply(jl_value_t **args)
+{
+    return member_hook_apply_(args, 0);
+}
+
 JL_DLLEXPORT int jl_member_queue_drain(void)
 {
     if (jl_member_pending == NULL || jl_array_nrows(jl_member_pending) == 0)
         return 0;
-    // the hook runs Julia code: not inside a generated function's expansion (a pure callback, where reflection is
-    // refused and a check would fail for that alone) nor in a finalizer. The queue keeps its notes for the next drain
-    // (compiler §10.4), as a wait is not taken there either (member_may_wait).
+    // the hook runs Julia code: not in a finalizer, where the queue keeps its notes for the next drain (compiler §10.4).
+    // Inside a generated function's expansion (a pure callback) it runs as inference runs there, outside the callback's
+    // restriction on reflection (member_hook_apply): a check does not fail for where it ran, and the generator's code is
+    // checked before it runs.
     jl_ptls_t ptls = jl_current_task->ptls;
-    if (ptls->in_pure_callback || ptls->in_finalizer)
+    if (ptls->in_finalizer)
         return 0;
     jl_array_t *list = NULL;
     JL_LOCK(&jl_member_state_lock);
@@ -7975,12 +8031,7 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
         ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
         int ok = 1;
         member_check_enter();
-        JL_TRY {
-            jl_apply(&roots[1], 3);
-        }
-        JL_CATCH {
-            ok = 0;
-        }
+        ok = member_hook_apply(&roots[1]);
         ct->world_age = last_age;
         ran = 1;
         // the check ends only once its answer and the code it ends are in place (compiler §10.4): a task waiting for it
@@ -8183,7 +8234,7 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
             JL_UNLOCK(&jl_member_state_lock);
             member_check_enter();
             JL_TRY {
-                jl_apply(&roots[1], 3);
+                member_hook_apply_(&roots[1], 1);
             }
             JL_CATCH {
                 if (st != jl_nothing)
