@@ -520,6 +520,8 @@ static int member_in_check(void);
 static int member_wait_queue(void);
 static int member_code_ended(jl_code_instance_t *ci);
 static void member_end_resting_code(jl_code_instance_t *ci);
+static int mtr(void);
+static void mtr_ci(const char *what, jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
 // whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
 // is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
