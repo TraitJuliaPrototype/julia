@@ -8272,17 +8272,22 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
                 // rests on it, the instance whose expansion runs (none for a constant: the frame that evaluates it noted
                 // the use). The outermost inference drains the queue outside its lock, before the code runs.
                 jl_value_t *st, *exc = NULL;
+                // the expansion's MethodInstance is rooted by the expansion's caller (jl_code_for_staged)
+                jl_value_t *user = ct->member_expansion ? (jl_value_t*)ct->member_expansion : jl_nothing;
+                JL_GC_PROMISE_ROOTED(user);
                 JL_LOCK(&jl_member_state_lock);
                 st = member_state_get(roots[2], roots[3]);
                 if (st == jl_false)
                     exc = member_failure_get(roots[2], roots[3]);
                 else if (st != jl_true)
-                    member_triple_push(&jl_member_pending, roots[2], roots[3],
-                                       ct->member_expansion ? (jl_value_t*)ct->member_expansion : jl_nothing);
+                    member_triple_push(&jl_member_pending, roots[2], roots[3], user);
                 JL_UNLOCK(&jl_member_state_lock);
                 if (st == jl_false) {
-                    if (exc != NULL)
+                    if (exc != NULL) {
+                        // held by jl_member_failures, which is rooted; nothing allocates between its read and the throw
+                        JL_GC_PROMISE_ROOTED(exc);
                         jl_throw(exc);
+                    }
                     jl_error("a member's check failed");
                 }
                 continue;
