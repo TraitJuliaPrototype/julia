@@ -7871,6 +7871,12 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
 {
     if (jl_member_pending == NULL || jl_array_nrows(jl_member_pending) == 0)
         return 0;
+    // the hook runs Julia code: not inside a generated function's expansion (a pure callback, where reflection is
+    // refused and a check would fail for that alone) nor in a finalizer. The queue keeps its notes for the next drain
+    // (compiler §10.4), as a wait is not taken there either (member_may_wait).
+    jl_ptls_t ptls = jl_current_task->ptls;
+    if (ptls->in_pure_callback || ptls->in_finalizer)
+        return 0;
     jl_array_t *list = NULL;
     JL_LOCK(&jl_member_state_lock);
     list = jl_member_pending;
