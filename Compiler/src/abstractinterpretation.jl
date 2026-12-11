@@ -84,9 +84,17 @@ function member_check_failed(sv::InferenceState, applicable::Vector{MethodMatchT
     end
     return failed
 end
-# The code that rests on a member's use (compiler §10.4): the frame's CodeInstance, cached or not, which a failed check
-# ends with its callers; the MethodInstance where the frame has none
-member_use_user(sv::InferenceState) = isdefined(sv.result, :ci) ? sv.result.ci : sv.linfo
+# The code that rests on a member's use (compiler §10.4), which a failed check ends with its callers: the CodeInstance
+# of the frame, cached or not, or of the nearest enclosing frame that has one (a frame cached locally, as constant
+# propagation's, has none: its result lives in the code of the frame that called it); the MethodInstance where none has
+function member_use_user(sv::InferenceState)
+    f = sv
+    while f !== nothing
+        f isa InferenceState && isdefined(f.result, :ci) && return f.result.ci
+        f = frame_parent(f)
+    end
+    return sv.linfo
+end
 
 any_ambig(result::MethodLookupResult) = result.ambig
 any_ambig(info::MethodMatchInfo) = any_ambig(info.results)
