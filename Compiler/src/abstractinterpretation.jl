@@ -149,7 +149,8 @@ end
 # their intersection. No method at the set is read. The same at a closed abstract type with a contract,
 # whose operations are its methods at the type, each with its declared result. `nothing` where no
 # argument is typed by a set or such a type, or no entry applies.
-function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector{Any}, @nospecialize(atype))
+function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector{Any}, @nospecialize(atype),
+                                   sv::AbsIntState)
     tt = unwrap_unionall(atype)
     tt isa DataType || return nothing
     length(tt.parameters) >= 2 || return nothing
@@ -203,6 +204,32 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
         m.primary_world <= world || continue
         atype <: m.sig || continue
         r = declared_result_at(m.sig, m.declared_result, atype)
+        rt = rt === nothing ? r : typeintersect(rt, r)
+    end
+    # (a closed type's contract promises plain code no result, traits §3.4: its members are no check's. Where
+    # declarations are read, fully typed code and the package check, and in a closed build, which forgets the
+    # branches' results at the operation's result, the function's own declaration at the call's types bounds it,
+    # compiler §7.5)
+    if rt !== nothing && (closed_build(interp) || frame_in_fully_typed_mode(sv))
+        d = declared_function_result(ft, atype)
+        d === nothing || (rt = typeintersect(rt, d))
+    end
+    return rt
+end
+
+# The declared result of the function of type `ft` at the call's types `atype` (traits §6.5, §10.4): the intersection
+# of the declared results of the entries the call falls under, read from the function type's TypeName; `nothing`
+# where it has none or none applies. (An operation of a contract is called without keywords.)
+function declared_function_result(@nospecialize(ft), @nospecialize(atype))
+    ft isa DataType || return nothing
+    tn = ft.name
+    isdefined(tn, :declared) || return nothing
+    rt = nothing
+    for e in tn.declared::SimpleVector
+        e = e::SimpleVector
+        sig = e[1]
+        atype <: sig || continue
+        r = declared_result_at(sig, e[2], atype)
         rt = rt === nothing ? r : typeintersect(rt, r)
     end
     return rt
@@ -1526,7 +1553,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # an operation of a set at a receiver typed by the set (compiler §7.1, §7.2)
     # (not at a split's own branches: the union of its candidates holds the box `Dynamic{X}`, a type
     # with a set in it, and is the split already)
-    drt = operation ? declared_operation_result(interp, argtypes, atype) : nothing
+    drt = operation ? declared_operation_result(interp, argtypes, atype, sv) : nothing
     if drt !== nothing
         closed_process(interp) && note_closed_operation!(sv)
         # (trusted, compiler §7.1, §7.4: a member's own instance is not checked against the declared result
