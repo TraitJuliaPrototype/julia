@@ -101,3 +101,203 @@ _declare_base(ndims,       (Any,),             Int,     (), @__LINE__)
 _declare_base(eltype,      (Any,),             Type,    (), @__LINE__)
 _declare_base(displaysize, (IO,),              Tuple{Int, Int}, (), @__LINE__)
 _declare_base(displaysize, (),                 Tuple{Int, Int}, (), @__LINE__)
+
+# `IO`'s operations (compiler §7.5; traits §10.4), each at the result Base's streams return: an `Int` from `write` of a
+# byte, a `UInt8` from `read` of one; `unsafe_write` counts in an `Int` or, at Core's streams and `Filesystem.File`, in
+# a `UInt`; `unsafe_read` returns `nothing`. The same results are the contract's (`iotrait.jl`), which a call at a
+# receiver typed `IO` splits by.
+_declare_base(write,        (IO, UInt8),               Int,               (), @__LINE__)
+_declare_base(read,         (IO, Type{UInt8}),         UInt8,             (), @__LINE__)
+_declare_base(unsafe_write, (IO, Ptr{UInt8}, UInt),    Union{Int, UInt},  (), @__LINE__)
+_declare_base(unsafe_read,  (IO, Ptr{UInt8}, UInt),    Nothing,           (), @__LINE__)
+
+# --- Base's traits: `IntegerLike` and `HasTLength{L}` (traits §10.1, §10.4; lowering §2, §10) ----------------------
+# Their operations are Base's functions over Base's types, and only `length`'s owner declares `length`'s signature: so
+# they are Base's, declared here with what `@trait` makes for a library's trait (lowering §2): the open set, its
+# operations for the compiler, its contract as data for the library's checks, the kept forms' memberships and
+# forwarding methods, the kept forms' methods of an equation's function, and Base's types' memberships. Their methods
+# exist before any code is compiled against the method table, so no load adds a method of Base's functions at them.
+
+"""
+    lengthtype(T::Type) -> Type
+
+The type of `length(x)` for a member `x` of type `T` of [`HasTLength`](@ref): `Int` unless the member's owner defines
+it (a collection whose length is a `BigInt` by its own interface defines `BigInt`).
+"""
+lengthtype(::Type) = Int
+
+# An equation's function at the kept forms (lowering §2): `_equation_value(f, X)` is the value at the trait instance `X`
+# of the parameter an equation `P = f(Self)` of `X` or of a supertrait defines, or `NoEquation()`. Each trait adds its
+# method at its exact instances, `Type{X{P…}}`; an intersection asks its components in order. Every step is a call at
+# constant types, so the value folds where the code is compiled.
+"what `_equation_value` answers where no equation of the trait instance or a supertrait names the function"
+struct NoEquation end
+# every trait adds its method of `_equation_value` at its own instances (lowering §2), in its own module, which may
+# declare `no_pirates`: the protocol is public, as any function other modules extend
+public _equation_value, NoEquation
+_equation_value(f::F, ::Type{X}) where {F, X} =
+    X isa DataType && X.name === _ALL_TYPENAME ? _equation_value_first(f, X.parameters[1]) : NoEquation()
+const _ALL_TYPENAME = unwrap_unionall(Core.All).name
+_equation_value_first(f::F, ::Type{Tuple{}}) where {F} = NoEquation()
+function _equation_value_first(f::F, ::Type{C}) where {F, C <: Tuple}
+    v = _equation_value(f, fieldtype(C, 1))
+    return v isa NoEquation ? _equation_value_first(f, tuple_type_tail(C)) : v
+end
+
+# the open sets, as `@trait` makes them (compiler §4.1)
+Core.declare_global(Base, :IntegerLike, false)
+Core.declare_global(Base, :HasTLength, false)
+Core.@latestworld
+let t = Core._abstracttype(Base, :IntegerLike, Core.svec())
+    ccall(:jl_set_open_set, Cvoid, (Any,), t)
+    Core._setsuper!(t, Any)
+    Core._typebody!(false, t)
+    Core.declare_const(Base, :IntegerLike, t)
+end
+let L = TypeVar(:L)
+    t = Core._abstracttype(Base, :HasTLength, Core.svec(L))
+    ccall(:jl_set_open_set, Cvoid, (Any,), t)
+    Core._setsuper!(t, Any)
+    Core._typebody!(false, t)
+    Core.declare_const(Base, :HasTLength, t)
+end
+public IntegerLike, HasTLength, lengthtype
+Core.@latestworld
+
+"""
+    IntegerLike
+
+An integer type's values (traits §10.1): arithmetic closed over the type (`n + m`, `n - m`, `n * m` with `m` of the
+same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a value known as `IntegerLike`
+only), comparison (`isless`, which `n < m` calls, and `<=`), `one(n)`, `zero(n)`, conversion from and to `Int`
+(`oftype(n, 3)`, `Int(n)`; each may raise `InexactError`). Base's members: `Signed` and `Unsigned` (`Bool` is neither:
+`true + true` is an `Int`). A set of Base's, exported by the library's BaseTraits.
+"""
+IntegerLike
+
+"""
+    HasTLength{L}
+
+A finite number of items, of the length type `L = lengthtype(Self)`: `length(c)::L`, expected in constant time
+(traits §10.1). The member fixes `L`: code compiled for a member knows it exactly (`Int` for an `Array`). Base's
+members at `HasTLength{Int}`: `AbstractArray`, `AbstractDict`, `AbstractSet`. A range of a wide integer type has its
+element type as length: it is a member through `AbstractArray`, and its check fails at first use. A set of Base's,
+exported by the library's BaseTraits.
+"""
+HasTLength
+
+# The operations for the compiler (compiler §4.1): `(f, sig, rt, default)`, the declared signature and result, `Self` the
+# trait at its parameters; a result that is `Self` is the trait
+let I = IntegerLike, ops = Any[]
+    for f in (+, -, *)
+        push!(ops, Core.svec(f, Tuple{typeof(f), I, I}, I, nothing))
+        push!(ops, Core.svec(f, Tuple{typeof(f), I, Int}, I, nothing))
+    end
+    push!(ops, Core.svec(isless, Tuple{typeof(isless), I, I}, Bool, nothing))
+    push!(ops, Core.svec(<=, Tuple{typeof(<=), I, I}, Bool, nothing))
+    push!(ops, Core.svec(one, Tuple{typeof(one), I}, I, nothing))
+    push!(ops, Core.svec(zero, Tuple{typeof(zero), I}, I, nothing))
+    push!(ops, Core.svec(oftype, Tuple{typeof(oftype), I, Int}, I, nothing))
+    push!(ops, Core.svec(Int, Tuple{typeof(Int), I}, Int, nothing))
+    ccall(:jl_set_contract_operations, Cvoid, (Any, Any), I, Core.svec(ops...))
+end
+let L = TypeVar(:L)
+    ccall(:jl_set_contract_operations, Cvoid, (Any, Any), HasTLength,
+          Core.svec(Core.svec(length, UnionAll(L, Tuple{typeof(length), HasTLength{L}}), L, nothing)))
+end
+
+# The contracts as data, for the library's checks (traits §5.10): `svec(:trait_contract, mod, params, bounds, inputs,
+# supers, ops, fields, equations, attribute, concrete)`, each operation `svec(name, f, args, vararg, receiver, result,
+# wherevars, hasdefault)` with its arguments as `svec(name, type)`, the types as written, evaluated in Base
+let a = Core.svec(:a, :IntegerLike), bs = Core.svec(:b, :Self), bi = Core.svec(:b, :Int)
+    op(name, f, args, result) = Core.svec(name, f, Core.svec(args...), false, 1, result, Core.svec(), false)
+    ops = Core.svec(op(:+, +, (a, bs), :Self), op(:-, -, (a, bs), :Self), op(:*, *, (a, bs), :Self),
+                    op(:+, +, (a, bi), :IntegerLike), op(:-, -, (a, bi), :IntegerLike), op(:*, *, (a, bi), :IntegerLike),
+                    op(:isless, isless, (a, bs), :Bool), op(:<=, <=, (a, bs), :Bool),
+                    op(:one, one, (a,), :Self), op(:zero, zero, (a,), :Self),
+                    op(:oftype, oftype, (a, Core.svec(:n, :Int)), :Self), op(:Int, Int, (a,), :Int))
+    ccall(:jl_set_contract, Cvoid, (Any, Any), IntegerLike,
+          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(), ops, Core.svec(),
+                    Core.svec(), :none, Core.svec()))
+    ccall(:jl_set_contract, Cvoid, (Any, Any), HasTLength,
+          Core.svec(:trait_contract, Base, Core.svec(:L), Core.svec(nothing), Core.svec(), Core.svec(),
+                    Core.svec(op(:length, length, (Core.svec(:c, :HasTLength),), :L)), Core.svec(),
+                    Core.svec(Core.svec(:L, :(lengthtype(Self)))), :none, Core.svec()))
+end
+
+# the kept forms' memberships (lowering §2): `Dynamic{Z}` and `Compiled{Z}` where `Z <: X{P…}`, forwarding by `object`
+let Z = TypeVar(:Z, IntegerLike)
+    for K in (Core.Dynamic, Core.Compiled)
+        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(Z, K{Z}), IntegerLike, Base, :object, :field)
+    end
+end
+let L = TypeVar(:L)
+    Z = TypeVar(:Z, HasTLength{L})
+    for K in (Core.Dynamic, Core.Compiled)
+        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(L, UnionAll(Z, K{Z})), HasTLength{L},
+              Base, :object, :field)
+    end
+end
+Core.@latestworld
+
+# The kept forms' forwarding methods (lowering §2): each operation at its declared signature, `Self` the kept form at
+# the receiver and the trait at every further argument, the operation called on the object. Marked so that Julia makes
+# no forwarder for them and the library reads them as the contract's own.
+for K in (Core.Dynamic, Core.Compiled)
+    for f in (+, -, *, isless, <=)
+        @eval function (::typeof($f))(a::$K{<:IntegerLike}, b::IntegerLike)
+            $(Expr(:meta, :no_forwarder))
+            $(Expr(:meta, :kept_forwarding))
+            $f(getfield(a, :object), b)
+        end
+    end
+    for f in (+, -, *, oftype)
+        @eval function (::typeof($f))(a::$K{<:IntegerLike}, b::Int)
+            $(Expr(:meta, :no_forwarder))
+            $(Expr(:meta, :kept_forwarding))
+            $f(getfield(a, :object), b)
+        end
+    end
+    for f in (one, zero)
+        @eval function (::typeof($f))(a::$K{<:IntegerLike})
+            $(Expr(:meta, :no_forwarder))
+            $(Expr(:meta, :kept_forwarding))
+            $f(getfield(a, :object))
+        end
+    end
+    @eval function (::Type{Int})(a::$K{<:IntegerLike})
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        Int(getfield(a, :object))
+    end
+    @eval function length(c::$K{<:HasTLength})
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        length(getfield(c, :object))
+    end
+end
+
+# The kept forms' methods of the equation's function (lowering §2): at a box's type, the parameter's value at its
+# trait instance, else `lengthtype`'s own answer; at a wrapper's, the object's own answer; at the values the same
+@eval function _equation_value(f::F, ::Type{HasTLength{L}}) where {F, L}
+    $(Expr(:meta, :no_forwarder))
+    f === lengthtype && return L
+    return NoEquation()
+end
+@eval function lengthtype(T::Type{Core.Dynamic{Z}}) where {Z}
+    $(Expr(:meta, :no_forwarder))
+    v = _equation_value(lengthtype, Z)
+    return v isa NoEquation ? invoke(lengthtype, Tuple{Type}, T) : v
+end
+lengthtype(::Type{Core.Compiled{W}}) where {W} = lengthtype(W)
+lengthtype(x::Core.Dynamic) = lengthtype(typeof(x))
+lengthtype(x::Core.Compiled) = lengthtype(getfield(x, :object))
+
+# Base's types' memberships (traits §10.1): by Base's abstract types
+for T in (Signed, Unsigned)
+    ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, IntegerLike, Base, nothing, :self)
+end
+for T in (AbstractArray, AbstractDict, AbstractSet)
+    ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, HasTLength{Int}, Base, nothing, :self)
+end
+Core.@latestworld

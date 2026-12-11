@@ -365,7 +365,7 @@ Base.write(io::IO, c::AnnotatedChar) =
     ansi_write_(write, io, c)::Int
 
 function Base.write(io::IO, aio::AnnotatedIOBuffer)
-    if get(io, :color, false) == true
+    if io_color(io)
         # This does introduce an overhead that technically
         # could be avoided, but I'm not sure that it's currently
         # worth the effort to implement an efficient version of

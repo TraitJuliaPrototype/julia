@@ -698,7 +698,7 @@ function closed_reaching_places(@nospecialize(p))
     R = IdSet{Any}()
     work = Any[]
     for Q in CLOSED_SET_PLACES
-        if Q <: p
+        if Q <: p && !closed_inputs_differ(Q, p)
             push!(R, Q)
             push!(work, Q)
         end
@@ -714,6 +714,30 @@ function closed_reaching_places(@nospecialize(p))
         end
     end
     return R
+end
+# For a set with inputs (compiler §7.6), a place's members by use are what flows to it: two instances that differ only
+# in an input share every member (every function is a member of every `Callable{A, S}`, §7.4), so sharing a value pools
+# no places there. A place typed by an instance of the same set that differs from `p` at an input (one fixed where the
+# other is free, or two different values) passes no members to `p` by being a subset; only a flow of its values does.
+function closed_inputs_differ(@nospecialize(Q), @nospecialize(p))
+    uq = unwrap_unionall(Q)
+    up = unwrap_unionall(p)
+    (uq isa DataType && up isa DataType && uq.name === up.name) || return false
+    inputs = getfield(up.name, :input_params)::UInt8
+    inputs == 0x00 && return false
+    n = length(up.parameters)
+    length(uq.parameters) == n || return true
+    for i = 1:min(n, 8)
+        ((inputs >> (i - 1)) & 0x01) == 0x01 || continue
+        a = uq.parameters[i]
+        b = up.parameters[i]
+        if a isa TypeVar || b isa TypeVar
+            (a isa TypeVar && b isa TypeVar) || return true
+        elseif a !== b
+            (a isa Type && b isa Type && a <: b && b <: a) || return true
+        end
+    end
+    return false
 end
 # the set whose entries list the members of the set type `p`: an instance's set, an intersection's first
 # component's
@@ -733,7 +757,26 @@ end
 # types under it that reach a place typed by `p` (`closed_reaching_places`): its members by use; of a
 # subset, its members. With them the kept form `Dynamic{…}` where the build forgets a box at such a place.
 # The callers keep those of `p`'s type. `nothing` where the members cannot be listed.
+# A set or site is saturated (compiler §7.6) where it still grows after the build's last round, or where its members
+# pass `MAX_CLOSED_MEMBERS`: its members are no longer listed, so a call at it stays dynamic, and the build names it
+# (`closed_report_saturated`). Kept for the build, with the members it had and why.
+const CLOSED_SATURATED = IdDict{Any,Any}()
+function closed_note_saturated!(@nospecialize(X), n::Int, why::Symbol)
+    haskey(CLOSED_SATURATED, X) && return nothing
+    CLOSED_SATURATED[X] = Pair{Int,Symbol}(n, why)
+    return nothing
+end
+function closed_report_saturated()
+    for (X, v) in CLOSED_SATURATED
+        v = v::Pair{Int,Symbol}
+        Core.println(Core.stderr, "closed build: saturated: ", X, " (", v.first, " members, ",
+                     v.second === :growing ? "still growing after the last round" : "past the bound of 1024",
+                     "): the calls at it stay dynamic")
+    end
+    return nothing
+end
 function closed_candidates(@nospecialize(p))
+    haskey(CLOSED_SATURATED, p) && return nothing
     memo = get(CLOSED_CANDIDATES_MEMO, p, missing)
     memo === missing || return memo::Union{Nothing,Vector{Any}}
     X = closed_set_of(p)
@@ -871,6 +914,20 @@ function closed_candidates_grew(changed::Bool = false)
     end
     return grew
 end
+# after the last round: each set still growing is saturated (compiler §7.6); whether one was
+function closed_saturate_grown!()
+    any = false
+    for (X, n) in CLOSED_CANDIDATE_COUNTS
+        c = closed_candidates(X)
+        c === nothing && continue
+        if length(c) > n
+            closed_note_saturated!(X, length(c), :growing)
+            any = true
+        end
+    end
+    any && closed_memo_reset!()
+    return any
+end
 
 # The set `X` where `T` is the wrapper of a value known only by its trait, `Compiled{Z} where Z<:X`
 # (compiler §7.6): the type a closed build gives the wrapper's constructor at a value known only by `X`
@@ -931,7 +988,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
             CLOSED_WRAPPER_UNIONS[W] = wm
         end
         WU, nw = wm::Tuple{Any,Int}
-        nw <= MAX_CLOSED_MEMBERS || return nothing
+        nw <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(W, nw, :bound); return nothing)
         nw == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
         return (WU, nw, nothing)
     end
@@ -955,7 +1012,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         CLOSED_MEMBER_UNIONS[T] = um
     end
     U, n = um::Tuple{Any,Int}
-    n <= MAX_CLOSED_MEMBERS || return nothing
+    n <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(T, n, :bound); return nothing)
     n == 0 && !CLOSED_NO_MEMBER[] && (CLOSED_NO_MEMBER_MET[] = true; return nothing)
     return (U, n, (family || closed_contract_type(u)) ? nothing : closed_wrapper_of(T))
 end

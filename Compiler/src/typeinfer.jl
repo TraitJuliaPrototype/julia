@@ -2314,6 +2314,8 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     reverse!(sort!(worlds))
     codeinfos = []
     rounds = 0
+    saturated = false
+    trim_mode != TRIM_NO && empty!(CLOSED_SATURATED)
     while true
         # (a closed build's rounds: see below)
         empty!(CLOSED_CANDIDATE_COUNTS)
@@ -2359,6 +2361,11 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         try
             closed_note_used!(codeinfos)
             again = rounds < 16 && closed_candidates_grew()
+            # a set still growing after the last round is saturated, and its code inferred once more with the calls at
+            # it dynamic (compiler §7.6)
+            if !again && !saturated && rounds >= 16 && closed_saturate_grown!()
+                saturated = again = true
+            end
             again || (again = closed_no_member_round(rounds))
         finally
             ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
@@ -2370,6 +2377,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         closed_invalidate_callers!(codeinfos, stale, latest)
     end
     trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
+    trim_mode != TRIM_NO && latest > 0 && closed_report_saturated()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
     if trim_mode != TRIM_NO && latest > 0 && ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
         mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), latest)

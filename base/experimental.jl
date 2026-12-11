@@ -319,12 +319,16 @@ Closest candidates are:
     `if isdefined(Base.Experimental, :register_error_hint) ... end` block.
 """
 function register_error_hint(@nospecialize(handler), @nospecialize(exct::Type))
-    list = get!(Vector{Any}, _hint_handlers, Core.typename(exct))
-    push!(list, (exct, handler))
+    list = get!(Vector{Pair{Type, HintHandler}}, _hint_handlers, Core.typename(exct))
+    push!(list, Pair{Type, HintHandler}(exct, handler))
     return nothing
 end
 
-const _hint_handlers = IdDict{Core.TypeName,Vector{Any}}()
+# A hint handler is kept by its signature (the design's rule 21): it is called with the stream, the exception and, for a
+# `MethodError`, the argument types and the keywords; a handler registered for a supertype is called with either. So a
+# closed build's call of a handler branches over the handlers the program registers (compiler §7.4, §7.6).
+const HintHandler = Core.Callable{Tuple{IO, Any, Vararg{Any}}, Any}
+const _hint_handlers = IdDict{Core.TypeName,Vector{Pair{Type, HintHandler}}}()
 
 """
     Experimental.show_error_hints(io, ex, args...)
@@ -342,7 +346,7 @@ function show_error_hints(io, ex, args...)
     @nospecialize
     ex_supertype = typeof(ex)
     while ex_supertype != Any
-        hinters = get(_hint_handlers, Core.typename(ex_supertype), Any[])
+        hinters = get(_hint_handlers, Core.typename(ex_supertype), Pair{Type, HintHandler}[])
         for (exct, handler) in hinters
             ex isa exct || continue
             try
