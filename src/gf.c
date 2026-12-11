@@ -5090,7 +5090,8 @@ static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t
     jl_svec_t *params = NULL;
     jl_value_t *res = NULL, *at = NULL;
     jl_tvar_t *nv = NULL;
-    JL_GC_PUSH4(&params, &res, &at, &nv);
+    jl_value_t *lb = NULL, *ub = NULL;
+    JL_GC_PUSH6(&params, &res, &at, &nv, &lb, &ub);
     if (sig_var_at_top(tt, (jl_value_t*)v) > 1) {
         jl_value_t *both[2] = {memb, Y};
         at = jl_type_union(both, 2);
@@ -5122,7 +5123,10 @@ static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t
             if (w == v)
                 continue;
             if (jl_has_typevar(w->lb, v) || jl_has_typevar(w->ub, v)) {
-                nv = jl_new_typevar(w->name, jl_substitute_var(w->lb, v, Y), jl_substitute_var(w->ub, v, Y));
+                // (each bound rooted while the next is made)
+                lb = jl_substitute_var(w->lb, v, Y);
+                ub = jl_substitute_var(w->ub, v, Y);
+                nv = jl_new_typevar(w->name, lb, ub);
                 res = jl_substitute_var(res, w, (jl_value_t*)nv);
                 w = nv;
             }
