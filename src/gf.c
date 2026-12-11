@@ -7615,7 +7615,7 @@ static void member_hook_uncache_member(jl_value_t *member)
 // The state of a member's check per (member type, set) (compiler §10.4): passed (true), failed
 // (false) or in progress (nothing). A table from the member type to a vector of set, state pairs.
 // Inference reads it and never runs a check: a call it resolves at a member with no answer is noted
-// in `jl_member_pending` (member type, set, the MethodInstance being inferred), and the compile queue
+// in `jl_member_pending` (member type, set, the code being inferred: its CodeInstance, or its MethodInstance), and the compile queue
 // asks the hook for each before the code runs.
 jl_genericmemory_t *jl_member_states JL_GLOBALLY_ROOTED = NULL;
 jl_array_t *jl_member_pending JL_GLOBALLY_ROOTED = NULL;
@@ -7771,6 +7771,9 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
 {
     if (jl_member_hook == NULL || !jl_has_open_set_in(m->sig))
         return 0;
+    // the user is the code being inferred (a CodeInstance, cached or not), or its MethodInstance; the failed users are
+    // kept by their MethodInstance, whose code is compiled again once the check passes
+    jl_value_t *caller_mi = jl_is_code_instance(caller) ? (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)caller) : caller;
     spec = jl_unwrap_unionall(spec);
     jl_value_t *sig = jl_unwrap_unionall((jl_value_t*)m->sig);
     if (!jl_is_datatype(spec) || !jl_is_datatype(sig))
@@ -7799,8 +7802,8 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         jl_value_t *st = member_state_get(a, X);
         if (st == jl_false) {
             failed = 1;
-            if (jl_is_method_instance(caller))
-                member_triple_push(&jl_member_failed_users, a, X, caller);
+            if (jl_is_method_instance(caller_mi))
+                member_triple_push(&jl_member_failed_users, a, X, caller_mi);
         }
         else if (st != jl_true)
             member_triple_push(&jl_member_pending, a, X, caller);
@@ -7845,6 +7848,13 @@ static void member_end_resting_code(jl_code_instance_t *ci)
 
 static void member_failed_user(jl_value_t *T, jl_value_t *X, jl_value_t *user)
 {
+    // the code that noted the use ends in every world, with its callers, whether or not the cache holds it: inferred
+    // on another thread while the check ran, it may have lost the cache's insertion and still be called by its
+    // callers' code (compiler §10.4)
+    if (jl_is_code_instance(user)) {
+        member_end_resting_code((jl_code_instance_t*)user);
+        user = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)user);
+    }
     if (!jl_is_method_instance(user))
         return;
     JL_LOCK(&jl_member_state_lock);
