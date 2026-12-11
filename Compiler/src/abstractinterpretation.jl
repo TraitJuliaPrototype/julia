@@ -498,6 +498,44 @@ function closed_boundary_hook(interp::NativeInterpreter, @nospecialize(f), argty
     return nothing
 end
 
+# A package's check (compiler §2.7) takes no method of a function the package does not own as final: other packages add
+# methods in the programs that use it, as they add members to its sets. At a call the check resolves at an argument
+# typed by an abstract type that is no set (no open value: an assertion `x::S`, an undeclared function's abstract
+# result), because the function's methods there are those it has, the library's hook is asked as at an open value,
+# `hook(interp, f, argtypes, sv, :abstract)`: it lists the call as a residual where the function is Julia's, and as a
+# fault where it is another package's (traits §14.3). Every other interpreter, and a check without a hook, pays nothing.
+function closed_abstract_hook(interp::NativeInterpreter, @nospecialize(f), argtypes::Vector{Any}, @nospecialize(matches),
+                              sv::AbsIntState)
+    c = interp.closed
+    c isa ClosedCheck || return nothing
+    c.package || return nothing
+    h = c.hook
+    h === nothing && return nothing
+    (f === nothing || f isa Builtin || f isa IntrinsicFunction) && return nothing
+    (isempty(matches.applicable) || !fully_covering(matches) || any_ambig(matches)) && return nothing
+    for i = 2:length(argtypes)
+        a = argtypes[i]
+        isvarargtype(a) && continue
+        closed_abstract_argument(interp, widenconst(a)) || continue
+        Core.invokelatest(h, interp, f, argtypes, sv, :abstract)
+        return nothing
+    end
+    return nothing
+end
+closed_abstract_hook(::AbstractInterpreter, @nospecialize(f), argtypes::Vector{Any}, @nospecialize(matches), sv::AbsIntState) = nothing
+
+# Whether an argument's type can gain types another package defines, and holds no open value: not concrete, no union of
+# concrete types (a union is closed), no type value, no set and no stand-in at any depth
+function closed_abstract_argument(interp::AbstractInterpreter, @nospecialize(p))
+    p isa Type || return false
+    (p === Union{} || closed_union_concrete(p)) && return false
+    p <: Type && return false
+    declared_open_argument(interp, p) && return false
+    return ccall(:jl_has_open_set, Cint, (Any,), p) == 0
+end
+closed_union_concrete(@nospecialize(p)) =
+    p isa Union ? closed_union_concrete(p.a) && closed_union_concrete(p.b) : isconcretetype(p)
+
 # The types a closed build forgets, and where (compiler §7.6): the concrete type of each value its
 # compiled code passes to a place whose type does not keep it (a field, an array's element, a variable,
 # an argument of an instance compiled at such a type, a result, an assertion), with that place's type;
@@ -1690,6 +1728,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     update_valid_age!(sv, valid_worlds) # need to record the negative world now, since even if we don't generate any useful information, inlining might want to add an invoke edge and it won't have this information anymore
     # (in an inference frame, and where the IR interpreter infers the call again: both hold edges)
     record_match_memberships!(interp, sv, applicable)
+    # a package's check: a call resolved at an abstract type that is no set rests on methods another package can add to
+    closed_abstract_hook(interp, func, argtypes, matches, sv)
     # a member's check (compiler §10.4): inference reads the answers and runs no check. A call at a
     # member whose check failed is left to dispatch, which raises the failure; a member with no answer
     # is noted, and the compile queue asks the hook before the code runs

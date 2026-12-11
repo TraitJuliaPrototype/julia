@@ -428,8 +428,8 @@ mutable struct ClosedCheck
     # submodules. The check is asked for, so a "no method" there is refused; set by `closed_check`
     program::Vector{Any}
     # the boundary pass of a package's check (compiler §2.7; traits §14.3): `hook(interp, f, argtypes, sv)`, the
-    # library's, called at each known call that takes an open value (a set's value, a stand-in, at any depth), or
-    # `nothing`
+    # library's, called at each known call that takes an open value (a set's value, a stand-in, at any depth); and
+    # `hook(interp, f, argtypes, sv, :abstract)` at a call resolved at an abstract type that is no set; or `nothing`
     hook::Any
     # the members the check assumes at each place, its input, not definitions (traits §14.1): `member => place` pairs,
     # counted as members by use in every round, as a build counts what its code forgets at a place
