@@ -77,11 +77,23 @@ end
 
 function member_check_failed(sv::InferenceState, applicable::Vector{MethodMatchTarget})
     failed = false
+    user = member_use_user(sv)
     for target in applicable
         m = target.match
-        failed |= ccall(:jl_member_note_use, Cint, (Any, Any, Any), m.spec_types, m.method, sv.linfo) != 0
+        failed |= ccall(:jl_member_note_use, Cint, (Any, Any, Any), m.spec_types, m.method, user) != 0
     end
     return failed
+end
+# The code that rests on a member's use (compiler §10.4), which a failed check ends with its callers: the CodeInstance
+# of the frame, cached or not, or of the nearest enclosing frame that has one (a frame cached locally, as constant
+# propagation's, has none: its result lives in the code of the frame that called it); the MethodInstance where none has
+function member_use_user(sv::InferenceState)
+    f = sv
+    while f !== nothing
+        f isa InferenceState && isdefined(f.result, :ci) && return f.result.ci
+        f = frame_parent(f)
+    end
+    return sv.linfo
 end
 
 any_ambig(result::MethodLookupResult) = result.ambig
@@ -4096,7 +4108,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     # a member's check (compiler §10.4), as at a call: the invoked method at a set notes its member; a failure leaves
     # the call to run time, where `invoke` asks the hook, which raises
     if sv isa InferenceState && interp isa NativeInterpreter &&
-       ccall(:jl_member_note_use, Cint, (Any, Any, Any), ti, method, sv.linfo) != 0
+       ccall(:jl_member_note_use, Cint, (Any, Any, Any), ti, method, member_use_user(sv)) != 0
         add_remark!(interp, sv, "Invoke at a member whose check failed: left to run time")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end

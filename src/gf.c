@@ -519,6 +519,7 @@ static void member_check_leave(void);
 static int member_in_check(void);
 static int member_wait_queue(void);
 static int member_code_ended(jl_code_instance_t *ci);
+static void member_end_resting_code(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
 // whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
 // is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
@@ -658,7 +659,7 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // code that rests on code a failed check ended (compiler §10.4) is ended too before it is looked up again: inferred
     // while the check ran, it took the ended code's answer, and a cache that still holds it would return it
     if (again && ci != NULL && member_code_ended(ci))
-        jl_invalidate_code_instance(ci, jl_atomic_load_relaxed(&ci->min_world) - 1);
+        member_end_resting_code(ci);
     JL_GC_POP();
     JL_GC_POP();
     if (again)
@@ -2176,14 +2177,35 @@ jl_method_instance_t *cache_method(
     return newmeth;
 }
 
+// whether a member's failed check has ended code in every world (compiler §10.4); set under world_counter_lock
+static _Atomic(int) member_ended_any = 0;
 JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, size_t validated_world)
 {
     size_t current_world = jl_atomic_load_relaxed(&jl_world_counter);
+    int ended_any = jl_atomic_load_acquire(&member_ended_any);
     // No need to acquire the lock if we've been invalidated anyway
-    if (current_world > validated_world)
+    if (current_world > validated_world && !ended_any)
         return;
     JL_LOCK(&world_counter_lock);
     current_world = jl_atomic_load_relaxed(&jl_world_counter);
+    if (jl_atomic_load_relaxed(&member_ended_any)) {
+        // code that rests on code a member's failed check ended in every world is ended in every world too (compiler
+        // §10.4), whatever world it was validated in: the check's walk over backedges skips code not yet promoted, and
+        // a task in an older world would run it. Under this lock the two orders are covered: a failure before this
+        // point is seen in the edges here, one after it reaches this code by the backedges stored before.
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (size_t i = 0; i < n; i++) {
+                jl_code_instance_t *ci = cis[i];
+                size_t mn = jl_atomic_load_relaxed(&ci->min_world);
+                if (jl_atomic_load_relaxed(&ci->max_world) >= mn && member_code_ended(ci)) {
+                    jl_atomic_store_release(&ci->max_world, mn - 1);
+                    changed = 1;
+                }
+            }
+        }
+    }
     if (current_world == validated_world) {
         arraylist_t workqueue;
         arraylist_new(&workqueue, 0);
@@ -3188,9 +3210,13 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
         return; // shouldn't happen, but better to be safe
     JL_LOCK(&replaced_mi->def.method->writelock);
     size_t replacedmaxworld = jl_atomic_load_relaxed(&replaced->max_world);
-    if (replacedmaxworld == ~(size_t)0) {
-        // a member's failed check ends code in every world (compiler §10.4): its callers' ranges end empty too
-        size_t replaced_min = jl_atomic_load_relaxed(&replaced->min_world);
+    size_t replaced_min = jl_atomic_load_relaxed(&replaced->min_world);
+    // a member's failed check ends code in every world (compiler §10.4): its callers' ranges end empty too, those not
+    // yet promoted to the latest world as well (a task in an older world would run them)
+    int every_world = max_world < replaced_min && replacedmaxworld >= replaced_min;
+    if (replacedmaxworld == ~(size_t)0 || every_world) {
+        if (every_world)
+            jl_atomic_store_release(&member_ended_any, 1);
         size_t own_max = max_world < replaced_min - 1 ? replaced_min - 1 : max_world;
         jl_atomic_store_release(&replaced->max_world, own_max);
         // deep-G2 code compiled by facts ended: kept for the library's report (compiler §10.2)
@@ -6444,8 +6470,11 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
     // code inferred with a member's check pending or in progress (compiler §10.4): its constant is the answer only
     // once the check has passed; code the check ended meanwhile is dispatched again
     if (__unlikely(member_queue_active()) && member_wait_queue() &&
-        (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m)))
+        (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
+        if (member_code_ended(m))
+            member_end_resting_code(m);    // (ended, so that the call compiles again rather than finding it)
         return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
+    }
     return m->rettype_const;
 }
 
@@ -6472,8 +6501,11 @@ jl_value_t *jl_fptr_wait_for_compiled(jl_value_t *f, jl_value_t **args, uint32_t
         // the first run of code emitted lazily: code inferred on another thread with a member's check pending or in
         // progress runs only once the check has ended, and code the check ended meanwhile is dispatched again
         // (compiler §10.4)
-        if (member_wait_queue() && (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m)))
+        if (member_wait_queue() && (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
+            if (member_code_ended(m))
+                member_end_resting_code(m);
             return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
+        }
         int64_t last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
         int last_errno = errno;
 #ifdef _OS_WINDOWS_
@@ -7609,7 +7641,7 @@ static void member_hook_uncache_member(jl_value_t *member)
 // The state of a member's check per (member type, set) (compiler §10.4): passed (true), failed
 // (false) or in progress (nothing). A table from the member type to a vector of set, state pairs.
 // Inference reads it and never runs a check: a call it resolves at a member with no answer is noted
-// in `jl_member_pending` (member type, set, the MethodInstance being inferred), and the compile queue
+// in `jl_member_pending` (member type, set, the code being inferred: its CodeInstance, or its MethodInstance), and the compile queue
 // asks the hook for each before the code runs.
 jl_genericmemory_t *jl_member_states JL_GLOBALLY_ROOTED = NULL;
 jl_array_t *jl_member_pending JL_GLOBALLY_ROOTED = NULL;
@@ -7765,6 +7797,9 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
 {
     if (jl_member_hook == NULL || !jl_has_open_set_in(m->sig))
         return 0;
+    // the user is the code being inferred (a CodeInstance, cached or not), or its MethodInstance; the failed users are
+    // kept by their MethodInstance, whose code is compiled again once the check passes
+    jl_value_t *caller_mi = jl_is_code_instance(caller) ? (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)caller) : caller;
     spec = jl_unwrap_unionall(spec);
     jl_value_t *sig = jl_unwrap_unionall((jl_value_t*)m->sig);
     if (!jl_is_datatype(spec) || !jl_is_datatype(sig))
@@ -7793,8 +7828,8 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         jl_value_t *st = member_state_get(a, X);
         if (st == jl_false) {
             failed = 1;
-            if (jl_is_method_instance(caller))
-                member_triple_push(&jl_member_failed_users, a, X, caller);
+            if (jl_is_method_instance(caller_mi))
+                member_triple_push(&jl_member_failed_users, a, X, caller_mi);
         }
         else if (st != jl_true)
             member_triple_push(&jl_member_pending, a, X, caller);
@@ -7813,6 +7848,9 @@ static void member_invalidate_user(jl_value_t *user)
     if (user == NULL || !jl_is_method_instance(user))
         return;
     jl_method_instance_t *mi = (jl_method_instance_t*)user;
+    // under world_counter_lock, as every invalidation: serialized with the promotion of code inferred meanwhile
+    // (jl_promote_cis_to_current), which ends code resting on code ended here
+    JL_LOCK(&world_counter_lock);
     size_t world = jl_atomic_load_acquire(&jl_world_counter);
     jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache);
     while (ci != NULL) {
@@ -7820,10 +7858,29 @@ static void member_invalidate_user(jl_value_t *user)
             invalidate_code_instance(ci, jl_atomic_load_relaxed(&ci->min_world) - 1, 1);
         ci = jl_atomic_load_relaxed(&ci->next);
     }
+    JL_UNLOCK(&world_counter_lock);
+}
+
+// Code that rests on code a member's failed check ended (compiler §10.4) is ended in every world, with its callers,
+// under world_counter_lock: a task that waited for the check then finds no code to run and compiles the call again.
+static void member_end_resting_code(jl_code_instance_t *ci)
+{
+    JL_LOCK(&world_counter_lock);
+    size_t mn = jl_atomic_load_relaxed(&ci->min_world);
+    if (jl_atomic_load_relaxed(&ci->max_world) >= mn)
+        invalidate_code_instance(ci, mn - 1, 1);
+    JL_UNLOCK(&world_counter_lock);
 }
 
 static void member_failed_user(jl_value_t *T, jl_value_t *X, jl_value_t *user)
 {
+    // the code that noted the use ends in every world, with its callers, whether or not the cache holds it: inferred
+    // on another thread while the check ran, it may have lost the cache's insertion and still be called by its
+    // callers' code (compiler §10.4)
+    if (jl_is_code_instance(user)) {
+        member_end_resting_code((jl_code_instance_t*)user);
+        user = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)user);
+    }
     if (!jl_is_method_instance(user))
         return;
     JL_LOCK(&jl_member_state_lock);
