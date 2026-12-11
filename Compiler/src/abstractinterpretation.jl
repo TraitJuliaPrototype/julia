@@ -75,7 +75,7 @@ function record_match_memberships!(interp::AbstractInterpreter, sv::AbsIntState,
     return nothing
 end
 
-function member_check_failed(sv::InferenceState, applicable::Vector{MethodMatchTarget})
+function member_check_failed(sv::AbsIntState, applicable::Vector{MethodMatchTarget})
     failed = false
     user = member_use_user(sv)
     for target in applicable
@@ -86,14 +86,15 @@ function member_check_failed(sv::InferenceState, applicable::Vector{MethodMatchT
 end
 # The code that rests on a member's use (compiler §10.4), which a failed check ends with its callers: the CodeInstance
 # of the frame, cached or not, or of the nearest enclosing frame that has one (a frame cached locally, as constant
-# propagation's, has none: its result lives in the code of the frame that called it); the MethodInstance where none has
-function member_use_user(sv::InferenceState)
+# propagation's, has none, nor has the IR interpreter's, which infers a callee's code again at constant arguments: their
+# results live in the code of the frame that called them); the MethodInstance where none has
+function member_use_user(sv::AbsIntState)
     f = sv
     while f !== nothing
         f isa InferenceState && isdefined(f.result, :ci) && return f.result.ci
         f = frame_parent(f)
     end
-    return sv.linfo
+    return frame_instance(sv)
 end
 
 any_ambig(result::MethodLookupResult) = result.ambig
@@ -1692,7 +1693,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # a member's check (compiler §10.4): inference reads the answers and runs no check. A call at a
     # member whose check failed is left to dispatch, which raises the failure; a member with no answer
     # is noted, and the compile queue asks the hook before the code runs
-    if sv isa InferenceState && interp isa NativeInterpreter && member_check_failed(sv, applicable)
+    # (in every frame: the IR interpreter's too, which can resolve a call at a member that the frame's own inference saw
+    # only at an abstract type; a failed answer leaves the call unrefined there)
+    if interp isa NativeInterpreter && member_check_failed(sv, applicable)
         add_remark!(interp, sv, "Call at a member whose check failed: left to dispatch")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
@@ -4107,7 +4110,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     env = tienv[2]::SimpleVector
     # a member's check (compiler §10.4), as at a call: the invoked method at a set notes its member; a failure leaves
     # the call to run time, where `invoke` asks the hook, which raises
-    if sv isa InferenceState && interp isa NativeInterpreter &&
+    if interp isa NativeInterpreter &&
        ccall(:jl_member_note_use, Cint, (Any, Any, Any), ti, method, member_use_user(sv)) != 0
         add_remark!(interp, sv, "Invoke at a member whose check failed: left to run time")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
