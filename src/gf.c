@@ -658,6 +658,7 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     }
     // code that rests on code a failed check ended (compiler §10.4) is ended too before it is looked up again: inferred
     // while the check ran, it took the ended code's answer, and a cache that still holds it would return it
+    if (mtr()) { jl_safe_printf("[mtr] infer-end outermost %d again %d mi ", outermost, again); jl_static_show_func_sig((JL_STREAM*)STDERR_FILENO, (jl_value_t*)mi->specTypes); jl_safe_printf("\n"); if (ci) mtr_ci("infer-end", ci); }
     if (again && ci != NULL && member_code_ended(ci))
         member_end_resting_code(ci);
     JL_GC_POP();
@@ -2153,15 +2154,27 @@ jl_method_instance_t *cache_method(
 
 // whether a member's failed check has ended code in every world (compiler §10.4); set under world_counter_lock
 static _Atomic(int) member_ended_any = 0;
+static int mtr_on = -1;
+static int mtr(void) { if (mtr_on < 0) mtr_on = getenv("JULIA_MEMBER_TRACE") != NULL; return mtr_on; }
+static void mtr_ci(const char *what, jl_code_instance_t *ci)
+{
+    jl_safe_printf("[mtr] %s task %p ci %p worlds %zu:%zu ", what, (void*)jl_current_task, (void*)ci,
+        jl_atomic_load_relaxed(&ci->min_world), jl_atomic_load_relaxed(&ci->max_world));
+    jl_static_show_func_sig((JL_STREAM*)STDERR_FILENO, (jl_value_t*)jl_get_ci_mi(ci)->specTypes);
+    jl_safe_printf(" ended %d\n", member_code_ended(ci));
+}
 JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, size_t validated_world)
 {
     size_t current_world = jl_atomic_load_relaxed(&jl_world_counter);
     int ended_any = jl_atomic_load_acquire(&member_ended_any);
     // No need to acquire the lock if we've been invalidated anyway
-    if (current_world > validated_world && !ended_any)
+    if (current_world > validated_world && !ended_any) {
+        if (mtr()) for (size_t i = 0; i < n; i++) mtr_ci("promote-skip(world moved)", cis[i]);
         return;
+    }
     JL_LOCK(&world_counter_lock);
     current_world = jl_atomic_load_relaxed(&jl_world_counter);
+    if (mtr()) { for (size_t i = 0; i < n; i++) { jl_safe_printf("[mtr] promote validated %zu current %zu any %d: ", validated_world, current_world, (int)jl_atomic_load_relaxed(&member_ended_any)); mtr_ci("promote", cis[i]); } }
     if (jl_atomic_load_relaxed(&member_ended_any)) {
         // code that rests on code a member's failed check ended in every world is ended in every world too (compiler
         // §10.4), whatever world it was validated in: the check's walk over backedges skips code not yet promoted, and
@@ -3188,6 +3201,7 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
     // a member's failed check ends code in every world (compiler §10.4): its callers' ranges end empty too, those not
     // yet promoted to the latest world as well (a task in an older world would run them)
     int every_world = max_world < replaced_min && replacedmaxworld >= replaced_min;
+    if (mtr()) { jl_safe_printf("[mtr] invalidate max_world %zu every %d depth %d: ", max_world, every_world, depth); mtr_ci("inval", replaced); }
     if (replacedmaxworld == ~(size_t)0 || every_world) {
         if (every_world)
             jl_atomic_store_release(&member_ended_any, 1);
@@ -6443,6 +6457,7 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
 {
     // code inferred with a member's check pending or in progress (compiler §10.4): its constant is the answer only
     // once the check has passed; code the check ended meanwhile is dispatched again
+    if (mtr()) { jl_safe_printf("[mtr] const-return active %d: ", member_queue_active()); mtr_ci("const", m); }
     if (__unlikely(member_queue_active()) && member_wait_queue() &&
         (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
         if (member_code_ended(m))
@@ -8059,9 +8074,11 @@ static int member_code_ended(jl_code_instance_t *ci)
 
 static int member_wait_queue(void)
 {
+    if (mtr() && member_queue_active()) jl_safe_printf("[mtr] wait? task %p may %d incheck %d locks %d timing %d\n", (void*)jl_current_task, member_may_wait(), member_in_check(), (int)jl_current_task->ptls->locks.len, (int)jl_current_task->reentrant_timing);
     if (!member_may_wait() || member_in_check())
         return 0;
     int waited = 0;
+    if (mtr()) jl_safe_printf("[mtr] wait task %p active %d\n", (void*)jl_current_task, member_queue_active());
     while (member_queue_active()) {   // the queue is drained by the task that noted it, never here
         waited = 1;
         member_wait_yield();
