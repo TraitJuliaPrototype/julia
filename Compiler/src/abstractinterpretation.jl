@@ -150,7 +150,7 @@ end
 # whose operations are its methods at the type, each with its declared result. `nothing` where no
 # argument is typed by a set or such a type, or no entry applies.
 function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector{Any}, @nospecialize(atype),
-                                   sv::AbsIntState)
+                                   sv::Union{AbsIntState,Nothing} = nothing)
     tt = unwrap_unionall(atype)
     tt isa DataType || return nothing
     length(tt.parameters) >= 2 || return nothing
@@ -209,8 +209,8 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     # (a closed type's contract promises plain code no result, traits §3.4: its members are no check's. Where
     # declarations are read, fully typed code and the package check, and in a closed build, which forgets the
     # branches' results at the operation's result, the function's own declaration at the call's types bounds it,
-    # compiler §7.5)
-    if rt !== nothing && (closed_build(interp) || frame_in_fully_typed_mode(sv))
+    # compiler §7.5; asked with no frame, as the library asks whether an operation applies, plain code's answer)
+    if rt !== nothing && (closed_build(interp) || (sv !== nothing && frame_in_fully_typed_mode(sv)))
         d = declared_function_result(ft, atype)
         d === nothing || (rt = typeintersect(rt, d))
     end
