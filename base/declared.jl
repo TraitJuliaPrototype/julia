@@ -64,10 +64,6 @@ end
 for T in (Bool, Missing)
     ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, BoolLike, Base, nothing, :self)
 end
-# `Equatable`'s operation for the compiler (compiler §4.1): its contract is `==`'s declared signature at two members, so a
-# call at a value known by the set (a box's object) has its declared result, `Bool`, in every code, as `IntegerLike`'s
-ccall(:jl_set_contract_operations, Cvoid, (Any, Any), Equatable,
-      Core.svec(Core.svec(==, Tuple{typeof(==), Equatable, Equatable}, Bool, nothing)))
 # `Equatable`'s kept forms (lowering §2), so that a variable bounded by it is checked at its box, as at any trait's
 # (traits §14.1): `Dynamic{Z}` and `Compiled{Z}` where `Z <: Equatable` are members, forwarding by `object`
 let Z = TypeVar(:Z, Equatable)
@@ -76,26 +72,34 @@ let Z = TypeVar(:Z, Equatable)
     end
 end
 Core.@latestworld
-# `==` at a kept form of `Equatable` (lowering §2): the declared signature at two members, each kept form opened to its
-# object, so a box compares as the value it holds. Marked so that Julia makes no forwarder for them and the library
-# reads them as the contract's own.
-for K in (Core.Dynamic, Core.Compiled)
-    @eval function ==(a::$K{<:Equatable}, b::Equatable)
+# Base's equality family at a kept form of `Equatable` (lowering §2): `==` and `isequal` at two members, each kept form
+# opened to its object at either argument and at both, and `hash`, so a box compares and hashes as the value it holds and
+# `isequal(a, b)` implies `hash(a) == hash(b)`. Marked so that Julia makes no forwarder for them and the library reads
+# them as the contract's own.
+for f in (==, isequal), K in (Core.Dynamic, Core.Compiled)
+    @eval function (::typeof($f))(a::$K{<:Equatable}, b::Equatable)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        getfield(a, :object) == b
+        $f(getfield(a, :object), b)
     end
-    @eval function ==(a::Equatable, b::$K{<:Equatable})
+    @eval function (::typeof($f))(a::Equatable, b::$K{<:Equatable})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        a == getfield(b, :object)
+        $f(a, getfield(b, :object))
     end
     for K2 in (Core.Dynamic, Core.Compiled)
-        @eval function ==(a::$K{<:Equatable}, b::$K2{<:Equatable})
+        @eval function (::typeof($f))(a::$K{<:Equatable}, b::$K2{<:Equatable})
             $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
-            getfield(a, :object) == getfield(b, :object)
+            $f(getfield(a, :object), getfield(b, :object))
         end
+    end
+end
+for K in (Core.Dynamic, Core.Compiled)
+    @eval function hash(a::$K{<:Equatable}, h::UInt)
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        hash(getfield(a, :object), h)
     end
 end
 
@@ -132,6 +136,18 @@ _declare_base(hash,      (Any, UInt),          UInt,    (), @__LINE__)
 _declare_base(==,        (Any, Any),           BoolLike, (), @__LINE__)
 let A = TypeVar(:A, Equatable), B = TypeVar(:B, Equatable)
     _declare_base(==,    (A, B),               Bool,    (A, B), @__LINE__)
+end
+# `Equatable`'s operation for the compiler (compiler §4.1), derived from the declared signature that names the set (its
+# contract, traits §10.4), as the library reads the same entries for its membership's check: `==` at two members a `Bool`
+# in every code, so a call at a box's object has its declared result, as `IntegerLike`'s operations do
+let ops = Any[]
+    for e in ccall(:jl_declared_signatures, Any, (Any,), ==)::Core.SimpleVector
+        sig, rt = (e::Core.SimpleVector)[1], e[2]
+        b = unwrap_unionall(sig)::DataType
+        all(p -> p isa TypeVar && p.ub === Equatable, b.parameters[2:end]) || continue
+        push!(ops, Core.svec(==, Tuple{typeof(==), Equatable, Equatable}, rt, nothing))
+    end
+    ccall(:jl_set_contract_operations, Cvoid, (Any, Any), Equatable, Core.svec(ops...))
 end
 # `BoolLike`'s operations, the lifted logic
 _declare_base(!,         (BoolLike,),          BoolLike, (), @__LINE__)

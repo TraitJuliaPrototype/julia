@@ -1167,6 +1167,8 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
         end
     end
 
+    # (the asserted members count as warnings in the summary: a build that differs from its session says so there too)
+    counts[2] += length(asserted)
     let severity = 0
         if counts[1] > 0 || counts[2] > 0
             print(io, "Trim verify finished with ")
@@ -1181,6 +1183,7 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
             else
                 print(io, counts[2], counts[2] == 1 ? " warning" : " warnings")
             end
+            isempty(asserted) || print(io, " (", length(asserted), length(asserted) == 1 ? " asserted result" : " asserted results", ")")
             print(io, ".\n")
             severity = 2
         end
