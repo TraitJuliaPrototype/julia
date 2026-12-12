@@ -213,6 +213,18 @@ JL_DLLEXPORT void jl_end_new_module(jl_module_t *newm) {
     JL_GC_POP();
 }
 
+// Whether a module's `module ... end` is being evaluated: its end (and the library's module-end hook, compiler §10.1)
+// is still to come. The library defers what it judges at a module's end (rule 10, traits §6.8) for a method defined
+// while its module is open, and judges a method defined after the end, or in a module that never ends (`Main`), at its
+// definition.
+JL_DLLEXPORT int jl_module_being_defined(jl_module_t *m)
+{
+    JL_LOCK(&jl_modules_mutex);
+    int open = ptrhash_has(&jl_current_modules, (void*)m);
+    JL_UNLOCK(&jl_modules_mutex);
+    return open;
+}
+
 static jl_value_t *jl_eval_module_expr(jl_module_t *parent_module, jl_expr_t *ex, const char **toplevel_filename, int *toplevel_lineno)
 {
     assert(ex->head == jl_module_sym);

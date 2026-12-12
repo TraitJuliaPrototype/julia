@@ -437,10 +437,15 @@ mutable struct ClosedCheck
     # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
     # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
     codes::Vector{Any}
+    # the typed code as written of each instance at a stand-in the check inferred (its frame after inference, before
+    # the optimizer), or `nothing`: a package's check reads its type tests from its own inference, not from a second
+    # reading (traits §14.1; GT-39, proposal (a))
+    unopt::Union{Nothing,IdDict{MethodInstance,CodeInfo}}
 end
-ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[]) =
+ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
+            unopt::Bool = false) =
     ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[],
-                hook, assumed, Any[])
+                hook, assumed, Any[], unopt ? IdDict{MethodInstance,CodeInfo}() : nothing)
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();

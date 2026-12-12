@@ -721,6 +721,8 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         # annotate fulltree with type information,
         # either because we are the outermost code, or we might use this later
         type_annotate!(interp, me)
+        # a package's check keeps the typed code as written of each instance at a stand-in (compiler §2.7)
+        closed_keep_unopt!(interp, me)
         mayopt = may_optimize(interp)
         doopt = mayopt &&
                 # disable optimization if we don't use this later (because it is not cached)
@@ -782,6 +784,20 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         end
     end
     nothing
+end
+
+# A package's check (compiler §2.7, `ClosedCheck(…; unopt = true)`) keeps a copy of the typed code of each frame at a
+# stand-in, inferred at the instance's own argument types (no constant's frame), before the optimizer rewrites it: the
+# library reads the type tests of its walk there, from the check's own inference (traits §14.1; GT-39, proposal (a)).
+closed_keep_unopt!(::AbstractInterpreter, ::InferenceState) = nothing
+function closed_keep_unopt!(interp::NativeInterpreter, me::InferenceState)
+    c = interp.closed
+    (c isa ClosedCheck && c.unopt !== nothing) || return nothing
+    mi = me.linfo
+    (mi.def isa Method && !is_constproped(me)) || return nothing
+    ccall(:jl_has_standin_type, Cint, (Any, Cint), mi.specTypes, 0) == 0 && return nothing
+    (c.unopt::IdDict{MethodInstance,CodeInfo})[mi] = copy(me.src)
+    return nothing
 end
 
 function is_already_cached(interp::AbstractInterpreter, result::InferenceResult, ::CodeInstance)
