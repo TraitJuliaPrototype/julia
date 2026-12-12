@@ -1153,8 +1153,8 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
         # every member by use whose result the build asserts, named as a warning by every build (compiler §7.6); its
         # stack with `JULIA_CLOSED_BUILD_REPORT`
         n = length(asserted)
-        printstyled(io, "Trim verify asserted ", n, n == 1 ? " result" : " results", " of a member by use that the build ",
-                    "cannot show within an operation's declared result:\n"; color=Base.warn_color(), bold=true)
+        printstyled(io, "Trim verify asserted ", n, n == 1 ? " result of a member by use" : " results of members by use",
+                    " that the build cannot show within an operation's declared result:\n"; color=Base.warn_color(), bold=true)
         report = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
         for k in 1:n
             w = asserted[k]::DeclaredWider

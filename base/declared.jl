@@ -64,6 +64,10 @@ end
 for T in (Bool, Missing)
     ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, BoolLike, Base, nothing, :self)
 end
+# `Equatable`'s operation for the compiler (compiler §4.1): its contract is `==`'s declared signature at two members, so a
+# call at a value known by the set (a box's object) has its declared result, `Bool`, in every code, as `IntegerLike`'s
+ccall(:jl_set_contract_operations, Cvoid, (Any, Any), Equatable,
+      Core.svec(Core.svec(==, Tuple{typeof(==), Equatable, Equatable}, Bool, nothing)))
 # `Equatable`'s kept forms (lowering §2), so that a variable bounded by it is checked at its box, as at any trait's
 # (traits §14.1): `Dynamic{Z}` and `Compiled{Z}` where `Z <: Equatable` are members, forwarding by `object`
 let Z = TypeVar(:Z, Equatable)
