@@ -1613,7 +1613,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         opeffects = drt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
         package = closed_package(interp)
         split = operation_split_type(atype, closed_build(interp), package)
-        split === nothing && return Future(CallMeta(drt, Any, opeffects, DeclaredResultInfo(drt)))
+        # (a package's check: a call it does not split is one a program's build branches over the members it has, as a
+        # call at a set with no member yet, below: its dynamic call resolved there, traits §14.3)
+        split === nothing && return Future(CallMeta(drt, Any, opeffects, DeclaredResultInfo(drt, false, package)))
         # asserted, as the compiler's own results are: inferred while the compiler bootstraps itself,
         # an untyped index made `newargs[i]` a dynamic call whose edges any new integer constructor
         # invalidated, and the compiler with it
