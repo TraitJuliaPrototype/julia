@@ -319,11 +319,12 @@ function declared_entries_trusted(tn::Core.TypeName)
     m = tn.module
     r = m
     while true
+        # (Base's parent is `Main`: a module whose chain holds Base or Core is Julia's own)
+        (r === Core || r === Base) && return true
         p = parentmodule(r)
         p === r && break
         r = p
     end
-    (r === Core || r === Base) && return true
     isdefined(m, :__tw_check_passed__) || return false
     v = getglobal(m, :__tw_check_passed__)
     return v isa RefValue{Bool} && v[]
