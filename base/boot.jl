@@ -506,6 +506,10 @@ end
 # (compiler §7.6): the build's verifier refuses it, naming `call` (the branch's call types) and the declaration; where the
 # build only reports, the branch raises the `TypeError` the assertion would. It makes no call, so a trimmed program keeps it
 _declared_disjoint(@nospecialize(r), @nospecialize(T), @nospecialize(call)) = throw(TypeError(:declared, "", T, r))
+# a closed build's branch at a member by use whose method's result the build cannot show within the operation's declared
+# result (compiler §7.6): asserted where it returns, and named by the build's verifier, `call` the branch's call types
+_declared_wider(@nospecialize(r), @nospecialize(T), @nospecialize(call)) =
+    isa(r, T) ? r : throw(TypeError(:declared, "", T, r))
 struct UndefKeywordError <: Exception
     var::Symbol
 end

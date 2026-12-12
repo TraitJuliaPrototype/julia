@@ -35,6 +35,13 @@ struct CallMissing <: Exception
     desc::String
 end
 
+# A closed build's branch at a member by use whose method's result the build cannot show within the operation's declared
+# result (`Core._declared_wider`, compiler §7.6): asserted where it returns, never refused, and named by every build, so
+# that a binary that may raise where its session returns a value says so when it is built
+struct DeclaredWider <: Exception
+    site::CallMissing
+end
+
 # A "no method" (rule 15; traits §14, compiler §2.7), with who answers for it. Two attributions:
 # - the severity, by the owner of the frame: the method of the statement's innermost inlining scope (a `Symbol` scope
 #   gives way to the next outer one with a method), and each owned frame above it on a chain whose calls can only raise
@@ -248,6 +255,8 @@ function verify_print_error(io::IO, desc::CallMissing, parents::ParentMap, warn:
     print(io, "\n\n")
     nothing
 end
+
+verify_print_error(io::IO, w::DeclaredWider, parents::ParentMap, warn::Bool) = verify_print_error(io, w.site, parents, warn)
 
 function verify_print_error(io::IO, nm::NoMethod, parents::ParentMap, warn::Bool)
     (; codeinst, codeinfo, sptypes, stmtidx, desc) = nm.site
@@ -723,8 +732,17 @@ function verify_is_declared_disjoint(@nospecialize(edge))
     return m isa Method && m.module === Core && m.name === :_declared_disjoint
 end
 
-# "`write(::U, ::UInt8)` returns UInt64, outside Int64, the declared result of `write(::IO, ::UInt8)::Int64`"
-function verify_declared_disjoint_desc(stmt::Expr, codeinfo::CodeInfo, sptypes::Vector{VarState})
+# ... and where it may be wider (`Core._declared_wider`)
+function verify_is_declared_wider(@nospecialize(edge))
+    edge isa CodeInstance && (edge = get_ci_mi(edge))
+    edge isa MethodInstance || return false
+    m = edge.def
+    return m isa Method && m.module === Core && m.name === :_declared_wider
+end
+
+# "`write(::U, ::UInt8)` returns UInt64, outside Int64, the declared result of `write(::IO, ::UInt8)::Int64`"; where
+# `wider`: "`write(::P, ::UInt8)` returns Any, which the build cannot show within Int64, …"
+function verify_declared_disjoint_desc(stmt::Expr, codeinfo::CodeInfo, sptypes::Vector{VarState}; wider::Bool = false)
     rt = widenconst(argextype(stmt.args[3], codeinfo, sptypes))
     T = argextype(stmt.args[4], codeinfo, sptypes)
     T = T isa Core.Const ? T.val : widenconst(T)
@@ -746,6 +764,9 @@ function verify_declared_disjoint_desc(stmt::Expr, codeinfo::CodeInfo, sptypes::
             end
         end
     end
+    wider && return Base.string("a member's result asserted: `", call === nothing ? "?" : form(call), "` returns ", rt,
+                       ", which the build cannot show within ", T, ", the declared result", isempty(decl) ? " of the operation" : decl,
+                       " (where it returns outside it, the binary raises `TypeError` and a session returns the value: compiler §7.6)")
     return Base.string("a member's method returns outside the declared result: `", call === nothing ? "?" : form(call),
                        "` returns ", rt, ", outside ", T, ", the declared result", isempty(decl) ? " of the operation" : decl,
                        " (a closed build refuses it: compiler §7.6; the method breaks its declaration: traits §6.8)")
@@ -765,6 +786,12 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
         error = ""
         warn = false
+        if isexpr(stmt, :invoke) && verify_is_declared_wider(stmt.args[1])
+            # a branch whose member's result the build asserts (compiler §7.6): named, never refused; the invoke is
+            # then checked as any
+            push!(errors, true => DeclaredWider(CallMissing(codeinst, codeinfo, sptypes, i,
+                                                            verify_declared_disjoint_desc(stmt, codeinfo, sptypes; wider = true))))
+        end
         if isexpr(stmt, :invoke) && verify_is_declared_disjoint(stmt.args[1])
             # a branch at a member by use whose method's result is disjoint from the operation's declared result
             # (compiler §7.6): refused where the program asks, as its "no method"s are; a plain build reports it
@@ -890,7 +917,8 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 else @assert false "unexpected builtin" end
             else
                 # a package's check (compiler §2.7): an operation's call at a set with no member yet, which a
-                # program's build branches over the members it has
+                # program's build branches over the members it has; a declared function's call at an open value and the
+                # check of its result, which a program's build resolves at each instance (traits §14.3)
                 flags = codeinfo.ssaflags
                 (i <= length(flags) && has_flag(flags[i], IR_FLAG_OPEN_SET) &&
                  interp.closed isa ClosedCheck && (interp.closed::ClosedCheck).package) && continue
@@ -1079,11 +1107,21 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
     io = IOContext{IO}(io)
     # print all errors afterwards, when the parents map is fully constructed
     counted = Any[]
+    asserted = Any[]
     for desc in errors
         warn, desc = desc
         # a "no method" in code of no mode, not the program's: counted per owner (rule 15), not printed one by one
         if desc isa NoMethod && desc.severity == NOMETHOD_COUNTED
             push!(counted, desc)
+            continue
+        end
+        # a member's result the build asserts: named below, each once (compiler §7.6)
+        if desc isa DeclaredWider
+            dup = false
+            for x in asserted
+                (x::DeclaredWider).site.desc == desc.site.desc && (dup = true; break)
+            end
+            dup || push!(asserted, desc)
             continue
         end
         severity = warn ? 2 : 1
@@ -1107,6 +1145,24 @@ function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
             for k in 1:length(counted)
                 printstyled(io, "Counted #", k, ": "; color=Base.warn_color(), bold=true)
                 verify_print_error(io, counted[k]::NoMethod, parents, true)
+            end
+        end
+    end
+
+    if !isempty(asserted)
+        # every member by use whose result the build asserts, named as a warning by every build (compiler §7.6); its
+        # stack with `JULIA_CLOSED_BUILD_REPORT`
+        n = length(asserted)
+        printstyled(io, "Trim verify asserted ", n, n == 1 ? " result" : " results", " of a member by use that the build ",
+                    "cannot show within an operation's declared result:\n"; color=Base.warn_color(), bold=true)
+        report = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
+        for k in 1:n
+            w = asserted[k]::DeclaredWider
+            if report
+                printstyled(io, "Asserted #", k, ": "; color=Base.warn_color(), bold=true)
+                verify_print_error(io, w, parents, true)
+            else
+                print(io, "  ", w.site.desc, "\n")
             end
         end
     end

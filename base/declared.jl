@@ -34,8 +34,11 @@ Core.@latestworld
     Equatable
 
 The values whose `==` is two-valued: `a == b` is a `Bool` where both `a` and `b` are members (traits §10.4). Base's
-members: `Number`, `AbstractChar`, `AbstractString`, `Symbol`, `Nothing`. A package's type joins by its owner's
-membership, checked against `==`'s declared signature at two members.
+members are its concrete types and closed families whose `==` returns a `Bool`: `Bool`, the fixed-width integers and
+floats, `BigInt`, `BigFloat`, `Rational` and `Complex` of these, `Char`, `String`, `SubString{String}`, `Symbol`,
+`Nothing`. An open abstract type is no member: `Number`, `Real`, `AbstractString` and `AbstractChar` promise nothing
+about the types declared under them. A package's type joins by its owner's `@implement Base.Equatable T`, checked
+against `==`'s declared signature at two members. A variable bounded by `Equatable` is checked at its box (traits §14.1).
 """
 Equatable
 
@@ -48,13 +51,49 @@ operations are the lifted `!`, `&` and `|` (traits §10.4). `==` returns a `Bool
 """
 BoolLike
 
-for T in (Number, AbstractChar, AbstractString, Symbol, Nothing)
-    ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, Equatable, Base, nothing, :self)
+# Base's concrete types and closed families whose `==` is a `Bool` (traits §10.4); never an open abstract type, whose
+# membership would take every type anyone declares under it (a symbolic `Num <: Real` returns an expression)
+let ints = Union{Bool, BitInteger, BigInt}, reals = Union{Bool, BitInteger, BigInt, IEEEFloat, BigFloat}
+    R = let S = TypeVar(:S, ints); UnionAll(S, Rational{S}); end
+    C = let S = TypeVar(:S, Union{reals, R}); UnionAll(S, Complex{S}); end
+    for T in (uniontypes(ints)..., uniontypes(IEEEFloat)..., BigFloat, R, C,
+              Char, String, SubString{String}, Symbol, Nothing)
+        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, Equatable, Base, nothing, :self)
+    end
 end
 for T in (Bool, Missing)
     ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, BoolLike, Base, nothing, :self)
 end
+# `Equatable`'s kept forms (lowering §2), so that a variable bounded by it is checked at its box, as at any trait's
+# (traits §14.1): `Dynamic{Z}` and `Compiled{Z}` where `Z <: Equatable` are members, forwarding by `object`
+let Z = TypeVar(:Z, Equatable)
+    for K in (Core.Dynamic, Core.Compiled)
+        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(Z, K{Z}), Equatable, Base, :object, :field)
+    end
+end
 Core.@latestworld
+# `==` at a kept form of `Equatable` (lowering §2): the declared signature at two members, each kept form opened to its
+# object, so a box compares as the value it holds. Marked so that Julia makes no forwarder for them and the library
+# reads them as the contract's own.
+for K in (Core.Dynamic, Core.Compiled)
+    @eval function ==(a::$K{<:Equatable}, b::Equatable)
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        getfield(a, :object) == b
+    end
+    @eval function ==(a::Equatable, b::$K{<:Equatable})
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        a == getfield(b, :object)
+    end
+    for K2 in (Core.Dynamic, Core.Compiled)
+        @eval function ==(a::$K{<:Equatable}, b::$K2{<:Equatable})
+            $(Expr(:meta, :no_forwarder))
+            $(Expr(:meta, :kept_forwarding))
+            getfield(a, :object) == getfield(b, :object)
+        end
+    end
+end
 
 # `declare(f, sig, rt; vars, kw)`: the entry `svec(sig, rt, kw, Base, file, line)` on `f`'s TypeName (compiler §6.8),
 # `sig` and `rt` in the variables `vars`, the signature wrapped in those it names. The runtime checks the entry's

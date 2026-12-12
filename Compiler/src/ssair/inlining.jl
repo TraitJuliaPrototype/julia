@@ -704,9 +704,13 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             insert_node_here!(compact, NewInstruction(GotoNode(join_bb), Any, line))
         elseif !isempty(compact.cfg_transform.result_bbs[bb].preds)
             if fallback_rt !== nothing && !⊑(optimizer_lattice(interp), argextype(val, compact), fallback_rt)
-                # a case whose result is not known to be the declared result asserts it
-                val = insert_node_here!(compact, NewInstruction(
-                    trusted_result_check(val, fallback_rt, trusted, get_inference_world(interp)), fallback_rt, line))
+                # a case whose result is not known to be the declared result asserts it; in a closed build, at an
+                # operation's member by use, by `Core._declared_wider`, which the build's verifier names (compiler §7.6)
+                mi = closed_build(interp) && trusted & IR_FLAG_TRUSTED_CALLABLE == 0 ?
+                     declared_wider_instance(get_inference_world(interp)) : nothing
+                ex = mi === nothing ? trusted_result_check(val, fallback_rt, trusted, get_inference_world(interp)) :
+                     Expr(:invoke, mi, GlobalRef(Core, :_declared_wider), val, fallback_rt, mtype)
+                val = insert_node_here!(compact, NewInstruction(ex, fallback_rt, line))
             end
             push!(pn.edges, bb)
             push!(pn.values, val)
@@ -2046,6 +2050,13 @@ function declared_disjoint_instance(world::UInt)
     return specialize_method(match::MethodMatch)
 end
 
+function declared_wider_instance(world::UInt)
+    isdefined(Core, :_declared_wider) || return nothing
+    match, _ = _findsup(Tuple{typeof(Core._declared_wider), Any, Any, Any}, nothing, world)
+    match === nothing && return nothing
+    return specialize_method(match::MethodMatch)
+end
+
 function callable_result_instance(world::UInt)
     match, _ = _findsup(Tuple{typeof(Core._callable_result), Any, Any}, nothing, world)
     match === nothing && return nothing
@@ -2069,7 +2080,9 @@ function handle_declared_result!(ir::IRCode, idx::Int, stmt::Expr, info::Declare
         inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), call, info.rt)
     end
     inst[:info] = NoCallInfo()
-    inst[:flag] = IR_FLAG_NULL
+    # (in a package's check the check of the result is part of the declared call, which a program's build resolves at
+    # each instance: the verifier takes both as resolved, traits §14.3)
+    inst[:flag] = info.open && info.declared && info.rt !== Nothing ? IR_FLAG_OPEN_SET : IR_FLAG_NULL
     return nothing
 end
 
