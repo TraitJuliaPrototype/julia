@@ -80,26 +80,33 @@ for f in (==, isequal), K in (Core.Dynamic, Core.Compiled)
     @eval function (::typeof($f))(a::$K{<:Equatable}, b::Equatable)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        $f(getfield(a, :object), b)
+        $f(getfield(a, :object), b)::Bool
     end
     @eval function (::typeof($f))(a::Equatable, b::$K{<:Equatable})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        $f(a, getfield(b, :object))
+        $f(a, getfield(b, :object))::Bool
     end
     for K2 in (Core.Dynamic, Core.Compiled)
         @eval function (::typeof($f))(a::$K{<:Equatable}, b::$K2{<:Equatable})
             $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
-            $f(getfield(a, :object), getfield(b, :object))
+            $f(getfield(a, :object), getfield(b, :object))::Bool
         end
     end
 end
+# (`isequal` and `hash` are declared functions, no operation of the set: each forwarder asserts its declared result, as a
+# fully typed caller does, rule 22; `hash` of one argument too, which a type may define apart)
 for K in (Core.Dynamic, Core.Compiled)
     @eval function hash(a::$K{<:Equatable}, h::UInt)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        hash(getfield(a, :object), h)
+        hash(getfield(a, :object), h)::UInt
+    end
+    @eval function hash(a::$K{<:Equatable})
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        hash(getfield(a, :object))::UInt
     end
 end
 
