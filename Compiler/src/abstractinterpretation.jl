@@ -1728,6 +1728,13 @@ function declared_result_at(@nospecialize(sig), @nospecialize(rt), @nospecialize
     has_free_typevars(rt) || return rt
     env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), atype, sig)::SimpleVector
     vals = env[2]::SimpleVector
+    # (where the types do not meet the signature, no value of its variables is known, and the environment's values are
+    # not set: the declared result in the signature's variables. A caller that asks at such types, rule 10's walk at a
+    # check signature that Julia's intersection of two signatures widened, meets it, FT-T1)
+    env[1] === Union{} && return rewrap_unionall(rt, sig)
+    for i = 1:length(vals)
+        isassigned(vals, i) || return rewrap_unionall(rt, sig)
+    end
     if all(v -> !isa(v, TypeVar), vals)
         rt = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), rt, sig, vals)
         has_free_typevars(rt) || return rt
