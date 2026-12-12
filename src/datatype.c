@@ -1640,7 +1640,7 @@ JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops)
 // for a type called as a constructor (`IteratorSize(T)`, traits §10.6), `Type{X}` and `X`'s own TypeName. Entries of a
 // type's constructor and of its instances' calls share that TypeName; each reader takes the entries whose signature
 // holds the call. NULL where `f` is neither.
-static jl_typename_t *declared_callee(jl_value_t *f, jl_value_t **ft)
+static jl_typename_t *declared_callee(jl_value_t *f JL_PROPAGATES_ROOT, jl_value_t **ft) JL_NOTSAFEPOINT
 {
     if (jl_is_datatype(f) || jl_is_unionall(f)) {
         jl_value_t *u = jl_unwrap_unionall(f);
