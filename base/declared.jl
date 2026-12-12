@@ -428,23 +428,9 @@ let op = Core.svec(:convert, convert, Core.svec(Core.svec(:t, :(Type{T})), Core.
           Core.svec(:trait_contract, Base, Core.svec(:T), Core.svec(nothing), Core.svec(:T), Core.svec(),
                     Core.svec(op), Core.svec(), Core.svec(), :none, Core.svec()))
 end
-# the kept forms' memberships (lowering §2), forwarding by `object`
-let T = TypeVar(:T)
-    Z = TypeVar(:Z, ConvertsTo{T})
-    for K in (Core.Dynamic, Core.Compiled)
-        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(T, UnionAll(Z, K{Z})), ConvertsTo{T},
-              Base, :object, :field)
-    end
-end
-Core.@latestworld
-# the kept forms' forwarding methods (lowering §2): the operation called on the object
-for K in (Core.Dynamic, Core.Compiled)
-    @eval function convert(::Type{T}, x::$K{<:ConvertsTo{T}}) where {T}
-        $(Expr(:meta, :no_forwarder))
-        $(Expr(:meta, :kept_forwarding))
-        convert(T, getfield(x, :object))
-    end
-end
+# (no kept forms: `convert` is a function every value reaches, and Base's methods of it at the kept forms made Julia's
+# method lookup report an ambiguity with the identity's methods at every value known by a set, so every `convert` there
+# was left to dispatch and a closed build refused it; traits T-198, open issue 282)
 # Base's types' memberships (traits §10.6): the conversions of Base's numbers that keep the law, each declared by the
 # source type's owner (open issue 281)
 let ints = (Bool, uniontypes(BitInteger)..., BigInt), floats = uniontypes(IEEEFloat)
