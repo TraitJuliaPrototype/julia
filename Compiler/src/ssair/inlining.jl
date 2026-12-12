@@ -1639,8 +1639,9 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
     estate = split ? InliningState(Any[], state.world, state.interp, state.opt_cache, state.cycle_results) : state
     cases = compute_inlining_cases(info, flag, sig, estate)
     if cases === nothing
-        # an operation's call that is not split: the dynamic call, asserted
-        split && handle_declared_result!(ir, idx, stmt, DeclaredResultInfo(info.rt))
+        # an operation's call that is not split: the dynamic call, asserted (in a package's check one a program's
+        # build branches over the members it has: resolved, traits §14.3)
+        split && handle_declared_result!(ir, idx, stmt, DeclaredResultInfo(info.rt, false, closed_package(state.interp)))
         return nothing
     end
     cases, handled_all_cases, fully_covered, joint_effects = cases
