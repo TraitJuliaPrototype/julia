@@ -349,7 +349,10 @@ function closed_modular_result(interp::AbstractInterpreter, @nospecialize(atype)
         if widenconst(crt) <: rt && widenconst(crt) !== Union{}
             out = (crt isa InterConditional || crt isa InterMustAlias || crt isa PartialOpaque) ? widenconst(crt) : crt
         else
+            # (a cached result disjoint from the declaration: the method breaks it, so the call is inferred and what
+            # follows is checked at what the method returns, traits §6.8)
             t = typeintersect(widenconst(crt), rt)
+            t === Union{} && widenconst(crt) !== Union{} && return nothing
             t === Union{} || (out = t)
         end
     end
