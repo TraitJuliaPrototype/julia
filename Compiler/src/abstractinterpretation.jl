@@ -307,13 +307,65 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
     (modular && rt !== nothing) || return rt
     # (a declaration settles a call's target and type, not what inference knows beyond them: a call with an argument
     # known beyond its type, a constant, a partial struct or a condition, is inferred, so it still folds)
+    # (and not where an argument carries the checked module's own code: the callee runs it, so its body is the module's
+    # check, as an owner-only function's is; a singleton function of another module is a constant that settles nothing
+    # of the callee's own code, so it takes the stop)
+    root = closed_root(interp)
     if argtypes !== nothing
         for i = 2:length(argtypes)
             a = argtypes[i]
+            a isa Const && a.val isa Function && !carries_module_code(typeof(a.val), root) && continue
             (a isa Type || a isa TypeVar) || return nothing
         end
     end
+    for i = fi:length(ps)
+        carries_module_code(ps[i], root) && return nothing
+    end
     return closed_modular_result(interp, patype, rt, sv)
+end
+
+# The checked module of a package's check, or `nothing`
+closed_root(::AbstractInterpreter) = nothing
+closed_root(interp::NativeInterpreter) = (c = interp.closed; c isa ClosedCheck ? c.root : nothing)
+
+# Whether a module is `root` or within it
+function module_within(m::Module, root::Module)
+    while true
+        m === root && return true
+        p = parentmodule(m)
+        p === m && return false
+        m = p
+    end
+end
+
+# Whether a type carries code of the module `root` at any depth (traits §14.3): a function or closure of the module, a
+# type of the module as a value (`Type{X}`: its constructors are the module's code), or a value of a type of the module
+# that has a call method of the module's. A call that takes such an argument runs the module's code in its callee, so a
+# declaration does not settle it (the review of FT-S3, V1).
+function carries_module_code(@nospecialize(p), @nospecialize(root), depth::Int = 0)
+    root isa Module || return false
+    depth > 8 && return false
+    p isa Union && return carries_module_code(p.a, root, depth + 1) || carries_module_code(p.b, root, depth + 1)
+    p isa UnionAll && return carries_module_code(p.body, root, depth + 1)
+    if isvarargtype(p)
+        return isdefined(p, :T) && carries_module_code(unwrapva(p), root, depth + 1)
+    end
+    p isa DataType || return false
+    if p.name === Type.body.name
+        T = p.parameters[1]
+        T isa DataType && module_within(T.name.module, root) && return true
+        T isa UnionAll && (u = unwrap_unionall(T); u isa DataType && module_within(u.name.module, root)) && return true
+    elseif module_within(p.name.module, root)
+        p <: Function && return true
+        if isconcretetype(p)
+            m = _findsup(Tuple{p, Vararg{Any}}, nothing, get_world_counter())[1]
+            m isa MethodMatch && module_within(m.method.module, root) && return true
+        end
+    end
+    for q in p.parameters
+        carries_module_code(q, root, depth + 1) && return true
+    end
+    return false
 end
 
 # Whether a package's check stops at declarations (traits §14.3): a package's check, unless its control asks otherwise
@@ -334,9 +386,16 @@ function declared_entries_trusted(tn::Core.TypeName)
         p === r && break
         r = p
     end
+    # (a package's: only the declared functions the check read, which the mark lists, the review of FT-S3, V3)
     isdefined(m, :__tw_check_passed__) || return false
     v = getglobal(m, :__tw_check_passed__)
-    return v isa RefValue{Bool} && v[]
+    v isa RefValue{Any} || return false
+    tns = v[]
+    tns isa Vector{Any} || return false
+    for x in tns
+        x === tn && return true
+    end
+    return false
 end
 
 # The check stops at a declaration (traits §14.3, §10.5; the design note, rule 26): a call at types that settle it, within
@@ -354,7 +413,10 @@ function closed_modular_result(interp::AbstractInterpreter, @nospecialize(atype)
     mi = specialize_method(match)
     ci = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), nothing, mi, world, world)
     out = nothing
-    if ci isa CodeInstance
+    # (narrowed by Julia's cache only where the call's types are a dispatch tuple, so dispatch is decided by them: at an
+    # abstract argument other methods take the call, and the method `findsup` returns is not the call's, the review of
+    # FT-S3, V2)
+    if ci isa CodeInstance && isdispatchtuple(atype)
         crt = cached_return_type(ci)
         # (a callee whose result is a condition on its arguments: inferred, the condition kept)
         (crt isa InterConditional || crt isa InterMustAlias || crt isa PartialOpaque) && return nothing

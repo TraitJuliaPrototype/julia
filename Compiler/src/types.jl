@@ -448,11 +448,14 @@ mutable struct ClosedCheck
     # the calls the check settled so, `(caller instance, the call's types, the method that covers them)`: the library
     # carries a checked package's residuals up to the caller's check (traits §14.3)
     settled::Vector{Any}
+    # the checked module (a package's check), or `nothing`: a call whose argument carries its code is never settled by a
+    # declaration (`carries_module_code`)
+    root::Any
 end
 ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
-            unopt::Bool = false, modular::Bool = package) =
+            unopt::Bool = false, modular::Bool = package, @nospecialize(root = nothing)) =
     ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[],
-                hook, assumed, Any[], unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, modular, Any[])
+                hook, assumed, Any[], unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, modular, Any[], root)
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();
