@@ -754,6 +754,9 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             ssa = insert_node_here!(compact, NewInstruction(check, typ, line))
         else
             ssa = insert_node_here!(compact, NewInstruction(stmt, fallback_rt === nothing ? typ : Any, line))
+            # (a package's check: an operation's call past the candidates is one a program's build branches over the
+            # members it has, as at a set with no member yet: resolved, traits §14.3)
+            fallback_rt !== nothing && closed_package(interp) && add_flag!(compact[ssa], IR_FLAG_OPEN_SET)
         end
         if fallback_rt !== nothing
             # the split's last branch: the dynamic call, its result asserted to the declared result
