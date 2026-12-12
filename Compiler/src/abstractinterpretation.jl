@@ -254,7 +254,8 @@ end
 # type. A call with keywords (`Core.kwcall`) falls under an entry where its positional types do and each keyword is
 # declared, its type within the declared one. `nothing` where the function has no entry, no argument is open
 # (`declared_open_argument`), or no entry applies.
-function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype), sv::AbsIntState)
+function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype), sv::AbsIntState,
+                              argtypes::Union{Nothing,Vector{Any}} = nothing)
     tt = unwrap_unionall(atype)
     tt isa DataType || return nothing
     ps = tt.parameters
@@ -304,6 +305,14 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
         rt = rt === nothing ? r : typeintersect(rt, r)
     end
     (modular && rt !== nothing) || return rt
+    # (a declaration settles a call's target and type, not what inference knows beyond them: a call with an argument
+    # known beyond its type, a constant, a partial struct or a condition, is inferred, so it still folds)
+    if argtypes !== nothing
+        for i = 2:length(argtypes)
+            a = argtypes[i]
+            (a isa Type || a isa TypeVar) || return nothing
+        end
+    end
     return closed_modular_result(interp, patype, rt, sv)
 end
 
@@ -347,8 +356,10 @@ function closed_modular_result(interp::AbstractInterpreter, @nospecialize(atype)
     out = nothing
     if ci isa CodeInstance
         crt = cached_return_type(ci)
+        # (a callee whose result is a condition on its arguments: inferred, the condition kept)
+        (crt isa InterConditional || crt isa InterMustAlias || crt isa PartialOpaque) && return nothing
         if widenconst(crt) <: rt && widenconst(crt) !== Union{}
-            out = (crt isa InterConditional || crt isa InterMustAlias || crt isa PartialOpaque) ? widenconst(crt) : crt
+            out = crt
         else
             # (a cached result disjoint from the declaration: the method breaks it, so the call is inferred and what
             # follows is checked at what the method returns, traits §6.8)
@@ -1721,7 +1732,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # declared result, the dynamic call and the check (`handle_declared_result!`); a result `Nothing` is not used.
     # (trusted as an operation's: a member's own instance is checked against no declaration, §7.4)
     if operation
-        dcrt = declared_call_result(interp, atype, sv)
+        dcrt = declared_call_result(interp, atype, sv, argtypes)
         if dcrt !== nothing
             # (in a package's check the dynamic call is one a program's build branches over the members at: resolved)
             pk = closed_package(interp)
