@@ -441,11 +441,18 @@ mutable struct ClosedCheck
     # the optimizer), or `nothing`: a package's check reads its type tests from its own inference, not from a second
     # reading (traits §14.1; GT-39, proposal (a))
     unopt::Union{Nothing,IdDict{MethodInstance,CodeInfo}}
+    # a package's check stops at a declaration (traits §14.3, §10.5): a call whose types lie within a declared signature of
+    # a function whose methods are held to it is settled by it at any argument types, and the callee is not inferred
+    # (`closed_modular_result`); off for a measurement's control
+    modular::Bool
+    # the calls the check settled so, `(caller instance, the call's types, the method that covers them)`: the library
+    # carries a checked package's residuals up to the caller's check (traits §14.3)
+    settled::Vector{Any}
 end
 ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
-            unopt::Bool = false) =
+            unopt::Bool = false, modular::Bool = package) =
     ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[],
-                hook, assumed, Any[], unopt ? IdDict{MethodInstance,CodeInfo}() : nothing)
+                hook, assumed, Any[], unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, modular, Any[])
 ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();

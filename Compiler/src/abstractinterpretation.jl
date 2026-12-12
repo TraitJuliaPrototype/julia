@@ -282,7 +282,10 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
             break
         end
     end
-    open || return nothing
+    # (no open argument: a package's check stops at the declaration of a function whose methods are held to it, traits
+    # §14.3; every other code reads none, as before)
+    modular = !open
+    modular && !(closed_modular(interp) && declared_entries_trusted(tn)) && return nothing
     patype = atype
     if fi == 4
         pps = Any[ft]
@@ -300,7 +303,63 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
         r = declared_result_at(sig, e[2], patype)
         rt = rt === nothing ? r : typeintersect(rt, r)
     end
-    return rt
+    (modular && rt !== nothing) || return rt
+    return closed_modular_result(interp, patype, rt, sv)
+end
+
+# Whether a package's check stops at declarations (traits §14.3): a package's check, unless its control asks otherwise
+closed_modular(::AbstractInterpreter) = false
+closed_modular(interp::NativeInterpreter) = (c = interp.closed; c isa ClosedCheck && c.package && c.modular)
+
+# Whether the methods of the function whose type's TypeName is `tn` are held to its declared signatures, so that a call
+# within one may be settled by it (traits §14.3, §10.5): Base's and Core's, each method within by Base's gate; and a
+# fully typed module's whose package check passed, which the library marks in the module (`__tw_check_passed__`, kept in
+# its image, which loads only with the dependencies it was checked with)
+function declared_entries_trusted(tn::Core.TypeName)
+    m = tn.module
+    r = m
+    while true
+        p = parentmodule(r)
+        p === r && break
+        r = p
+    end
+    (r === Core || r === Base) && return true
+    isdefined(m, :__tw_check_passed__) || return false
+    v = getglobal(m, :__tw_check_passed__)
+    return v isa RefValue{Bool} && v[]
+end
+
+# The check stops at a declaration (traits §14.3, §10.5; the design note, rule 26): a call at types that settle it, within
+# a trusted declared signature, takes the declared result and its callee is not inferred, where a method covers the call
+# (else the call is inferred, and its "no method" found, rule 15). The result is the declared one narrowed by the callee's
+# result where Julia's own cache holds one valid in the check's world; with none, only a concrete declared result settles
+# the call (a set or `Type` as the result types nothing the code after it can use, and the callee is inferred). `nothing`
+# where the call is not settled so.
+function closed_modular_result(interp::AbstractInterpreter, @nospecialize(atype), @nospecialize(rt), sv::AbsIntState)
+    has_free_typevars(atype) && return nothing
+    match = findsup(atype, method_table(interp))[1]
+    match === nothing && return nothing
+    match = match::MethodMatch
+    world = get_inference_world(interp)
+    mi = specialize_method(match)
+    ci = ccall(:jl_rettype_inferred, Any, (Any, Any, UInt, UInt), nothing, mi, world, world)
+    out = nothing
+    if ci isa CodeInstance
+        crt = cached_return_type(ci)
+        if widenconst(crt) <: rt && widenconst(crt) !== Union{}
+            out = (crt isa InterConditional || crt isa InterMustAlias || crt isa PartialOpaque) ? widenconst(crt) : crt
+        else
+            t = typeintersect(widenconst(crt), rt)
+            t === Union{} || (out = t)
+        end
+    end
+    if out === nothing
+        (isconcretetype(rt) || rt === Nothing) || return nothing
+        out = rt
+    end
+    closed = (interp::NativeInterpreter).closed::ClosedCheck
+    push!(closed.settled, Any[frame_instance(sv), atype, match.method])
+    return out
 end
 
 # Whether an argument's type leaves a call unsettled, so that the call reads a declaration (compiler §6.8, §7.1): a
@@ -1662,9 +1721,11 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         if dcrt !== nothing
             # (in a package's check the dynamic call is one a program's build branches over the members at: resolved)
             pk = closed_package(interp)
-            dcrt === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true, pk)))
-            dceffects = dcrt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
-            return Future(CallMeta(dcrt, Any, dceffects, DeclaredResultInfo(dcrt, true, pk)))
+            # (a call the check stops at may take a constant Julia's cache holds: the check's info is its type)
+            dct = widenconst(dcrt)
+            dct === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true, pk)))
+            dceffects = dct === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
+            return Future(CallMeta(dcrt, Any, dceffects, DeclaredResultInfo(dct, true, pk)))
         end
     end
     # (a closed build lists the methods a call at a value known only by its trait takes, up to the
