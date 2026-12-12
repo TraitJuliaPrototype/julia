@@ -230,12 +230,27 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     return rt
 end
 
+# The TypeName that keeps the declared signatures of a call whose callee's type is `ft` (compiler §6.8): a function's
+# type's; for a type's constructor (`ft` is `Type{X}`, `IteratorSize(T)`, traits §10.6), `X`'s own. `nothing` for any
+# other callee type. A constructor's entries and its instances' calls share `X`'s TypeName: each reader takes the entries
+# whose signature holds the call.
+function declared_typename(@nospecialize(ft))
+    ft isa DataType || return nothing
+    if ft.name === Type.body.name
+        X = ft.parameters[1]
+        X isa TypeVar && return nothing
+        u = unwrap_unionall(X)
+        return u isa DataType ? u.name : nothing
+    end
+    return ft.name
+end
+
 # The declared result of the function of type `ft` at the call's types `atype` (traits §6.5, §10.4): the intersection
 # of the declared results of the entries the call falls under, read from the function type's TypeName; `nothing`
 # where it has none or none applies. (An operation of a contract is called without keywords.)
 function declared_function_result(@nospecialize(ft), @nospecialize(atype))
-    ft isa DataType || return nothing
-    tn = ft.name
+    tn = declared_typename(ft)
+    tn === nothing && return nothing
     isdefined(tn, :declared) || return nothing
     rt = nothing
     for e in tn.declared::SimpleVector
@@ -269,8 +284,8 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
         ft = ps[3]
         fi = 4
     end
-    ft isa DataType || return nothing
-    tn = ft.name
+    tn = declared_typename(ft)
+    tn === nothing && return nothing
     isdefined(tn, :declared) || return nothing
     # (after the slot's read: a call of a function with no declaration, every call of plain code today, asks nothing more)
     reads_declarations(interp, sv) || return nothing

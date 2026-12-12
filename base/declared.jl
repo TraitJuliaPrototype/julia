@@ -110,11 +110,13 @@ for K in (Core.Dynamic, Core.Compiled)
     end
 end
 
-# `declare(f, sig, rt; vars, kw)`: the entry `svec(sig, rt, kw, Base, file, line)` on `f`'s TypeName (compiler §6.8),
+# `declare(f, sig, rt; vars, kw)`: the entry `svec(sig, rt, kw, Base, file, line)` on `f`'s TypeName, a type's own for a
+# constructor (compiler §6.8),
 # `sig` and `rt` in the variables `vars`, the signature wrapped in those it names. The runtime checks the entry's
 # shape; the nesting of two entries and Base's own methods are checked by the gate.
 function _declare_base(@nospecialize(f), @nospecialize(argtypes::Tuple), @nospecialize(rt), vars::Tuple, line::Int)
-    sig = Tuple{typeof(f), argtypes...}
+    # (a type called as a constructor, `IteratorSize(T)`: its callee type is `Type{f}`, its entries on its own TypeName)
+    sig = Tuple{f isa Type ? Type{f} : typeof(f), argtypes...}
     for v in reverse(vars)
         sig = UnionAll(v::TypeVar, sig)
     end

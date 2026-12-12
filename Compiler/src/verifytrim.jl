@@ -18,7 +18,7 @@ using ..Compiler:
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
-     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM, has_standin,
+     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM, has_standin, declared_typename,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -753,9 +753,9 @@ function verify_declared_disjoint_desc(stmt::Expr, codeinfo::CodeInfo, sptypes::
         Base.string(sig)
     decl = ""
     if call isa DataType && call <: Tuple && length(call.parameters) >= 1
-        F = call.parameters[1]
-        if F isa DataType && isdefined(F.name, :declared)
-            for e in F.name.declared::SimpleVector
+        tn = declared_typename(call.parameters[1])
+        if tn !== nothing && isdefined(tn, :declared)
+            for e in tn.declared::SimpleVector
                 e = e::SimpleVector
                 if call <: e[1]
                     decl = Base.string(" of `", form(Base.unwrap_unionall(e[1])), "::", e[2], "`")
