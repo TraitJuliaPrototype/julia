@@ -93,40 +93,44 @@ let Z = TypeVar(:Z, Equatable)
     end
 end
 Core.@latestworld
-# Base's equality family at a kept form of `Equatable` (lowering §2): `==` and `isequal` at two members, each kept form
-# opened to its object at either argument and at both, and `hash`, so a box compares and hashes as the value it holds and
-# `isequal(a, b)` implies `hash(a) == hash(b)`. Marked so that Julia makes no forwarder for them and the library reads
-# them as the contract's own.
-# (`isequal` is `Ordered`'s operation too: the family is one unit at a kept form, traits §10.6, so its forwarders take a
-# kept form of either set, one method per form, where two sets' own would be ambiguous at a box of a member of both)
-for (f, E) in ((==, Equatable), (isequal, Union{Equatable, Order.Ordered})), K in (Core.Dynamic, Core.Compiled)
-    @eval function (::typeof($f))(a::$K{<:$E}, b::$E)
+# Base's equality family at a kept form of `Equatable` or `Ordered` (lowering §2; traits §10.6, "the equality family is
+# one unit at a kept form"): `==`, `isequal` and `isless` at two values, each kept form opened to its object at either
+# argument and at both, and `hash`, so a box compares, orders and hashes as the value it holds and `isequal(a, b)` implies
+# `hash(a) == hash(b)`. One method per form for both sets, where two sets' own would be ambiguous at a box of a member of
+# both (`IntegerLike` refines both). Each asserts its declared result: `isequal` and `isless` a `Bool`, `hash` a `UInt`,
+# `==` a `Bool` where both objects are `Equatable` (its declaration at two members), else what it returns (a `BoolLike`).
+# Marked so that Julia makes no forwarder for them and the library reads them as the contract's own.
+const _EqFamily = Union{Equatable, Order.Ordered}
+_eqresult(r, a, b) = (a isa Equatable && b isa Equatable) ? r::Bool : r
+for f in (==, isequal, isless), K in (Core.Dynamic, Core.Compiled)
+    @eval function (::typeof($f))(a::$K{<:_EqFamily}, b::_EqFamily)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        $f(getfield(a, :object), b)::Bool
+        $(f === (==) ? :(_eqresult($f(getfield(a, :object), b), getfield(a, :object), b)) : :($f(getfield(a, :object), b)::Bool))
     end
-    @eval function (::typeof($f))(a::$E, b::$K{<:$E})
+    @eval function (::typeof($f))(a::_EqFamily, b::$K{<:_EqFamily})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        $f(a, getfield(b, :object))::Bool
+        $(f === (==) ? :(_eqresult($f(a, getfield(b, :object)), a, getfield(b, :object))) : :($f(a, getfield(b, :object))::Bool))
     end
     for K2 in (Core.Dynamic, Core.Compiled)
-        @eval function (::typeof($f))(a::$K{<:$E}, b::$K2{<:$E})
+        @eval function (::typeof($f))(a::$K{<:_EqFamily}, b::$K2{<:_EqFamily})
             $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
-            $f(getfield(a, :object), getfield(b, :object))::Bool
+            $(f === (==) ? :(_eqresult($f(getfield(a, :object), getfield(b, :object)), getfield(a, :object), getfield(b, :object))) :
+                           :($f(getfield(a, :object), getfield(b, :object))::Bool))
         end
     end
 end
-# (`isequal` and `hash` are declared functions, no operation of the set: each forwarder asserts its declared result, as a
-# fully typed caller does, rule 22; `hash` of one argument too, which a type may define apart)
+# (`isequal` and `hash` are declared functions, no operation of `Equatable`: each forwarder asserts its declared result,
+# as a fully typed caller does, rule 22; `hash` of one argument too, which a type may define apart)
 for K in (Core.Dynamic, Core.Compiled)
-    @eval function hash(a::$K{<:Equatable}, h::UInt)
+    @eval function hash(a::$K{<:_EqFamily}, h::UInt)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         hash(getfield(a, :object), h)::UInt
     end
-    @eval function hash(a::$K{<:Equatable})
+    @eval function hash(a::$K{<:_EqFamily})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         hash(getfield(a, :object))::UInt
@@ -405,7 +409,7 @@ _base_trait!(Arithmetic, (Additive,), ((:*, *, ((:a, :Arithmetic), (:b, :Self)),
                                        (:one, one, ((:a, :Arithmetic),), :Self, true),
                                        (:oftype, oftype, ((:a, :Arithmetic), (:n, :Int)), :Self, true)))
 Core.@latestworld
-_base_trait!(Order.Ordered, (), ((:isless, isless, ((:a, :Ordered), (:b, :Self)), :Bool, true),
+_base_trait!(Order.Ordered, (), ((:isless, isless, ((:a, :Ordered), (:b, :Self)), :Bool, false),
                                  (:isequal, isequal, ((:a, :Ordered), (:b, :Self)), :Bool, false)))
 Core.@latestworld
 _base_trait!(Bounded, (), ((:typemin, typemin, ((:a, :Bounded),), :Self, true),
