@@ -248,8 +248,6 @@ function standin_set(@nospecialize(p))
     s = p.super
     while s isa DataType && s !== Any
         ccall(:jl_is_open_set, Cint, (Any,), s) != 0 && return s
-        # (a stand-in under an intersection `All{X, Y}`: its components' entries, `operation_entries!`)
-        s.name === (unwrap_unionall(Core.All)::DataType).name && return s
         s = s.super
     end
     return nothing
