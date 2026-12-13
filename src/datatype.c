@@ -936,9 +936,10 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
     size_t mq = jl_set_membership_query_world(world);
     // under strict mode in a session, the library reports the ambiguities after the load
     int collect = jl_atomic_load_relaxed(&strict_memberships) && !jl_generating_output();
-    jl_array_t *found = NULL;
+    jl_array_t *found = NULL, *vpairs = NULL;
     jl_value_t *msg = NULL;
-    JL_GC_PUSH2(&found, &msg);
+    JL_GC_PUSH3(&found, &msg, &vpairs);
+    vpairs = jl_alloc_vec_any(0); // the (member, set) pairs whose variable replays ran (gf.c, compiler §5.5)
     for (size_t i = 0; i + 1 < n; i += 2) {
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
@@ -953,7 +954,9 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
             if (bottom_holds)
                 jl_membership_log_skip(en->member, en->instance, world, 1);
             int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
+            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs);
             jl_membership_dispatch_walk(en->member, en->instance, world);
+            jl_membership_activation_context(~(size_t)0, NULL);
             jl_deep_ending_pop(pushed);
         }
         if (!collect) {

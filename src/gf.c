@@ -2916,6 +2916,8 @@ struct membership_stats {
     size_t activation_bottoms; // a pattern bounded by a set of the image walked all the same: its bottom instance holds a value
     size_t derived;            // the entries through a pattern bounded by a set, summed over the walks
     size_t derived_max;        // the most such entries one walk had
+    size_t activation_vcut_image;  // the activation's cut: a set of the image the variable replays leave out (§5.5)
+    size_t activation_vcut_repeat; // the activation's cut: a (member, set) whose variable replays ran already
 };
 static struct membership_stats membership_stats;
 
@@ -2934,6 +2936,8 @@ JL_DLLEXPORT size_t jl_membership_stat(int which)
     case 8: return membership_stats.activation_bottoms;
     case 9: return membership_stats.derived;
     case 10: return membership_stats.derived_max;
+    case 11: return membership_stats.activation_vcut_image;
+    case 12: return membership_stats.activation_vcut_repeat;
     default: return 0;
     }
 }
@@ -5192,6 +5196,65 @@ static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t
 
 // The methods with a variable bound by an argument's parameters (listed under `jl_emptysvec`), each at each set of
 // `sets` in the variable: [method, signature, ...] appended to `out`.
+// The activation's context for the variable replays (compiler §5.5), set by `jl_memberships_activated` under the world
+// counter's lock while an image's memberships are walked: the image's blob, and the (member, set) pairs whose variable
+// replays ran in this activation ([member, set, ...], rooted by the caller). A control for measurements turns each part
+// off: bit 1 the pairs run once, bit 2 the image's sets left out.
+static size_t activation_blob = ~(size_t)0;
+static jl_array_t *activation_vpairs = NULL;
+static int activation_cut_mask = 3;
+JL_DLLEXPORT int jl_set_membership_activation_cut(int mask)
+{
+    int old = activation_cut_mask;
+    activation_cut_mask = mask;
+    return old;
+}
+void jl_membership_activation_context(size_t idx, jl_array_t *vpairs) JL_NOTSAFEPOINT
+{
+    activation_blob = idx;
+    activation_vpairs = vpairs;
+}
+
+// The sets at which a walk at an image's activation replays the methods whose variable another argument binds. Such a
+// replay's signature has the set where the other argument binds the variable, in an invariant position (`Array{X}`,
+// `Type{X}`), and only a call at that signature can change (a call at a wider one matched the method before):
+// - a set the image defines is left out: code compiled before the image does not name it, and the image's own code
+//   is validated with its memberships in force;
+// - a (member, set) whose replays ran already in this activation is left out: the signature is the method's with the
+//   set and the member, every walk of the activation runs in the same world, and the first replay ended what it meets.
+static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets)
+{
+    if (activation_blob == ~(size_t)0 || activation_cut_mask == 0)
+        return sets;
+    jl_array_t *vsets = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&vsets);
+    for (size_t k = 0; k < jl_array_nrows(sets); k++) {
+        jl_value_t *X = jl_array_ptr_ref(sets, k);
+        jl_value_t *Xuw = jl_unwrap_unionall(X);
+        if ((activation_cut_mask & 2) && jl_is_datatype(Xuw)) {
+            jl_typename_t *tn = ((jl_datatype_t*)Xuw)->name;
+            if (tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == activation_blob) {
+                membership_stats.activation_vcut_image++;
+                continue;
+            }
+        }
+        if ((activation_cut_mask & 1) && activation_vpairs != NULL) {
+            int seen = 0;
+            for (size_t i = 0; i + 1 < jl_array_nrows(activation_vpairs) && !seen; i += 2)
+                seen = jl_array_ptr_ref(activation_vpairs, i) == member && jl_array_ptr_ref(activation_vpairs, i + 1) == X;
+            if (seen) {
+                membership_stats.activation_vcut_repeat++;
+                continue;
+            }
+            jl_array_ptr_1d_push(activation_vpairs, member);
+            jl_array_ptr_1d_push(activation_vpairs, X);
+        }
+        jl_array_ptr_1d_push(vsets, X);
+    }
+    JL_GC_POP();
+    return vsets;
+}
+
 static void bound_variable_targets(jl_value_t *member, jl_array_t *sets, jl_array_t *out)
 {
     jl_array_t *ms = NULL;
@@ -5440,7 +5503,7 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     // 7 loctag, 8 isect, 9 isect2. JL_GC_PUSHARGS slots hold the values themselves,
     // so the address-taking consumers below point at &gc[k] directly.
     jl_value_t **gc;
-    JL_GC_PUSHARGS(gc, 12);
+    JL_GC_PUSHARGS(gc, 13);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
@@ -5466,7 +5529,8 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     // the methods with a variable bound by an argument's parameters (`_setindex!(::Array{T}, ::T, ::Int)`), each at
     // the signature where the membership makes it apply: [method, signature, ...] after the methods at a set
     jl_array_t *vt = (jl_array_t*)(gc[11] = (jl_value_t*)jl_alloc_vec_any(0));
-    bound_variable_targets(member, sets, vt);
+    jl_array_t *vsets = (jl_array_t*)(gc[12] = (jl_value_t*)activation_variable_sets(member, sets));
+    bound_variable_targets(member, vsets, vt);
     size_t ntargets = jl_array_nrows(targets);
     size_t nall = ntargets + jl_array_nrows(vt) / 2;
     int rlog = membership_replay_log();
