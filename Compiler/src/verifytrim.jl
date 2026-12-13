@@ -19,6 +19,7 @@ using ..Compiler:
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
      IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM, has_standin, declared_typename,
+     closed_drop_kept_bindings,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -402,6 +403,12 @@ function verify_no_method(interp::NativeInterpreter, stmt::Expr, codeinfo::CodeI
     tt === Union{} && return ""
     result = findall(tt, method_table(interp); limit = -1)
     result === nothing && return ""      # (more methods than a lookup lists: some apply)
+    # (a method that would bind a variable bounded by a same-type trait at a kept form is no match, traits §10.6)
+    kept = closed_drop_kept_bindings(interp, result)
+    if !isempty(result.matches) && isempty(kept.matches)
+        return string("no method: the call binds a variable bounded by a trait with a same-type operation at a kept form ",
+                      "(traits §10.6): two boxes may hold two members; open the boxes (`unwrap`) where the values are known")
+    end
     isempty(result.matches) || return ""
     # (a lookup at concrete types lists no method where the call is ambiguous: the ambiguous ones, asked apart)
     if isdispatchtuple(tt)

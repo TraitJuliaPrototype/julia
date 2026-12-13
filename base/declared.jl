@@ -32,24 +32,20 @@ Core.@latestworld
 
 # The numeric hierarchy and the order (traits §10.1, §10.6): sets of Base's, their operations Base's functions over
 # Base's types, declared here with what `@trait` makes (lowering §2), below. Declared first, so that the equality family's
-# kept forms (next) take `Ordered`'s `isequal` with `Equatable`'s. `Ordered` is declared in Base's module of orders,
-# `Base.Order`: Base's own `Ordered` is a value of the `OrderStyle` trait (`traits.jl`).
-for (M, name) in ((Base, :Additive), (Base, :Arithmetic), (Order, :Ordered), (Base, :Bounded), (Base, :IntegerLike),
-                  (Base, :FloatLike))
-    Core.declare_global(M, name, false)
+# kept forms (next) take `Comparable`'s `isequal` with `Equatable`'s. (`Base.Ordered` names `OrderStyle`'s value.)
+for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike)
+    Core.declare_global(Base, name, false)
 end
 Core.@latestworld
-for (M, name) in ((Base, :Additive), (Base, :Arithmetic), (Order, :Ordered), (Base, :Bounded), (Base, :IntegerLike),
-                  (Base, :FloatLike))
-    local t = Core._abstracttype(M, name, Core.svec())
+for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike)
+    local t = Core._abstracttype(Base, name, Core.svec())
     ccall(:jl_set_open_set, Cvoid, (Any,), t)
     Core._setsuper!(t, Any)
     Core._typebody!(false, t)
-    Core.declare_const(M, name, t)
+    Core.declare_const(Base, name, t)
 end
-public Additive, Arithmetic, Bounded, IntegerLike, FloatLike
+public Additive, Arithmetic, Comparable, Bounded, IntegerLike, FloatLike
 Core.@latestworld
-Core.eval(Order, Expr(:public, :Ordered))
 
 """
     Equatable
@@ -93,7 +89,7 @@ let Z = TypeVar(:Z, Equatable)
     end
 end
 Core.@latestworld
-# Base's equality family at a kept form of `Equatable` or `Ordered` (lowering §2; traits §10.6, "the equality family is
+# Base's equality family at a kept form of `Equatable` or `Comparable` (lowering §2; traits §10.6, "the equality family is
 # one unit at a kept form"): `==`, `isequal` and `isless` at two values, each kept form opened to its object at either
 # argument and at both, and `hash`, so a box compares, orders and hashes as the value it holds and `isequal(a, b)` implies
 # `hash(a) == hash(b)`. Each asserts its declared result. `isequal`, `isless` and `hash`, whose results are declared for
@@ -101,9 +97,9 @@ Core.@latestworld
 # its forwarders are each set's, asserting a `Bool` at `Equatable`'s, and at their intersection (`IntegerLike`, `FloatLike`
 # refine both), whose members are `Equatable`, one joint method per form, where the two sets' own would be ambiguous.
 # Marked so that Julia makes no forwarder for them and the library reads them as the contract's own.
-const _EqFamily = Union{Equatable, Order.Ordered}
+const _EqFamily = Union{Equatable, Comparable}
 for (f, E, assert) in ((isequal, _EqFamily, true), (isless, _EqFamily, true), (==, Equatable, true),
-                       (==, Order.Ordered, false), (==, Core.All{Tuple{Equatable, Order.Ordered}}, true)),
+                       (==, Comparable, false), (==, Core.All{Tuple{Equatable, Comparable}}, true)),
     K in (Core.Dynamic, Core.Compiled)
     ret(call) = assert ? :($call::Bool) : call
     @eval function (::typeof($f))(a::$K{<:$E}, b::$E)
@@ -222,7 +218,7 @@ _declare_base(read,         (IO, Type{UInt8}),         UInt8,             (), @_
 _declare_base(unsafe_write, (IO, Ptr{UInt8}, UInt),    Union{Int, UInt},  (), @__LINE__)
 _declare_base(unsafe_read,  (IO, Ptr{UInt8}, UInt),    Nothing,           (), @__LINE__)
 
-# --- Base's traits: the numeric hierarchy, `Ordered`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
+# --- Base's traits: the numeric hierarchy, `Comparable`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
 # lowering §2, §10) ---------------------------------------------------------------------------------------------------
 # Their operations are Base's functions over Base's types, and only `length`'s owner declares `length`'s signature: so
 # they are Base's, declared here with what `@trait` makes for a library's trait (lowering §2): the open set, its
@@ -272,8 +268,8 @@ Core.@latestworld
 """
     Additive
 
-Addition closed over a type (traits §10.6): `a + b`, `a - b` with `b` of the same type, and `zero(a)`, each a value of
-the type. The contract is same-type: a member's `+` at two of its values returns its own type, and may wrap at the
+Addition closed over a type (traits §10.6): `a + b`, `a - b` with `b` of the same type, and `zero(a)` and `zero(T)` at
+the member's type, each a value of the type. The contract is same-type: a member's `+` at two of its values returns its own type, and may wrap at the
 member's width (the fixed-width integers add modulo 2^n). Laws: `+` is commutative; `zero(a)` is its identity under
 `==`; for the members whose `+` is exact (the integers, `Rational`), `+` is associative and `(a + b) - b == a`. It
 leaves equality and order out: a symbolic number, whose `==` is an expression, is an `Additive`. Base's members: by
@@ -288,20 +284,20 @@ A ring's operations closed over a type (traits §10.6): those of `Additive`, `a 
 `one(a)`, and `oftype(a, n::Int)`, the `Int` `n` as a value of the type (which may raise `InexactError`). Laws: `*` is
 commutative; `one(a)` is its identity; `oftype(a, 0) == zero(a)`, `oftype(a, 1) == one(a)`; for the members whose
 arithmetic is exact, `*` is associative and distributes over `+`. Base's members: `IntegerLike` and `FloatLike`
-members, `Rational` of the integers, `Complex` of the integers and floats. A set of Base's.
+members, `Rational` of the integers, `Complex` of the integers, the floats and the rationals. A set of Base's.
 """
 Arithmetic
 
 """
-    Base.Order.Ordered
+    Base.Comparable
 
 A total order (traits §10.6): `isless(a, b)` and `isequal(a, b)` with `b` of the same type, each a `Bool`. Laws: exactly
 one of `isless(a, b)`, `isless(b, a)`, `isequal(a, b)` holds, and `isless` is transitive. `Float64` is a member: `NaN`
 is last, `-0.0` before `0.0`. `<` stays IEEE and outside the trait; sorting calls `isless`. Base's members: by
-`IntegerLike` and `FloatLike`, and `Rational` of the integers. A set of Base's, in `Base.Order` (Base's `Ordered` is a
-value of `OrderStyle`); the library's BaseTraits exports it as `Ordered`.
+`IntegerLike` and `FloatLike`, and `Rational` of the integers. A set of Base's, exported by the library's BaseTraits
+(`Base.Ordered` names `OrderStyle`'s value).
 """
-Order.Ordered
+Comparable
 
 """
     Bounded
@@ -313,7 +309,7 @@ The least and the greatest value of a type (traits §10.6): `typemin(a)`, `typem
 Bounded
 
 """
-    IntegerLike <: All{Arithmetic, Equatable, Ordered}
+    IntegerLike <: All{Arithmetic, Equatable, Comparable}
 
 An integer type's values (traits §10.1): `Arithmetic` (`n + m`, `n - m`, `n * m` with `m` of the same type, `zero(n)`,
 `one(n)`, `oftype(n, 3)`), mixed with an `Int` through Julia's promotion (`n + 1`, a value known as `IntegerLike` only),
@@ -325,10 +321,12 @@ order kept by `+`) hold for the members that do not wrap, `BigInt`. Base's membe
 IntegerLike
 
 """
-    FloatLike <: All{Arithmetic, Equatable, Ordered}
+    FloatLike <: All{Arithmetic, Equatable, Comparable}
 
 A floating-point type's values (traits §10.6): `Arithmetic`, `a / b` with `b` of the same type, `isnan(a)`, `eps(a)`
-(the gap to the next value, a value of the type), and `typemax(a)`, its infinity. `==` is IEEE's, a `Bool`; the order is
+(the gap to the next value, a value of the type), `typemax(a)`, its infinity, IEEE `a < b` and `a <= b` (a `NaN` compares
+false), `abs(a)`, `sqrt(a)`, with defaults `max`, `min`, `clamp`, `abs2` and `a ^ n` at an `Int` power, and
+`oftype(a, x::Float64)`, a literal or a `Float64` as a value of the type (a `Float32` member computes in `Float32`). `==` is IEEE's, a `Bool`; the order is
 `isless`'s (`NaN` last). Laws: `isnan(a) == !(a == a)`; `eps(a) > zero(a)` where `a` is finite; no value is greater than
 `typemax(a)` but `NaN`; `+` and `*` are commutative, not associative. Base's members: `Float16`, `Float32`, `Float64`,
 `BigFloat`. A set of Base's.
@@ -348,44 +346,57 @@ HasTLength
 
 # A parameterless trait of Base's (traits §10.6), as `@trait` makes one (lowering §2): its supertraits' memberships;
 # its operations for the compiler (compiler §4.1), each entry with the positions it types `Self` (bit 0 the result, bit i
-# the i-th argument), which a call at a stand-in under the set reads (compiler §7.1; traits §14.1); its contract as data
-# for the library's checks; the kept forms' memberships and forwarding methods, each operation at its declared
-# signature, `Self` the kept form at the receiver and the trait at every further argument, the operation called on the
-# object. `ops`: `(name, f, args, result, forward)`, `args` the arguments as `(name, type)`, the receiver first, each
-# type `:Self`, the trait's own name, or a type of Base's; `forward` false where the kept forms forward the function as
-# a family of sets (`isequal`, `typemax`), one method for both.
+# the i-th argument, `Self` or `Type{Self}`), which the compiler reads at a stand-in and at a set's value (compiler §7.1;
+# traits §10.6, §14.1); its contract as data for the library's checks; the kept forms' memberships and forwarding
+# methods, each operation at its declared signature, `Self` the kept form at the receiver and the trait at every
+# further argument, the operation called on the object. A kept form forwards no operation that types a second argument
+# `Self` (traits §10.6: at a value known only by its trait `Self` is not the trait, so two boxes are two members), and
+# none at the type (no object to open) or with a default (the default takes the kept form, a member). `ops`: `(name, f,
+# args, result, forward[, default])`, `args` the arguments as `(name, type)`, the receiver first, each type `:Self`,
+# `:TypeSelf` (`Type{Self}`), the trait's own name, or a type of Base's; `forward` false where the kept forms forward the
+# function as a family of sets (`isequal`, `typemax`), one method for both; `default` the default's method.
 function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
     xname = nameof(X)
-    ty(s::Symbol) = (s === :Self || s === xname) ? X : getglobal(Base, s)
-    # a set's name as the contract data writes it, evaluated in Base: `Order.Ordered` for the set of `Base.Order`
-    cname(S::Type) = parentmodule(S) === Base ? nameof(S) : Expr(:., nameof(parentmodule(S)), QuoteNode(nameof(S)))
+    T = TypeVar(:T, X)
+    ty(s::Symbol) = (s === :Self || s === xname) ? X : s === :TypeSelf ? Type{T} : getglobal(Base, s)
     for S in supers
         ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), X, S, Base, nothing, :self)
     end
     entries = Any[]
     cops = Any[]
-    for (name, f, args, result, forward) in ops
+    for op in ops
+        name, f, args, result, forward = op
+        default = length(op) >= 6 ? op[6] : nothing
         mark = result === :Self ? 1 : 0
         argtys = Any[]
+        attype = false
         for i in 1:length(args)
             an, at = args[i]
-            (at === :Self || (i == 1 && at === xname)) && (mark |= 1 << i)
+            (at === :Self || at === :TypeSelf || (i == 1 && at === xname)) && (mark |= 1 << i)
+            at === :TypeSelf && (attype = true)
             push!(argtys, ty(at))
         end
-        push!(entries, Core.svec(f, Tuple{typeof(f), argtys...}, ty(result), nothing, mark))
-        push!(cops, Core.svec(name, f, Core.svec(Any[Core.svec(an, at === xname ? cname(X) : at) for (an, at) in args]...),
-                              false, 1, result, Core.svec(), false))
+        sig = Tuple{typeof(f), argtys...}
+        attype && (sig = UnionAll(T, sig))
+        push!(entries, Core.svec(f, sig, attype && result === :Self ? T : ty(result), default, mark))
+        push!(cops, Core.svec(name, f, Core.svec(Any[Core.svec(an, at === :TypeSelf ? :(Type{Self}) : at) for (an, at) in args]...),
+                              false, 1, result, Core.svec(), default !== nothing))
     end
     ccall(:jl_set_contract_operations, Cvoid, (Any, Any), X, Core.svec(entries...))
     ccall(:jl_set_contract, Cvoid, (Any, Any), X,
-          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(Any[cname(S) for S in supers]...),
+          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(Any[nameof(S) for S in supers]...),
                     Core.svec(cops...), Core.svec(), Core.svec(), :none, Core.svec()))
     Z = TypeVar(:Z, X)
     for K in (Core.Dynamic, Core.Compiled)
         ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(Z, K{Z}), X, Base, :object, :field)
     end
-    for (name, f, args, result, forward) in ops, K in (Core.Dynamic, Core.Compiled)
+    for (k, op) in enumerate(ops), K in (Core.Dynamic, Core.Compiled)
+        name, f, args, result, forward = op
         forward || continue
+        length(op) >= 6 && op[6] !== nothing && continue
+        mark = (entries[k]::Core.SimpleVector)[5]::Int
+        any(i -> mark & (1 << i) != 0, 2:length(args)) && continue      # a second argument typed `Self`
+        any(a -> a[2] === :TypeSelf, args) && continue                  # an operation at the type
         fargs = Any[:(a::$K{<:$X})]
         cargs = Any[:(getfield(a, :object))]
         for i in 2:length(args)
@@ -405,32 +416,72 @@ end
 
 _base_trait!(Additive, (), ((:+, +, ((:a, :Additive), (:b, :Self)), :Self, true),
                             (:-, -, ((:a, :Additive), (:b, :Self)), :Self, true),
-                            (:zero, zero, ((:a, :Additive),), :Self, true)))
+                            (:zero, zero, ((:a, :Additive),), :Self, true),
+                            (:zero, zero, ((:t, :TypeSelf),), :Self, true)))
 Core.@latestworld
 _base_trait!(Arithmetic, (Additive,), ((:*, *, ((:a, :Arithmetic), (:b, :Self)), :Self, true),
                                        (:one, one, ((:a, :Arithmetic),), :Self, true),
                                        (:oftype, oftype, ((:a, :Arithmetic), (:n, :Int)), :Self, true)))
 Core.@latestworld
-_base_trait!(Order.Ordered, (), ((:isless, isless, ((:a, :Ordered), (:b, :Self)), :Bool, false),
-                                 (:isequal, isequal, ((:a, :Ordered), (:b, :Self)), :Bool, false)))
+_base_trait!(Comparable, (), ((:isless, isless, ((:a, :Comparable), (:b, :Self)), :Bool, false),
+                              (:isequal, isequal, ((:a, :Comparable), (:b, :Self)), :Bool, false)))
 Core.@latestworld
 _base_trait!(Bounded, (), ((:typemin, typemin, ((:a, :Bounded),), :Self, true),
                            (:typemax, typemax, ((:a, :Bounded),), :Self, false)))
 Core.@latestworld
-_base_trait!(IntegerLike, (Arithmetic, Equatable, Order.Ordered),
+_base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable),
              ((:+, +, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
               (:-, -, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
               (:*, *, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
               (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:Int, Int, ((:a, :IntegerLike),), :Int, true)))
 Core.@latestworld
-_base_trait!(FloatLike, (Arithmetic, Equatable, Order.Ordered),
+# `FloatLike`'s defaults (traits §10.6): methods at the set, which a member's own method of Base's at a closed type
+# outranks (compiler §5.2), so they serve a member with none; each from the contract's IEEE operations. `max` and `min`
+# give a `NaN` where either argument is one, as Base's do.
+# (marked as a trait's own methods: Julia makes no forwarder for them, and the library reads them as the contract's own)
+for (sig, body) in ((:(max(a::FloatLike, b::FloatLike)), :(isnan(a) ? a : isnan(b) ? b : a < b ? b : a)),
+                    (:(min(a::FloatLike, b::FloatLike)), :(isnan(a) ? a : isnan(b) ? b : b < a ? b : a)),
+                    (:(clamp(a::FloatLike, lo::FloatLike, hi::FloatLike)), :(min(max(a, lo), hi))),
+                    (:(abs2(a::FloatLike)), :(a * a)),
+                    (:(^(a::FloatLike, n::Int)), :(_floatlike_pow(a, n))))
+    @eval function $sig
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        $body
+    end
+end
+# `a ^ n` by squaring, from `*`, `one` and `/`
+function _floatlike_pow(a, n::Int)
+    n < 0 && return one(a) / _floatlike_pow(a, -n)
+    r = one(a)
+    x = a
+    while n > 0
+        (n & 1) == 1 && (r = r * x)
+        x = x * x
+        n >>= 1
+    end
+    return r
+end
+Core.@latestworld
+_base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
              ((:/, /, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               (:isnan, isnan, ((:a, :FloatLike),), :Bool, true),
               (:eps, eps, ((:a, :FloatLike),), :Self, true),
-              (:typemax, typemax, ((:a, :FloatLike),), :Self, false)))
+              (:typemax, typemax, ((:a, :FloatLike),), :Self, false),
+              (:<, <, ((:a, :FloatLike), (:b, :Self)), :Bool, true),
+              (:<=, <=, ((:a, :FloatLike), (:b, :Self)), :Bool, true),
+              (:abs, abs, ((:a, :FloatLike),), :Self, true),
+              (:sqrt, sqrt, ((:a, :FloatLike),), :Self, true),
+              (:oftype, oftype, ((:a, :FloatLike), (:x, :Float64)), :Self, true),
+              (:max, max, ((:a, :FloatLike), (:b, :Self)), :Self, true, which(max, Tuple{FloatLike, FloatLike})),
+              (:min, min, ((:a, :FloatLike), (:b, :Self)), :Self, true, which(min, Tuple{FloatLike, FloatLike})),
+              (:clamp, clamp, ((:a, :FloatLike), (:lo, :Self), (:hi, :Self)), :Self, true,
+               which(clamp, Tuple{FloatLike, FloatLike, FloatLike})),
+              (:abs2, abs2, ((:a, :FloatLike),), :Self, true, which(abs2, Tuple{FloatLike})),
+              (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, true, which(^, Tuple{FloatLike, Int}))))
 Core.@latestworld
-# `typemax` at a kept form of `Bounded` or `FloatLike`, one method for both (as `isequal` for `Equatable` and `Ordered`)
+# `typemax` at a kept form of `Bounded` or `FloatLike`, one method for both (as `isequal` for `Equatable` and `Comparable`)
 for K in (Core.Dynamic, Core.Compiled)
     @eval function typemax(a::$K{<:Union{Bounded, FloatLike}})
         $(Expr(:meta, :no_forwarder))
@@ -502,10 +553,10 @@ let ints = (uniontypes(BitInteger)..., BigInt), floats = (uniontypes(IEEEFloat).
     # a rational of an integer: exact arithmetic (an overflow raises), a total order; no `eps`, so no `FloatLike`
     for T in ints
         member(Rational{T}, Arithmetic)
-        member(Rational{T}, Order.Ordered)
+        member(Rational{T}, Comparable)
     end
-    # a complex number of an integer or a float: arithmetic, no order
-    for T in (ints..., floats...)
+    # a complex number of an integer, a float or a rational: arithmetic, no order (as `Equatable` takes them)
+    for T in (ints..., floats..., (Rational{S} for S in ints)...)
         member(Complex{T}, Arithmetic)
     end
 end
