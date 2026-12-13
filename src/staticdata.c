@@ -4598,16 +4598,24 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             // in an older one (`_require_world_age`), where the entries of the session and of the images loaded
             // since are not in force (compiler §4.11, §9)
             size_t mq = jl_set_membership_query_world(world);
+            int alog = getenv("JULIA_MEMBERSHIP_REPLAY_LOG") != NULL;
+            uint64_t at0 = alog ? jl_hrtime() : 0;
             jl_activate_methods(extext_methods, internal_methods, world, pkgname);
             jl_set_membership_query_world(mq);
+            uint64_t at1 = alog ? jl_hrtime() : 0;
             // the memberships are in force from the same world, before the image's code is validated
             if (new_memberships)
                 jl_activate_memberships(ext_memberships, world);
+            uint64_t at2 = alog ? jl_hrtime() : 0;
             // the walk and the ambiguity report, as at a declaration (compiler §5.5, §5.4), in the entries' world
             // before the counter advances to it: no task enters the new world while code the activation ends is
             // still valid there (§4.3)
             if (new_memberships)
                 jl_memberships_activated(ext_memberships, world);
+            if (alog)
+                jl_printf(JL_STDERR, "activation %s: methods_ns=%llu memberships=%zu entries_ns=%llu walks_ns=%llu\n",
+                          pkgname ? pkgname : "?", (unsigned long long)(at1 - at0), jl_array_nrows(ext_memberships) / 2,
+                          (unsigned long long)(at2 - at1), (unsigned long long)(jl_hrtime() - at2));
             // TODO: inject internal_methods into caches here, so the system can see them immediately as potential candidates (before validation)
             // allow users to start running in this updated world
             if (new_methods || new_memberships)
