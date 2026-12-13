@@ -4600,12 +4600,22 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             size_t mq = jl_set_membership_query_world(world);
             int alog = getenv("JULIA_MEMBERSHIP_REPLAY_LOG") != NULL;
             uint64_t at0 = alog ? jl_hrtime() : 0;
-            jl_activate_methods(extext_methods, internal_methods, world, pkgname);
+            // move 1 (compiler §5.5, §9): the image's memberships are in force before its other methods are inserted,
+            // so each insertion meets the members its image's memberships put under its sets, as a method defined
+            // after a declaration does. Their own methods (`Core.implements`) come first: an entry whose method is
+            // not activated is in force in no world
+            int order = new_memberships && (jl_membership_move1() & MOVE1_ORDER);
+            jl_activate_methods(extext_methods, internal_methods, world, pkgname, order ? 1 : 0);
             jl_set_membership_query_world(mq);
             uint64_t at1 = alog ? jl_hrtime() : 0;
             // the memberships are in force from the same world, before the image's code is validated
             if (new_memberships)
                 jl_activate_memberships(ext_memberships, world);
+            if (order) {
+                mq = jl_set_membership_query_world(world);
+                jl_activate_methods(extext_methods, NULL, world, pkgname, 2);
+                jl_set_membership_query_world(mq);
+            }
             uint64_t at2 = alog ? jl_hrtime() : 0;
             // the walk and the ambiguity report, as at a declaration (compiler §5.5, §5.4), in the entries' world
             // before the counter advances to it: no task enters the new world while code the activation ends is
@@ -4622,6 +4632,9 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
                 jl_atomic_store_release(&jl_world_counter, world);
             // now permit more methods to be added again
             JL_UNLOCK(&world_counter_lock);
+            // move 1's shadow log: the activation's walks resolved in the world the counter has reached
+            if (new_memberships && (jl_membership_move1() & MOVE1_SHADOW))
+                jl_membership_shadow_resolve(pkgname ? pkgname : "activation");
 
             if (completeinfo) {
                 cachesizes_sv = jl_alloc_svec(7);
