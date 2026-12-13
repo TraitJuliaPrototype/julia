@@ -6099,6 +6099,36 @@ static void membership_held_sets(jl_value_t *member, jl_array_t *sets, size_t w,
 
 static int walk_derived = 0; // the walk in progress is of a pattern derived from a membership (rule 8b does not apply)
 
+// rule 8b's first part: whether the query's world already has the entry's member, for every value of its variables,
+// under its set instance. Where the instance shares the member's variables (a kept form, `Dynamic{Z} where Z<:X{L}` in
+// `X{L}`), both are asked at once: `Tuple{P, Type{I}} where (P's variables) <: Tuple{T, Type{S}} where T<:S where S`,
+// the invariant `Type{I}` fixing `S` at the instance for each value of the variables.
+static int membership_entry_satisfied(jl_value_t *member, jl_value_t *set_instance)
+{
+    if (jl_has_free_typevars(member))
+        return 0;
+    if (!jl_has_free_typevars(set_instance))
+        return jl_subtype(member, set_instance);
+    jl_value_t *p[2] = {NULL, NULL};
+    jl_value_t *lhs = NULL, *rhs = NULL;
+    jl_tvar_t *S = NULL, *T = NULL;
+    JL_GC_PUSH6(&p[0], &p[1], &lhs, &rhs, &S, &T);
+    p[0] = jl_unwrap_unionall(member);
+    p[1] = (jl_value_t*)jl_wrap_Type(set_instance);
+    lhs = jl_apply_tuple_type_v(p, 2);
+    lhs = jl_rewrap_unionall(lhs, member);
+    S = jl_new_typevar(jl_symbol("S"), jl_bottom_type, (jl_value_t*)jl_any_type);
+    T = jl_new_typevar(jl_symbol("T"), jl_bottom_type, (jl_value_t*)S);
+    p[0] = (jl_value_t*)T;
+    p[1] = (jl_value_t*)jl_wrap_Type((jl_value_t*)S);
+    rhs = jl_apply_tuple_type_v(p, 2);
+    rhs = jl_type_unionall(T, rhs);
+    rhs = jl_type_unionall(S, rhs);
+    int r = !jl_has_free_typevars(lhs) && jl_subtype(lhs, rhs);
+    JL_GC_POP();
+    return r;
+}
+
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
@@ -6116,9 +6146,9 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     // closed under the entries, and the old one is closed under this entry too. The switch walks nothing for it, derived
     // patterns included; the shadow log walks it in full as a pair with a new side.
     int satisfied = 0;
-    if (rules && !jl_has_free_typevars(member) && !jl_has_free_typevars(set_instance)) {
+    if (rules) {
         size_t lastq = jl_set_membership_query_world(entry_min_world - 1);
-        satisfied = jl_subtype(member, set_instance);
+        satisfied = membership_entry_satisfied(member, set_instance);
         jl_set_membership_query_world(lastq);
     }
     if (satisfied) {
