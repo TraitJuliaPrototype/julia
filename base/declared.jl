@@ -49,7 +49,7 @@ for (M, name) in ((Base, :Additive), (Base, :Arithmetic), (Order, :Ordered), (Ba
 end
 public Additive, Arithmetic, Bounded, IntegerLike, FloatLike
 Core.@latestworld
-@eval Order public Ordered
+Core.eval(Order, Expr(:public, :Ordered))
 
 """
     Equatable
