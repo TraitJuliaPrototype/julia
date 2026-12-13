@@ -5293,13 +5293,19 @@ void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t
 // world before does not see), more specific than `m` and meeting `sig` (the member's signature)? (compiler §5.5)
 static int activation_new_more_specific(jl_method_t *m, jl_value_t *sig)
 {
-    if (activation_new_by_name == NULL)
+    jl_genericmemory_t *byname = activation_new_by_name;
+    if (byname == NULL)
         return 0;
-    jl_value_t *l = jl_eqtable_get(activation_new_by_name, (jl_value_t*)m->name, NULL);
+    // (the table is rooted by `jl_memberships_activated`'s frame for as long as the activation's context is set, its only
+    // setter; the arrays by the table, each method by its array)
+    JL_GC_PROMISE_ROOTED(byname);
+    jl_value_t *l = jl_eqtable_get(byname, (jl_value_t*)m->name, NULL);
     if (l == NULL)
         return 0;
+    JL_GC_PROMISE_ROOTED(l);
     for (size_t i = 0; i < jl_array_nrows((jl_array_t*)l); i++) {
         jl_method_t *c = (jl_method_t*)jl_array_ptr_ref((jl_array_t*)l, i);
+        JL_GC_PROMISE_ROOTED(c);
         if (c != m && jl_type_morespecific(c->sig, m->sig) && !jl_has_empty_intersection(c->sig, sig))
             return 1;
     }
@@ -5314,15 +5320,17 @@ int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT
 // the same signatures (the sets are the instance's closure in the same world), and the first ended what they meet.
 static int activation_walked_already(jl_value_t *member, jl_value_t *set_instance)
 {
-    if (activation_blob == ~(size_t)0 || !(activation_cut_mask & 4) || activation_walked == NULL)
+    jl_array_t *walked = activation_walked;
+    if (activation_blob == ~(size_t)0 || !(activation_cut_mask & 4) || walked == NULL)
         return 0;
-    for (size_t i = 0; i + 1 < jl_array_nrows(activation_walked); i += 2)
-        if (jl_array_ptr_ref(activation_walked, i) == member && jl_array_ptr_ref(activation_walked, i + 1) == set_instance) {
+    JL_GC_PROMISE_ROOTED(walked); // (rooted by `jl_memberships_activated`'s frame while the context is set)
+    for (size_t i = 0; i + 1 < jl_array_nrows(walked); i += 2)
+        if (jl_array_ptr_ref(walked, i) == member && jl_array_ptr_ref(walked, i + 1) == set_instance) {
             membership_stats.activation_walk_repeat++;
             return 1;
         }
-    jl_array_ptr_1d_push(activation_walked, member);
-    jl_array_ptr_1d_push(activation_walked, set_instance);
+    jl_array_ptr_1d_push(walked, member);
+    jl_array_ptr_1d_push(walked, set_instance);
     return 0;
 }
 
@@ -5351,16 +5359,18 @@ static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets
                 continue;
             }
         }
-        if ((activation_cut_mask & 1) && activation_vpairs != NULL) {
+        jl_array_t *vpairs = activation_vpairs;
+        if ((activation_cut_mask & 1) && vpairs != NULL) {
+            JL_GC_PROMISE_ROOTED(vpairs); // (rooted by `jl_memberships_activated`'s frame while the context is set)
             int seen = 0;
-            for (size_t i = 0; i + 1 < jl_array_nrows(activation_vpairs) && !seen; i += 2)
-                seen = jl_array_ptr_ref(activation_vpairs, i) == member && jl_array_ptr_ref(activation_vpairs, i + 1) == X;
+            for (size_t i = 0; i + 1 < jl_array_nrows(vpairs) && !seen; i += 2)
+                seen = jl_array_ptr_ref(vpairs, i) == member && jl_array_ptr_ref(vpairs, i + 1) == X;
             if (seen) {
                 membership_stats.activation_vcut_repeat++;
                 continue;
             }
-            jl_array_ptr_1d_push(activation_vpairs, member);
-            jl_array_ptr_1d_push(activation_vpairs, X);
+            jl_array_ptr_1d_push(vpairs, member);
+            jl_array_ptr_1d_push(vpairs, X);
         }
         jl_array_ptr_1d_push(vsets, X);
     }
@@ -7875,6 +7885,10 @@ void jl_call_module_end_hook(jl_module_t *m)
 static int chain_has_memberships(jl_value_t *t) JL_NOTSAFEPOINT
 {
     if (!jl_is_datatype(t))
+        return 0;
+    // a stand-in of the library's check under a set (traits §14.1) is a member by the check's assumption, its input,
+    // not by a declaration: no hook is asked for it, and no answer is kept (the check leaves nothing in the world)
+    if (((jl_datatype_t*)t)->name->standin)
         return 0;
     for (jl_datatype_t *dt = (jl_datatype_t*)t; dt != NULL && dt != jl_any_type; dt = dt->super)
         if (jl_svec_len(jl_typename_memberships(dt->name)) != 0 || (dt->super != NULL && dt->super->name->open_set))

@@ -183,7 +183,17 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     for i = 2:length(tt.parameters)
         p = tt.parameters[i]
         isvarargtype(p) && break
-        isconcretetype(p) && continue
+        if isconcretetype(p) || (p isa DataType && p.name === Type.body.name && standin_set(marked_self(p)) !== nothing)
+            # a stand-in of the library's check declared under a set (traits §14.1): a member of the set by the check's
+            # assumption, read at the set's entries, a result `Self` the stand-in itself (`operation_entry_result`); its
+            # type `Type{S}` at an operation at the type
+            X = standin_set(marked_self(p))
+            if X !== nothing
+                entries === nothing && (entries = Any[])
+                operation_entries!(entries, ft, X, 0)
+            end
+            continue
+        end
         if ccall(:jl_has_open_set, Cint, (Any,), p) != 0
             entries === nothing && (entries = Any[])
             operation_entries!(entries, ft, p, 0)
@@ -202,10 +212,8 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     rt = nothing
     if entries !== nothing
         for e in entries
-            e = e::SimpleVector
-            sig = e[2]
-            atype <: sig || continue
-            r = declared_result_at(sig, e[3], atype)
+            r = operation_entry_result(e::SimpleVector, atype)
+            r === nothing && continue
             rt = rt === nothing ? r : typeintersect(rt, r)
         end
         return rt
@@ -228,6 +236,68 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
         d === nothing || (rt = typeintersect(rt, d))
     end
     return rt
+end
+
+# The set a stand-in of the library's check is declared under (traits §14.1, T-199): `p` a concrete type whose TypeName
+# carries the stand-in bit and whose supertype chain meets a set, the nearest such set instance; else `nothing`. The
+# check makes such a stand-in for a variable bounded by a trait with a same-type operation, so that two values of the
+# variable are of one type, as at every member (`L + one(L)` at `HasLength`'s length type).
+function standin_set(@nospecialize(p))
+    p isa DataType || return nothing
+    getfield(p.name, :flags)::UInt8 & 0x40 == 0x40 || return nothing
+    s = p.super
+    while s isa DataType && s !== Any
+        ccall(:jl_is_open_set, Cint, (Any,), s) != 0 && return s
+        s = s.super
+    end
+    return nothing
+end
+# A marked position's `Self`: the argument's type, or `T` of an argument `Type{T}` (an operation at the type,
+# `zero(::Type{Self})`)
+marked_self(@nospecialize(p)) = p isa DataType && p.name === Type.body.name && !isempty(p.parameters) ? p.parameters[1] : p
+
+# An operation's entry at a call's types (compiler §7.1): its declared result where the call falls under its declared
+# signature, else `nothing`. An entry may mark the positions its operation types `Self` (its fifth element: bit 0 the
+# result, bit i the i-th argument, `Self` or `Type{Self}`), read wherever an argument at a marked position is a stand-in
+# or a value known only by its set (traits §10.6, §14.1):
+# - two or more marked arguments apply only where they hold one type, a stand-in under a set or a concrete member: two
+#   values known only by the set may be two members (`x::IntegerLike + y::IntegerLike`), and so may a stand-in and
+#   another value of the set (`a + b` with `b` known only by it), so no same-type entry applies to them;
+# - a `Self` result at a stand-in is the stand-in (`one(a)`, `a + b` at one variable); at a set's value, the set.
+# An operation at the type (`zero(::Type{Self})`) applies at a stand-in's type or a member's, not at a set's.
+function operation_entry_result(e::SimpleVector, @nospecialize(atype))
+    sig = e[2]
+    atype <: sig || return nothing
+    r = declared_result_at(sig, e[3], atype)
+    length(e) >= 5 || return r
+    mark = e[5]::Int
+    mark == 0 && return r
+    tt = unwrap_unionall(atype)
+    tt isa DataType || return r
+    ps = tt.parameters
+    nmarked = 0
+    S = nothing        # the one type the marked positions hold, where they hold one
+    one_type = true
+    standin = false
+    for i = 1:length(ps)-1
+        mark & (1 << i) == 0 && continue
+        p = ps[i+1]
+        isvarargtype(p) && return nothing
+        istype = p isa DataType && p.name === Type.body.name
+        q = marked_self(p)
+        nmarked += 1
+        standin_set(q) !== nothing && (standin = true)
+        # (a type value at a set's own type, `zero(IntegerLike)`: no member's)
+        istype && !isconcretetype(q) && standin_set(q) === nothing && return nothing
+        S === nothing ? (S = q) : (q === S || (one_type = false))
+    end
+    S === nothing && return r
+    if nmarked >= 2
+        one_type || return nothing
+        (standin || isconcretetype(S)) || return nothing
+    end
+    standin_set(S) === nothing && return r
+    return mark & 1 != 0 ? S : r
 end
 
 # The TypeName that keeps the declared signatures of a call whose callee's type is `ft` (compiler §6.8): a function's
@@ -302,6 +372,8 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
     # §14.3; every other code reads none, as before)
     modular = !open
     modular && !(closed_modular(interp) && declared_entries_trusted(tn)) && return nothing
+    # (no declaration settles a call that binds a same-type variable at a kept form, traits §10.6: it is the caller's fault)
+    closed_build(interp) && binds_kept_same_type(interp, atype) && return nothing
     patype = atype
     if fi == 4
         pps = Any[ft]
@@ -2178,6 +2250,64 @@ end
 # a set or an intersection of sets, its parameters given or not (compiler §4.1, §4.9)
 is_trait_arg_type(@nospecialize(t)) = ccall(:jl_is_trait_arg_type, Cint, (Any,), t) != 0
 
+# A variable bounded by a set with a same-type operation is never bound at a kept form (traits §10.6): a box of the set
+# is a member, but two boxes may hold two members, and the operation at them has no method. Under the closed rules (a
+# program's check and its build, compiler §2.7, §7.6) a method match that binds such a variable at `Dynamic{…}` or
+# `Compiled{…}` is no match, so the caller's check meets a "no method" at its own call, which names why
+# (`verify_no_method`); plain code binds it, as Julia does. The variables are the method's own, in the order of its
+# signature's `where`s.
+const KEPT_DYNAMIC_NAME = (unwrap_unionall(Core.Dynamic)::DataType).name
+const KEPT_COMPILED_NAME = (unwrap_unionall(Core.Compiled)::DataType).name
+is_kept_form(@nospecialize(t)) = t isa DataType && (t.name === KEPT_DYNAMIC_NAME || t.name === KEPT_COMPILED_NAME)
+# whether a set instance or an intersection has a same-type operation: an entry whose marks hold a `Self` result beside
+# a marked argument, or two marked arguments
+function same_type_set(@nospecialize(X))
+    u = unwrap_unionall(X)
+    u isa DataType || return false
+    es = Any[]
+    operation_entries!(es, Any, X, 0)
+    for e in es
+        e = e::SimpleVector
+        length(e) >= 5 || continue
+        mark = e[5]::Int
+        args = mark & ~1
+        ((mark & 1 != 0 && args != 0) || (args & (args - 1)) != 0) && return true
+    end
+    return false
+end
+function kept_same_type_binding(match::MethodMatch)
+    sps = match.sparams
+    sig = match.method.sig
+    i = 0
+    while sig isa UnionAll
+        i += 1
+        v = sig.var
+        sig = sig.body
+        i <= length(sps) || break
+        is_kept_form(sps[i]) || continue
+        ub = v.ub
+        (ub isa Type && ub !== Any) || continue
+        same_type_set(ub) && return true
+    end
+    return false
+end
+function closed_drop_kept_bindings(interp::AbstractInterpreter, @nospecialize(matches))
+    matches isa MethodLookupResult || return matches
+    closed_build(interp) || return matches
+    any(m -> kept_same_type_binding(m::MethodMatch), matches.matches) || return matches
+    return MethodLookupResult(Any[m for m in matches.matches if !kept_same_type_binding(m::MethodMatch)],
+                              matches.valid_worlds, matches.ambig, matches.cells)
+end
+# whether a call at `atype` holds a kept form and binds a same-type variable at it in some method that takes it
+function binds_kept_same_type(interp::AbstractInterpreter, @nospecialize(atype))
+    tt = unwrap_unionall(atype)
+    tt isa DataType || return false
+    any(p -> is_kept_form(isvarargtype(p) ? unwrapva(p) : p), tt.parameters) || return false
+    ms = findall(atype, method_table(interp); limit = -1)
+    ms isa MethodLookupResult || return false
+    return any(m -> kept_same_type_binding(m::MethodMatch), ms.matches)
+end
+
 function find_method_matches(interp::AbstractInterpreter, argtypes::Vector{Any}, @nospecialize(atype);
                              max_union_splitting::Int = InferenceParams(interp).max_union_splitting,
                              max_methods::Int = InferenceParams(interp).max_methods)
@@ -2204,7 +2334,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
         arg_n = split_argtypes[i]::Vector{Any}
         sig_n = argtypes_to_type(arg_n)
         sig_n === Bottom && continue
-        thismatches = findall(sig_n, method_table(interp); limit = max_methods)
+        thismatches = closed_drop_kept_bindings(interp, findall(sig_n, method_table(interp); limit = max_methods))
         if thismatches === nothing
             return FailedMethodMatch("For one of the union split cases, too many methods matched")
         end
@@ -2224,7 +2354,7 @@ function find_union_split_method_matches(interp::AbstractInterpreter, argtypes::
 end
 
 function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(atype), max_methods::Int)
-    matches = findall(atype, method_table(interp); limit = max_methods)
+    matches = closed_drop_kept_bindings(interp, findall(atype, method_table(interp); limit = max_methods))
     if matches === nothing
         # this means too many methods matched
         # (assume this will always be true, so we don't compute / update valid age in this case)
