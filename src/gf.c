@@ -3063,8 +3063,12 @@ static void shadow_note(int kind, jl_value_t *a, jl_value_t *b)
     jl_array_ptr_1d_push(jl_membership_shadow_pending, k);
     jl_array_ptr_1d_push(jl_membership_shadow_pending, a ? a : jl_nothing);
     jl_array_ptr_1d_push(jl_membership_shadow_pending, b ? b : jl_nothing);
-    jl_array_ptr_1d_push(jl_membership_shadow_pending, shadow_cur_member ? shadow_cur_member : jl_nothing);
-    jl_array_ptr_1d_push(jl_membership_shadow_pending, shadow_cur_set ? shadow_cur_set : jl_nothing);
+    jl_value_t *cm = shadow_cur_member ? shadow_cur_member : jl_nothing; // rooted by the walk's caller while set
+    JL_GC_PROMISE_ROOTED(cm);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, cm);
+    jl_value_t *cs = shadow_cur_set ? shadow_cur_set : jl_nothing;
+    JL_GC_PROMISE_ROOTED(cs);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, cs);
     c = jl_box_long(shadow_cur_class);
     jl_array_ptr_1d_push(jl_membership_shadow_pending, c);
     JL_GC_POP();
@@ -4729,19 +4733,21 @@ struct could_cache_env {
 static int could_lower_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
 {
     struct could_cache_env *env = (struct could_cache_env*)closure0;
+    jl_value_t *newsig = env->newsig; // the inserting caller's type, rooted there
+    JL_GC_PROMISE_ROOTED(newsig);
     if (jl_atomic_load_relaxed(&oldentry->max_world) != ~(size_t)0 || !jl_has_open_set_in((jl_value_t*)oldentry->sig))
         return 1;
     jl_value_t *mi = oldentry->func.value;
     if (mi == NULL || !jl_is_method_instance(mi) || ((jl_method_instance_t*)mi)->def.method == env->method)
         return 1;
     int last = jl_set_membership_could(1);
-    int meets = !jl_has_empty_intersection((jl_value_t*)oldentry->sig, env->newsig);
+    int meets = !jl_has_empty_intersection((jl_value_t*)oldentry->sig, newsig);
     jl_set_membership_could(last);
     if (!meets)
         return 1;
     jl_svec_t *guards = oldentry->guardsigs;
     for (size_t i = 0; i < jl_svec_len(guards); i++)
-        if (jl_subtype(env->newsig, jl_svecref(guards, i)))
+        if (jl_subtype(newsig, jl_svecref(guards, i)))
             return 1;
     if (_jl_debug_method_invalidation) {
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, mi);
