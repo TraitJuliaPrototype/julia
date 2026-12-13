@@ -851,12 +851,85 @@ static int member_is_image_set(jl_value_t *member, size_t idx) JL_NOTSAFEPOINT
     return 0;
 }
 
+// Does a pattern member's bottom instance hold a value (compiler §5.5)? The bottom instance is the pattern with
+// `Union{}` for each of its variables bounded by a set of the image at blob `idx`, its other variables kept.
+// `Union{} <: S` for every set, so the pattern covers that instance, a type that can be older than the image and
+// that no membership into the set puts there; and with it the pattern at that instance (`F{F{Union{}}}`), and so
+// on. It holds no value where it is `Union{}`, or a struct with a field declared as `Union{}` once instantiated
+// (`Core.Dynamic{Union{}}`, `SubArray{T,1,Union{},I,L}`); then no instance built from it holds one either, as each
+// has a field of a type without values. Where the instance cannot be made, 1 (the pattern is walked).
+static int image_pattern_bottom_holds_value(jl_value_t *member, size_t idx)
+{
+    jl_value_t *vars[32];
+    size_t nvars = 0;
+    for (jl_value_t *u = member; jl_is_unionall(u) && nvars < 32; u = ((jl_unionall_t*)u)->body)
+        vars[nvars++] = (jl_value_t*)((jl_unionall_t*)u)->var;
+    if (nvars == 32)
+        return 1;
+    volatile int holds = 1;
+    jl_value_t *res = NULL, *lb = NULL, *ub = NULL;
+    jl_tvar_t *nv = NULL;
+    JL_GC_PUSH4(&res, &lb, &ub, &nv);
+    volatile int thrown = 0;
+    JL_TRY {
+        res = jl_unwrap_unionall(member);
+        int bounded[32];
+        for (size_t i = 0; i < nvars; i++) {
+            jl_tvar_t *v = (jl_tvar_t*)vars[i];
+            bounded[i] = image_set_name(v->ub, idx);
+            if (bounded[i])
+                res = jl_substitute_var(res, v, jl_bottom_type);
+        }
+        // the other variables around it, inner first; a bound that names a substituted variable takes `Union{}`
+        for (size_t i = nvars; i-- > 0;) {
+            if (bounded[i])
+                continue;
+            jl_tvar_t *w = (jl_tvar_t*)vars[i];
+            lb = w->lb; ub = w->ub;
+            for (size_t k = 0; k < nvars; k++) {
+                if (!bounded[k])
+                    continue;
+                lb = jl_substitute_var(lb, (jl_tvar_t*)vars[k], jl_bottom_type);
+                ub = jl_substitute_var(ub, (jl_tvar_t*)vars[k], jl_bottom_type);
+            }
+            if (lb != w->lb || ub != w->ub) {
+                nv = jl_new_typevar(w->name, lb, ub);
+                res = jl_substitute_var(res, w, (jl_value_t*)nv);
+                w = nv;
+            }
+            res = jl_type_unionall(w, res);
+        }
+        jl_value_t *b = jl_unwrap_unionall(res);
+        if (b == jl_bottom_type) {
+            holds = 0;
+        }
+        else if (jl_is_datatype(b) && !((jl_datatype_t*)b)->name->abstract) {
+            jl_svec_t *ft = jl_get_fieldtypes((jl_datatype_t*)b);
+            for (size_t i = 0; i < jl_svec_len(ft); i++) {
+                if (jl_svecref(ft, i) == jl_bottom_type) {
+                    holds = 0;
+                    break;
+                }
+            }
+        }
+    }
+    JL_CATCH {
+        thrown = 1;
+    }
+    if (thrown)
+        holds = 1;
+    JL_GC_POP();
+    return holds;
+}
+
 // The walk and the ambiguity report for each activated entry, as at a declaration (compiler §5.5, §5.4),
 // under the world counter's lock, in the entries' `world` before the counter advances to it (§4.3).
-// A membership whose member is a set its own image defines, or a kept form of one, is not walked: code
-// compiled before the image meets that member only through the types the image's memberships into the set
-// put under it, and each of those memberships is walked here, through every superset (the closure) and
-// every kept form (the patterns bounded by a set). The entries are all in force before the first walk.
+// A membership whose member is a set its own image defines is not walked: code compiled before the image meets
+// that member only through the types the image's memberships into the set put under it, and each of those
+// memberships is walked here, through every superset (the closure) and every pattern bounded by a set. The
+// entries are all in force before the first walk. A pattern bounded by such a set (a kept form) also covers its
+// bottom instance, which can be older than the image: it is left out only where that instance holds no value,
+// and otherwise walked as any membership (the walk at the pattern covers the instance and the pattern at it).
 void jl_memberships_activated(jl_array_t *list, size_t world)
 {
     size_t n = jl_array_nrows(list);
@@ -871,10 +944,14 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
             continue;
         size_t idx = external_blob_index((jl_value_t*)en);
-        if (idx < n_linkage_blobs() && member_is_image_set(en->member, idx)) {
-            jl_membership_log_skip(en->member, en->instance, world);
+        int cut = idx < n_linkage_blobs() && member_is_image_set(en->member, idx);
+        int bottom_holds = cut && !image_set_name(en->member, idx) && image_pattern_bottom_holds_value(en->member, idx);
+        if (cut && !bottom_holds) {
+            jl_membership_log_skip(en->member, en->instance, world, 0);
         }
         else {
+            if (bottom_holds)
+                jl_membership_log_skip(en->member, en->instance, world, 1);
             int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
             jl_membership_dispatch_walk(en->member, en->instance, world);
             jl_deep_ending_pop(pushed);

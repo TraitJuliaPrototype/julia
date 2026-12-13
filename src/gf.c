@@ -2913,6 +2913,9 @@ struct membership_stats {
     size_t cache_lowerings;    // typemap entries whose max_world was lowered
     size_t latest_only_clears; // METHOD_SIG_LATEST_ONLY fast paths cleared
     size_t activation_skips;   // an image's memberships its activation does not walk (a set of the image)
+    size_t activation_bottoms; // a pattern bounded by a set of the image walked all the same: its bottom instance holds a value
+    size_t derived;            // the entries through a pattern bounded by a set, summed over the walks
+    size_t derived_max;        // the most such entries one walk had
 };
 static struct membership_stats membership_stats;
 
@@ -2928,14 +2931,26 @@ JL_DLLEXPORT size_t jl_membership_stat(int which)
     case 5: return membership_stats.cache_lowerings;
     case 6: return membership_stats.latest_only_clears;
     case 7: return membership_stats.activation_skips;
+    case 8: return membership_stats.activation_bottoms;
+    case 9: return membership_stats.derived;
+    case 10: return membership_stats.derived_max;
     default: return 0;
     }
 }
 
 static int membership_log_on = -1;
+static int membership_replay_log_on = -1;
+
+// one line per replay on JULIA_MEMBERSHIP_REPLAY_LOG (the load's profile: which replays, what each changed, its time)
+static int membership_replay_log(void)
+{
+    if (membership_replay_log_on == -1)
+        membership_replay_log_on = getenv("JULIA_MEMBERSHIP_REPLAY_LOG") != NULL;
+    return membership_replay_log_on;
+}
 
 // one line per declare on JULIA_MEMBERSHIP_LOG, method_overwrite's style
-static void jl_membership_log(jl_value_t *member, jl_value_t *set_instance, size_t max_world)
+static void jl_membership_log(jl_value_t *member, jl_value_t *set_instance, size_t max_world, size_t derived)
 {
     if (membership_log_on == -1)
         membership_log_on = getenv("JULIA_MEMBERSHIP_LOG") != NULL;
@@ -2945,18 +2960,19 @@ static void jl_membership_log(jl_value_t *member, jl_value_t *set_instance, size
     jl_static_show(JL_STDERR, member);
     jl_printf(JL_STDERR, " in ");
     jl_static_show(JL_STDERR, set_instance);
-    jl_printf(JL_STDERR, ": replays=%zu visits=%zu morespec_skips=%zu specs=%zu caches=%zu latest_only=%zu max_world=%zu\n",
+    jl_printf(JL_STDERR, ": replays=%zu visits=%zu morespec_skips=%zu specs=%zu caches=%zu latest_only=%zu derived=%zu max_world=%zu\n",
               membership_stats.replays, membership_stats.visits,
               membership_stats.morespec_skips, membership_stats.spec_invalidations,
               membership_stats.cache_lowerings, membership_stats.latest_only_clears,
-              max_world);
+              derived, max_world);
     jl_uv_flush(JL_STDERR);
 }
 
 // an image's membership whose walk its activation leaves out (datatype.c, `jl_memberships_activated`)
-void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world)
+void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world, int at_bottom)
 {
-    membership_stats.activation_skips++;
+    membership_stats.activation_skips += at_bottom == 0;
+    membership_stats.activation_bottoms += at_bottom != 0;
     if (membership_log_on == -1)
         membership_log_on = getenv("JULIA_MEMBERSHIP_LOG") != NULL;
     if (!membership_log_on)
@@ -2965,7 +2981,10 @@ void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t
     jl_static_show(JL_STDERR, member);
     jl_printf(JL_STDERR, " in ");
     jl_static_show(JL_STDERR, set_instance);
-    jl_printf(JL_STDERR, ": not walked at the image's activation (a set of the image) max_world=%zu\n", world - 1);
+    if (at_bottom)
+        jl_printf(JL_STDERR, ": walked at the image's activation (a pattern bounded by a set of the image; its bottom instance holds a value) max_world=%zu\n", world - 1);
+    else
+        jl_printf(JL_STDERR, ": not walked at the image's activation (a set of the image) max_world=%zu\n", world - 1);
     jl_uv_flush(JL_STDERR);
 }
 
@@ -5329,14 +5348,15 @@ JL_DLLEXPORT jl_value_t *jl_membership_replay_sigs(jl_value_t *member, jl_value_
 // bound that names one of `sets` (`Compiled{Z} where Z <: X`, the library's kept forms) puts under its own set
 // the pattern's types whose parameter is under the bound, which the membership being walked changes. Appends
 // [member, instance, ...] for each such entry live in `world` but the membership itself, and adds the sets each
-// entry's instance joins to `sets`, until no entry is added.
+// entry's instance joins to `sets`, until a pass over the entries adds none: the entries are finite and each is
+// taken once, so the search ends with all of them, however many there are.
 static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value_t *member0,
                                         jl_value_t *inst0, jl_array_t *out)
 {
     jl_array_t *more = NULL;
     JL_GC_PUSH1(&more);
     int added = 1;
-    while (added && jl_array_nrows(out) < 64) {
+    while (added) {
         added = 0;
         jl_genericmemory_t *tab = jl_set_entries;
         if (tab == NULL)
@@ -5373,13 +5393,16 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
                 for (size_t k = 0; k < jl_array_nrows(more); k++)
                     if (!in_list(sets, jl_array_ptr_ref(more, k)))
                         jl_array_ptr_1d_push(sets, jl_array_ptr_ref(more, k));
-                // the walk's sets grew, and an entry may have moved: the round starts again
+                // the walk's sets grew: an entry passed over earlier in this pass may be bounded now, so another
+                // pass follows
                 added = 1;
-                goto next_round;
             }
         }
-    next_round:;
     }
+    size_t nd = jl_array_nrows(out) / 2;
+    membership_stats.derived += nd;
+    if (nd > membership_stats.derived_max)
+        membership_stats.derived_max = nd;
     JL_GC_POP();
 }
 
@@ -5399,10 +5422,14 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     sets = jl_alloc_vec_any(0);
     membership_superset_sets(set_instance, entry_min_world, sets);
     derived = jl_alloc_vec_any(0);
+    uint64_t dt0 = membership_replay_log() ? jl_hrtime() : 0;
     membership_bounded_patterns(sets, entry_min_world, member, set_instance, derived);
+    if (membership_replay_log())
+        jl_printf(JL_STDERR, "derived %zu search_ns=%llu\n", jl_array_nrows(derived) / 2,
+                  (unsigned long long)(jl_hrtime() - dt0));
     for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
         membership_dispatch_walk_one(jl_array_ptr_ref(derived, k), jl_array_ptr_ref(derived, k + 1), entry_min_world);
-    jl_membership_log(member, set_instance, entry_min_world - 1);
+    jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
     JL_GC_POP();
 }
 
@@ -5414,6 +5441,7 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     // so the address-taking consumers below point at &gc[k] directly.
     jl_value_t **gc;
     JL_GC_PUSHARGS(gc, 12);
+    uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
@@ -5441,8 +5469,22 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     bound_variable_targets(member, sets, vt);
     size_t ntargets = jl_array_nrows(targets);
     size_t nall = ntargets + jl_array_nrows(vt) / 2;
+    int rlog = membership_replay_log();
+    if (rlog) {
+        jl_printf(JL_STDERR, "walk ");
+        jl_static_show(JL_STDERR, member);
+        jl_printf(JL_STDERR, " in ");
+        jl_static_show(JL_STDERR, set_instance);
+        jl_printf(JL_STDERR, ": sets=%zu targets=%zu lower=%zu variable=%zu prep_ns=%llu\n",
+                  jl_array_nrows(sets), ntargets, jl_array_nrows(lbt), jl_array_nrows(vt) / 2,
+                  (unsigned long long)(jl_hrtime() - walk_t0));
+    }
 
     for (size_t i = 0; i < nall; i++) {
+        uint64_t rt0 = rlog ? jl_hrtime() : 0;
+        size_t s_specs = membership_stats.spec_invalidations, s_caches = membership_stats.cache_lowerings,
+               s_visits = membership_stats.visits;
+        int inv_isect = 0, inv_missing = 0;
         int at_variable = i >= ntargets;
         jl_method_t *m = (jl_method_t*)(at_variable ? jl_array_ptr_ref(vt, 2 * (i - ntargets)) : jl_array_ptr_ref(targets, i));
         jl_methtable_t *mt = jl_method_get_table(m);
@@ -5547,8 +5589,10 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
         // winner question answers with m's original sig (identical on the
         // conservative path, where type == m->sig already).
         struct _typename_invalidate_backedge typename_env = {type, (jl_value_t*)m->sig, &gc[8], &gc[9], d, n, max_world, invalidated, m};
+        inv_isect = invalidated;
         if (membership_walk_invalidates) {
             invalidate_missing_backedges(&typename_env);
+            inv_missing = typename_env.invalidated && !invalidated;
             invalidated |= typename_env.invalidated;
         }
         // the cache walk needs the shadowed list on the substituted path; the
@@ -5585,6 +5629,18 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
             jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)m);
             gc[7] = (jl_value_t*)jl_cstr_to_string("jl_membership_dispatch_walk");
             jl_array_ptr_1d_push(_jl_debug_method_invalidation, gc[7]);
+        }
+        if (rlog) {
+            // kind: s the member in the set's place, o the method's own signature, v a variable bound by an argument
+            jl_printf(JL_STDERR, "replay %c n=%zu oldmi=%zu inv=%d miss=%d specs=%zu caches=%zu visits=%zu ns=%llu ",
+                      at_variable ? 'v' : (dummy ? 's' : 'o'), n, oldmi ? jl_array_nrows(oldmi) : 0,
+                      inv_isect, inv_missing,
+                      membership_stats.spec_invalidations - s_specs, membership_stats.cache_lowerings - s_caches,
+                      membership_stats.visits - s_visits, (unsigned long long)(jl_hrtime() - rt0));
+            jl_static_show(JL_STDERR, (jl_value_t*)m->module);
+            jl_printf(JL_STDERR, ".%s ", jl_symbol_name(m->name));
+            jl_static_show(JL_STDERR, type);
+            jl_printf(JL_STDERR, "\n");
         }
         gc[2] = NULL;
         gc[3] = NULL;
