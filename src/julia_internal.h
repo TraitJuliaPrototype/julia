@@ -492,6 +492,7 @@ void jl_memberships_activated(jl_array_t *list, size_t world);
 void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world, int at_bottom);
 void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked) JL_NOTSAFEPOINT;
 int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_membership_walk_fast_paths(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world);
 // what a definition ended, by class (compiler §10.2; gf.c)
 extern jl_array_t *jl_deep_endings JL_GLOBALLY_ROOTED;
 extern jl_value_t *jl_deep_ending_kind JL_GLOBALLY_ROOTED;  // the cause of what invalidations end (gf.c)

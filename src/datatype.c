@@ -968,6 +968,10 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
         int cut = own || (pattern && !bottom_holds);
         if (cut && !bottom_holds) {
             jl_membership_log_skip(en->member, en->instance, world, 0);
+            // a member whose type the image defines, left out by the cut (bit 8): the fast paths of the methods its walk
+            // would replay are cleared all the same (gf.c, compiler §5.5)
+            if (own && !image_set_name(en->member, idx))
+                jl_membership_walk_fast_paths(en->member, en->instance, world);
         }
         else {
             if (bottom_holds)

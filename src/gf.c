@@ -2919,6 +2919,8 @@ struct membership_stats {
     size_t activation_vcut_image;  // the activation's cut: a set of the image the variable replays leave out (§5.5)
     size_t activation_vcut_repeat; // the activation's cut: a (member, set) whose variable replays ran already
     size_t activation_walk_repeat; // the activation's cut: a walk of a (member, set instance) that ran already
+    size_t activation_fast_path_clears; // the activation's cut: fast paths cleared for a walk or replay left out
+    size_t set_entries_replaced;   // a replay's instances at the set treated as replaced (a more specific method meets the member)
 };
 static struct membership_stats membership_stats;
 
@@ -2940,6 +2942,8 @@ JL_DLLEXPORT size_t jl_membership_stat(int which)
     case 11: return membership_stats.activation_vcut_image;
     case 12: return membership_stats.activation_vcut_repeat;
     case 13: return membership_stats.activation_walk_repeat;
+    case 14: return membership_stats.activation_fast_path_clears;
+    case 15: return membership_stats.set_entries_replaced;
     default: return 0;
     }
 }
@@ -4989,6 +4993,35 @@ static void membership_all_specializations(jl_method_t *m, jl_array_t *oldmi)
     }
 }
 
+// m's instances that meet `sig` (the member's signature), not yet in `oldmi`, as replaced: added to `oldmi` (the cache
+// entries that select them are lowered) and their instance-level fast path cleared (compiler §5.5)
+static void membership_replaced_at_member(jl_method_t *m, jl_value_t *sig, jl_array_t *oldmi)
+{
+    jl_value_t *specs = (jl_value_t*)jl_atomic_load_relaxed(&m->specializations);
+    JL_GC_PUSH1(&specs);
+    _Atomic(jl_method_instance_t*) *data;
+    size_t l;
+    if (jl_is_svec(specs)) {
+        data = (_Atomic(jl_method_instance_t*)*)jl_svec_data(specs);
+        l = jl_svec_len(specs);
+    }
+    else {
+        data = (_Atomic(jl_method_instance_t*)*)&m->specializations;
+        l = 1;
+    }
+    for (size_t i = 0; i < l; i++) {
+        jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[i]);
+        if ((jl_value_t*)mi == jl_nothing || mi == NULL || in_list(oldmi, (jl_value_t*)mi))
+            continue;
+        if (jl_has_empty_intersection(mi->specTypes, sig))
+            continue;
+        jl_atomic_fetch_and_relaxed(&mi->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
+        jl_array_ptr_1d_push(oldmi, (jl_value_t*)mi);
+        membership_stats.set_entries_replaced++;
+    }
+    JL_GC_POP();
+}
+
 // the conservative path has no substituted sig to consult invalidate_mt_cache's
 // intersection/guardsig keeps against — a stale cache entry for a member call
 // site need not intersect m's own sig at all — so every live mt-cache entry is
@@ -5247,7 +5280,7 @@ static int activation_walked_already(jl_value_t *member, jl_value_t *set_instanc
 //   is validated with its memberships in force;
 // - a (member, set) whose replays ran already in this activation is left out: the signature is the method's with the
 //   set and the member, every walk of the activation runs in the same world, and the first replay ended what it meets.
-static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets)
+static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets, jl_array_t *cut_image)
 {
     if (activation_blob == ~(size_t)0 || activation_cut_mask == 0)
         return sets;
@@ -5260,6 +5293,8 @@ static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets
             jl_typename_t *tn = ((jl_datatype_t*)Xuw)->name;
             if (tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == activation_blob) {
                 membership_stats.activation_vcut_image++;
+                if (cut_image != NULL)
+                    jl_array_ptr_1d_push(cut_image, X);
                 continue;
             }
         }
@@ -5494,7 +5529,31 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
     JL_GC_POP();
 }
 
-static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world);
+static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world,
+                                          int clear_only);
+static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world)
+{
+    membership_dispatch_walk_core(member, set_instance, entry_min_world, 0);
+}
+
+// A membership an image's activation does not walk for code (compiler §5.5: a member whose outermost type the image
+// defines): the fast path of each method its walk would replay is cleared all the same, with no scan of a method table.
+// The membership can make a method at the member's own type meet such a method, and dispatch reads the fast path.
+JL_DLLEXPORT void jl_membership_walk_fast_paths(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world)
+{
+    if (!jl_atomic_load_relaxed(&allow_new_worlds))
+        return;
+    membership_dispatch_walk_core(member, set_instance, entry_min_world, 1);
+    jl_array_t *sets = NULL, *derived = NULL;
+    JL_GC_PUSH2(&sets, &derived);
+    sets = jl_alloc_vec_any(0);
+    membership_superset_sets(set_instance, entry_min_world, sets);
+    derived = jl_alloc_vec_any(0);
+    membership_bounded_patterns(sets, entry_min_world, member, set_instance, derived);
+    for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
+        membership_dispatch_walk_core(jl_array_ptr_ref(derived, k), jl_array_ptr_ref(derived, k + 1), entry_min_world, 1);
+    JL_GC_POP();
+}
 
 // A membership's walk (compiler §5.5): the member, then the types it puts under a set through a pattern
 // bounded by a set (the kept forms at the member, `Compiled{S}`), each such pattern replayed as a member.
@@ -5521,16 +5580,18 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     JL_GC_POP();
 }
 
-static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world)
+// clear_only: the replays' targets are found as for the walk, and each target's fast path is cleared, with no replay
+static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world,
+                                          int clear_only)
 {
-    if (activation_walked_already(member, set_instance))
+    if (!clear_only && activation_walked_already(member, set_instance))
         return;
     size_t max_world = entry_min_world - 1; // I5: align to entry visibility (n3 semantics), not the counter
     // gc slots: 0 sets, 1 targets, 2 ms, 3 oldmi, 4 oldvalue, 5 dummy_sig, 6 dummy,
     // 7 loctag, 8 isect, 9 isect2. JL_GC_PUSHARGS slots hold the values themselves,
     // so the address-taking consumers below point at &gc[k] directly.
     jl_value_t **gc;
-    JL_GC_PUSHARGS(gc, 13);
+    JL_GC_PUSHARGS(gc, 14);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
@@ -5556,13 +5617,28 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
     // the methods with a variable bound by an argument's parameters (`_setindex!(::Array{T}, ::T, ::Int)`), each at
     // the signature where the membership makes it apply: [method, signature, ...] after the methods at a set
     jl_array_t *vt = (jl_array_t*)(gc[11] = (jl_value_t*)jl_alloc_vec_any(0));
-    jl_array_t *vsets = (jl_array_t*)(gc[12] = (jl_value_t*)activation_variable_sets(member, sets));
+    jl_array_t *vsets = sets;
+    if (!clear_only) {
+        jl_array_t *cut = (jl_array_t*)(gc[13] = (jl_value_t*)jl_alloc_vec_any(0));
+        vsets = (jl_array_t*)(gc[12] = (jl_value_t*)activation_variable_sets(member, sets, cut));
+        if (jl_array_nrows(cut) > 0) {
+            // the variable replays left out at the image's own sets clear their methods' fast paths all the same
+            jl_array_t *cvt = (jl_array_t*)(gc[2] = (jl_value_t*)jl_alloc_vec_any(0));
+            bound_variable_targets(member, cut, cvt);
+            for (size_t i = 0; i + 1 < jl_array_nrows(cvt); i += 2) {
+                jl_method_t *cm = (jl_method_t*)jl_array_ptr_ref(cvt, i);
+                jl_atomic_fetch_and_relaxed(&cm->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
+                membership_stats.activation_fast_path_clears++;
+            }
+            gc[2] = NULL;
+        }
+    }
     bound_variable_targets(member, vsets, vt);
     size_t ntargets = jl_array_nrows(targets);
     size_t nall = ntargets + jl_array_nrows(vt) / 2;
     int rlog = membership_replay_log();
     if (rlog) {
-        jl_printf(JL_STDERR, "walk ");
+        jl_printf(JL_STDERR, clear_only ? "walk (fast paths only) " : "walk ");
         jl_static_show(JL_STDERR, member);
         jl_printf(JL_STDERR, " in ");
         jl_static_show(JL_STDERR, set_instance);
@@ -5594,6 +5670,11 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
         }
         if (clean == 2)
             continue; // m names the set only at other instances: the membership does not reach it
+        if (clear_only) {
+            jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
+            membership_stats.activation_fast_path_clears++;
+            continue;
+        }
         membership_stats.replays++;
         int invalidated = 0;
         jl_value_t *type = NULL;
@@ -5668,6 +5749,15 @@ static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_ins
                                                       &new_interferences, &gc[8], &gc[9], &gc[7]);
                 jl_atomic_store_release(&m->interferences, new_interferences);
                 jl_gc_wb(m, new_interferences);
+                // a method more specific than m that meets the member's signature (the member's own method,
+                // `g(::M)` against `g(::X)`): the membership makes it apply under m's signature, so m's instances that
+                // meet the member's signature are replaced there, as at that method's insertion after the membership:
+                // their cache entries are lowered (below) and their instance-level fast path cleared
+                int more = 0;
+                for (j = 0; j < n && !more; j++)
+                    more = d[j] != m && morespec[j];
+                if (more && clean != 3) // (at the method's own signature the member's signature is not known)
+                    membership_replaced_at_member(m, dummy_sig, oldmi);
             }
             // clear m's fast path (probe 3 abused the stale LATEST_ONLY bit); LATEST_WHICH stays, as above
             jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
