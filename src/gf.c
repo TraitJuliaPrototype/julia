@@ -3029,7 +3029,7 @@ struct membership_shadow_stats {
     size_t new_set_cuts;        // sets left out of a walk at an activation (switched): new with the image
     size_t replays_older;       // replays at a pair of an older member and an older set (or in a session)
     size_t replays_new_side;    // replays at an activation's pair with a new side (shadow, the walk in full)
-    size_t derived_new_side;    // derived patterns new with the image (rule 8a): left out (switched) or walked new-side
+    size_t derived_new_side;    // derived patterns the activation's test for a member calls new (rule 8a, withdrawn): walked
     size_t held_sets;           // sets of a walk's closure under which the member was already (rule 8b)
     size_t held_walks;          // memberships whose entry the world before satisfied already (rule 8b): not walked
     size_t unorders;            // pairs of methods a set-in-set removal unordered: fast paths cleared, lists recorded
@@ -6201,13 +6201,13 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     if (membership_replay_log())
         jl_printf(JL_STDERR, "derived %zu search_ns=%llu\n", jl_array_nrows(derived) / 2,
                   (unsigned long long)(jl_hrtime() - dt0));
-    // rule 8a (compiler §5.5): a derived pattern new with the image (its outermost type or a set it is bounded by the
-    // image's, its bottom instance holding no value) is new-side, as a membership's member is at the top level
-    // (jl_memberships_activated): the switch does not walk it; the shadow log walks it as a new-side pair
+    // A derived pattern is walked whatever the activation's own test for a member says of it (the Opus review of FT-A1's
+    // rule 8a, withdrawn): its bottom instance holding no value does not make it new-side, since its instances at the
+    // member's types can be older and hold values (`H8{M}`, `Compiled{M}`: probe P8), and at the top level such a
+    // pattern is left out only because these walks cover them. The count of the patterns the test would take is kept.
     for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2) {
         jl_value_t *p = jl_array_ptr_ref(derived, k), *pinst = jl_array_ptr_ref(derived, k + 1);
-        int dnew = activation_blob != ~(size_t)0 && rules && jl_membership_pattern_new_side(p, activation_blob);
-        if (dnew)
+        if (activation_blob != ~(size_t)0 && rules && jl_membership_pattern_new_side(p, activation_blob))
             shadow_stats.derived_new_side++;
         int dheld = 0;
         if (narrow && derived != dkept) {
@@ -6215,17 +6215,7 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
             for (size_t j = 0; j + 1 < jl_array_nrows(dkept) && dheld; j += 2)
                 dheld = !(jl_array_ptr_ref(dkept, j) == p && jl_array_ptr_ref(dkept, j + 1) == pinst);
         }
-        if (dnew && (mode1 & MOVE1_SWITCH)) {
-            if (membership_replay_log()) {
-                jl_printf(JL_STDERR, "walk ");
-                jl_static_show(JL_STDERR, p);
-                jl_printf(JL_STDERR, " in ");
-                jl_static_show(JL_STDERR, pinst);
-                jl_printf(JL_STDERR, ": left out (a derived pattern new with the image)\n");
-            }
-            continue;
-        }
-        walk_member_new = top_new || satisfied || dnew || dheld;
+        walk_member_new = top_new || satisfied || dheld;
         walk_derived = 1;
         membership_dispatch_walk_one(p, pinst, entry_min_world);
         walk_derived = 0;
