@@ -406,11 +406,12 @@ Core.@latestworld
     ConvertsTo{T}
 
 The source types of a conversion into `T` (traits §10.6): `convert(T, x)` for a member `x` returns a `T`, or raises; it
-never returns another type, the value is the same kind of value, and lossless where it returns. `T` is an input: a type
-is a member at each target it converts to. Base's members are its numbers' conversions that keep the law: between the
-fixed-width integers, `Bool` and `BigInt` (raising `InexactError` where the value does not fit), from the IEEE floats to
-those integers (raising where the value is not an integer), the floats' widening, and the integers to the floats that hold
-them exactly. `Int` is no member of `ConvertsTo{Float64}`: the conversion rounds. The identity `convert(::Type{T}, x::T)`
+never returns another type, the value is the same kind of value, and lossless where it returns, under `isequal`. `T` is
+an input: a type is a member at each target it converts to. Base's members are its widening number conversions: between
+the fixed-width integers, `Bool` and `BigInt` (raising `InexactError` where the value does not fit), the floats'
+widening, and the integers to the floats that hold them exactly. `Int` is no member of `ConvertsTo{Float64}` (the
+conversion rounds), nor is a float of any integer's (`-0.0` becomes `0`). It has no kept forms (traits T-198): a box of
+it is refused where it is made. The identity `convert(::Type{T}, x::T)`
 is declared apart, for every type. A set of Base's.
 """
 ConvertsTo
@@ -431,18 +432,24 @@ end
 # (no kept forms: `convert` is a function every value reaches, and Base's methods of it at the kept forms made Julia's
 # method lookup report an ambiguity with the identity's methods at every value known by a set, so every `convert` there
 # was left to dispatch and a closed build refused it; traits T-198, open issue 282)
-# Base's types' memberships (traits §10.6): the conversions of Base's numbers that keep the law, each declared by the
-# source type's owner (open issue 281)
+# a box of `ConvertsTo{T}`, or of an intersection with it, is refused where it is made, naming why (the Opus review of
+# FT-T1, U1): it would be no member, and no conversion would take it
+for sig in (:(x), :(d::Core.Dynamic{X}), :(d::Core.Dynamic{Y}))
+    wh = sig isa Expr && sig.args[2] == :(Core.Dynamic{Y}) ? (:(X <: ConvertsTo), :(Y <: X)) : (:(X <: ConvertsTo),)
+    @eval function (::Type{Core.Dynamic{X}})($sig) where {$(wh...)}
+        throw(ArgumentError(LazyString("Dynamic{", X, "}: `ConvertsTo{T}` has no kept forms, so no box holds a value ",
+                                       "known by it (traits T-198); pass the value as it is")))
+    end
+end
+# Base's types' memberships (traits §10.6): its widening number conversions, each declared by the source type's owner
+# (open issue 281); lossless under `isequal`. A float to an integer is none (`-0.0` becomes `0`)
 let ints = (Bool, uniontypes(BitInteger)..., BigInt), floats = uniontypes(IEEEFloat)
     member(S, T) = ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), S, ConvertsTo{T}, Base, nothing, :self)
     # between the integers: raises `InexactError` where the value does not fit
     for S in ints, T in ints
         member(S, T)
     end
-    # a float to an integer: raises where the value is not an integer; a float to a float that holds it
-    for S in floats, T in ints
-        member(S, T)
-    end
+    # a float to a float that holds it
     for (S, Ts) in ((Float16, (Float16, Float32, Float64)), (Float32, (Float32, Float64)), (Float64, (Float64,)))
         for T in Ts
             member(S, T)

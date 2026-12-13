@@ -817,8 +817,31 @@ JL_DLLEXPORT jl_value_t *jl_take_activation_ambiguities(void)
     return a;
 }
 
+// Is `member` a set that the image at blob `idx` defines, or a pattern whose outermost variable is bounded by
+// one (`Compiled{Z} where Z <: X`, the library's kept forms)? Every type under such a member is put there by a
+// membership into the set: one of the same image (the set is new with it) or of a later declaration.
+static int image_set_name(jl_value_t *t, size_t idx) JL_NOTSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    if (!jl_is_datatype(t))
+        return 0;
+    jl_typename_t *tn = ((jl_datatype_t*)t)->name;
+    return tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == idx;
+}
+
+static int member_is_image_set(jl_value_t *member, size_t idx) JL_NOTSAFEPOINT
+{
+    if (image_set_name(member, idx))
+        return 1;
+    return jl_is_unionall(member) && image_set_name(((jl_unionall_t*)member)->var->ub, idx);
+}
+
 // The walk and the ambiguity report for each activated entry, as at a declaration (compiler §5.5, §5.4),
 // under the world counter's lock, in the entries' `world` before the counter advances to it (§4.3).
+// A membership whose member is a set its own image defines, or a kept form of one, is not walked: code
+// compiled before the image meets that member only through the types the image's memberships into the set
+// put under it, and each of those memberships is walked here, through every superset (the closure) and
+// every kept form (the patterns bounded by a set). The entries are all in force before the first walk.
 void jl_memberships_activated(jl_array_t *list, size_t world)
 {
     size_t n = jl_array_nrows(list);
@@ -832,9 +855,15 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
             continue;
-        int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
-        jl_membership_dispatch_walk(en->member, en->instance, world);
-        jl_deep_ending_pop(pushed);
+        size_t idx = external_blob_index((jl_value_t*)en);
+        if (idx < n_linkage_blobs() && member_is_image_set(en->member, idx)) {
+            jl_membership_log_skip(en->member, en->instance, world);
+        }
+        else {
+            int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
+            jl_membership_dispatch_walk(en->member, en->instance, world);
+            jl_deep_ending_pop(pushed);
+        }
         if (!collect) {
             jl_membership_ambiguity_report(en->member, en->instance, world);
             continue;

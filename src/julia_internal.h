@@ -489,6 +489,7 @@ JL_DLLEXPORT jl_value_t *jl_call_shadows(jl_value_t *tt, jl_value_t *m0, int all
 // membership cells (compiler §5.6, datatype.c)
 void jl_activate_memberships(jl_array_t *list, size_t world);
 void jl_memberships_activated(jl_array_t *list, size_t world);
+void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world);
 // what a definition ended, by class (compiler §10.2; gf.c)
 extern jl_array_t *jl_deep_endings JL_GLOBALLY_ROOTED;
 extern jl_value_t *jl_deep_ending_kind JL_GLOBALLY_ROOTED;  // the cause of what invalidations end (gf.c)
