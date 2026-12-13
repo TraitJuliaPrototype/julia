@@ -942,17 +942,35 @@ static int image_pattern_bottom_holds_value(jl_value_t *member, size_t idx)
 // entries are all in force before the first walk. A pattern bounded by such a set (a kept form) also covers its
 // bottom instance, which can be older than the image: it is left out only where that instance holds no value,
 // and otherwise walked as any membership (the walk at the pattern covers the instance and the pattern at it).
-void jl_memberships_activated(jl_array_t *list, size_t world)
+void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_methods)
 {
     size_t n = jl_array_nrows(list);
     size_t mq = jl_set_membership_query_world(world);
     // under strict mode in a session, the library reports the ambiguities after the load
     int collect = jl_atomic_load_relaxed(&strict_memberships) && !jl_generating_output();
-    jl_array_t *found = NULL, *vpairs = NULL, *walked = NULL;
+    jl_array_t *found = NULL, *vpairs = NULL, *walked = NULL, *l = NULL;
     jl_value_t *msg = NULL;
-    JL_GC_PUSH4(&found, &msg, &vpairs, &walked);
+    jl_genericmemory_t *byname = NULL;
+    JL_GC_PUSH6(&found, &msg, &vpairs, &walked, &byname, &l);
     vpairs = jl_alloc_vec_any(0); // the (member, set) pairs whose variable replays ran (gf.c, compiler §5.5)
     walked = jl_alloc_vec_any(0); // the (member, set instance) pairs walked
+    // the image's methods (inserted in the entries' world, which a replay at the world before does not see), by name
+    byname = jl_alloc_memory_any(32);
+    for (size_t k = 0; new_methods != NULL && k < jl_array_nrows(new_methods); k++) {
+        jl_value_t *e = jl_array_ptr_ref(new_methods, k);
+        if (!jl_typetagis(e, jl_typemap_entry_type))
+            continue;
+        jl_value_t *nm = ((jl_typemap_entry_t*)e)->func.value;
+        if (!jl_is_method(nm))
+            continue;
+        l = (jl_array_t*)jl_eqtable_get(byname, (jl_value_t*)((jl_method_t*)nm)->name, NULL);
+        if (l == NULL) {
+            l = jl_alloc_vec_any(0);
+            byname = jl_eqtable_put(byname, (jl_value_t*)((jl_method_t*)nm)->name, (jl_value_t*)l, NULL);
+        }
+        jl_array_ptr_1d_push(l, nm);
+    }
+    l = NULL;
     for (size_t i = 0; i + 1 < n; i += 2) {
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
@@ -970,16 +988,19 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
             jl_membership_log_skip(en->member, en->instance, world, 0);
             // a member whose type the image defines, left out by the cut (bit 8): the fast paths of the methods its walk
             // would replay are cleared all the same (gf.c, compiler §5.5)
-            if (own && !image_set_name(en->member, idx))
+            if (own && !image_set_name(en->member, idx)) {
+                jl_membership_activation_context(idx, vpairs, walked, byname);
                 jl_membership_walk_fast_paths(en->member, en->instance, world);
+                jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL);
+            }
         }
         else {
             if (bottom_holds)
                 jl_membership_log_skip(en->member, en->instance, world, 1);
             int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
-            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs, walked);
+            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs, walked, byname);
             jl_membership_dispatch_walk(en->member, en->instance, world);
-            jl_membership_activation_context(~(size_t)0, NULL, NULL);
+            jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL);
             jl_deep_ending_pop(pushed);
         }
         if (!collect) {
