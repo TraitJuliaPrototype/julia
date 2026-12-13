@@ -32,20 +32,24 @@ Core.@latestworld
 
 # The numeric hierarchy and the order (traits §10.1, §10.6): sets of Base's, their operations Base's functions over
 # Base's types, declared here with what `@trait` makes (lowering §2), below. Declared first, so that the equality family's
-# kept forms (next) take `Ordered`'s `isequal` with `Equatable`'s.
-for name in (:Additive, :Arithmetic, :Ordered, :Bounded, :IntegerLike, :FloatLike)
-    Core.declare_global(Base, name, false)
+# kept forms (next) take `Ordered`'s `isequal` with `Equatable`'s. `Ordered` is declared in Base's module of orders,
+# `Base.Order`: Base's own `Ordered` is a value of the `OrderStyle` trait (`traits.jl`).
+for (M, name) in ((Base, :Additive), (Base, :Arithmetic), (Order, :Ordered), (Base, :Bounded), (Base, :IntegerLike),
+                  (Base, :FloatLike))
+    Core.declare_global(M, name, false)
 end
 Core.@latestworld
-for name in (:Additive, :Arithmetic, :Ordered, :Bounded, :IntegerLike, :FloatLike)
-    local t = Core._abstracttype(Base, name, Core.svec())
+for (M, name) in ((Base, :Additive), (Base, :Arithmetic), (Order, :Ordered), (Base, :Bounded), (Base, :IntegerLike),
+                  (Base, :FloatLike))
+    local t = Core._abstracttype(M, name, Core.svec())
     ccall(:jl_set_open_set, Cvoid, (Any,), t)
     Core._setsuper!(t, Any)
     Core._typebody!(false, t)
-    Core.declare_const(Base, name, t)
+    Core.declare_const(M, name, t)
 end
-public Additive, Arithmetic, Ordered, Bounded, IntegerLike, FloatLike
+public Additive, Arithmetic, Bounded, IntegerLike, FloatLike
 Core.@latestworld
+@eval Order public Ordered
 
 """
     Equatable
@@ -95,7 +99,7 @@ Core.@latestworld
 # them as the contract's own.
 # (`isequal` is `Ordered`'s operation too: the family is one unit at a kept form, traits §10.6, so its forwarders take a
 # kept form of either set, one method per form, where two sets' own would be ambiguous at a box of a member of both)
-for (f, E) in ((==, Equatable), (isequal, Union{Equatable, Ordered})), K in (Core.Dynamic, Core.Compiled)
+for (f, E) in ((==, Equatable), (isequal, Union{Equatable, Order.Ordered})), K in (Core.Dynamic, Core.Compiled)
     @eval function (::typeof($f))(a::$K{<:$E}, b::$E)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
@@ -283,14 +287,15 @@ members, `Rational` of the integers, `Complex` of the integers and floats. A set
 Arithmetic
 
 """
-    Ordered
+    Base.Order.Ordered
 
 A total order (traits §10.6): `isless(a, b)` and `isequal(a, b)` with `b` of the same type, each a `Bool`. Laws: exactly
 one of `isless(a, b)`, `isless(b, a)`, `isequal(a, b)` holds, and `isless` is transitive. `Float64` is a member: `NaN`
 is last, `-0.0` before `0.0`. `<` stays IEEE and outside the trait; sorting calls `isless`. Base's members: by
-`IntegerLike` and `FloatLike`, and `Rational` of the integers. A set of Base's.
+`IntegerLike` and `FloatLike`, and `Rational` of the integers. A set of Base's, in `Base.Order` (Base's `Ordered` is a
+value of `OrderStyle`); the library's BaseTraits exports it as `Ordered`.
 """
-Ordered
+Order.Ordered
 
 """
     Bounded
@@ -346,6 +351,8 @@ HasTLength
 function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
     xname = nameof(X)
     ty(s::Symbol) = (s === :Self || s === xname) ? X : getglobal(Base, s)
+    # a set's name as the contract data writes it, evaluated in Base: `Order.Ordered` for the set of `Base.Order`
+    cname(S::Type) = parentmodule(S) === Base ? nameof(S) : Expr(:., nameof(parentmodule(S)), QuoteNode(nameof(S)))
     for S in supers
         ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), X, S, Base, nothing, :self)
     end
@@ -360,12 +367,12 @@ function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
             push!(argtys, ty(at))
         end
         push!(entries, Core.svec(f, Tuple{typeof(f), argtys...}, ty(result), nothing, mark))
-        push!(cops, Core.svec(name, f, Core.svec(Any[Core.svec(an, at) for (an, at) in args]...), false, 1, result,
-                              Core.svec(), false))
+        push!(cops, Core.svec(name, f, Core.svec(Any[Core.svec(an, at === xname ? cname(X) : at) for (an, at) in args]...),
+                              false, 1, result, Core.svec(), false))
     end
     ccall(:jl_set_contract_operations, Cvoid, (Any, Any), X, Core.svec(entries...))
     ccall(:jl_set_contract, Cvoid, (Any, Any), X,
-          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(Any[nameof(S) for S in supers]...),
+          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(Any[cname(S) for S in supers]...),
                     Core.svec(cops...), Core.svec(), Core.svec(), :none, Core.svec()))
     Z = TypeVar(:Z, X)
     for K in (Core.Dynamic, Core.Compiled)
@@ -398,20 +405,20 @@ _base_trait!(Arithmetic, (Additive,), ((:*, *, ((:a, :Arithmetic), (:b, :Self)),
                                        (:one, one, ((:a, :Arithmetic),), :Self, true),
                                        (:oftype, oftype, ((:a, :Arithmetic), (:n, :Int)), :Self, true)))
 Core.@latestworld
-_base_trait!(Ordered, (), ((:isless, isless, ((:a, :Ordered), (:b, :Self)), :Bool, true),
-                           (:isequal, isequal, ((:a, :Ordered), (:b, :Self)), :Bool, false)))
+_base_trait!(Order.Ordered, (), ((:isless, isless, ((:a, :Ordered), (:b, :Self)), :Bool, true),
+                                 (:isequal, isequal, ((:a, :Ordered), (:b, :Self)), :Bool, false)))
 Core.@latestworld
 _base_trait!(Bounded, (), ((:typemin, typemin, ((:a, :Bounded),), :Self, true),
                            (:typemax, typemax, ((:a, :Bounded),), :Self, false)))
 Core.@latestworld
-_base_trait!(IntegerLike, (Arithmetic, Equatable, Ordered),
+_base_trait!(IntegerLike, (Arithmetic, Equatable, Order.Ordered),
              ((:+, +, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
               (:-, -, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
               (:*, *, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
               (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:Int, Int, ((:a, :IntegerLike),), :Int, true)))
 Core.@latestworld
-_base_trait!(FloatLike, (Arithmetic, Equatable, Ordered),
+_base_trait!(FloatLike, (Arithmetic, Equatable, Order.Ordered),
              ((:/, /, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               (:isnan, isnan, ((:a, :FloatLike),), :Bool, true),
               (:eps, eps, ((:a, :FloatLike),), :Self, true),
@@ -489,7 +496,7 @@ let ints = (uniontypes(BitInteger)..., BigInt), floats = (uniontypes(IEEEFloat).
     # a rational of an integer: exact arithmetic (an overflow raises), a total order; no `eps`, so no `FloatLike`
     for T in ints
         member(Rational{T}, Arithmetic)
-        member(Rational{T}, Ordered)
+        member(Rational{T}, Order.Ordered)
     end
     # a complex number of an integer or a float: arithmetic, no order
     for T in (ints..., floats...)
