@@ -4611,7 +4611,7 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             // before the counter advances to it: no task enters the new world while code the activation ends is
             // still valid there (§4.3)
             if (new_memberships)
-                jl_memberships_activated(ext_memberships, world);
+                jl_memberships_activated(ext_memberships, world, extext_methods);
             if (alog)
                 jl_printf(JL_STDERR, "activation %s: methods_ns=%llu memberships=%zu entries_ns=%llu walks_ns=%llu\n",
                           pkgname ? pkgname : "?", (unsigned long long)(at1 - at0), jl_array_nrows(ext_memberships) / 2,
