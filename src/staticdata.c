@@ -3550,7 +3550,9 @@ JL_DLLEXPORT void jl_create_system_image(void **_native_data, jl_array_t *workli
             jl_array_t *cis = jl_member_check_cis_to_write();
             JL_GC_PUSH1(&cis);
             if (jl_array_nrows(cis) > 0) {
-                jl_array_ptr_1d_push(ext_memberships, jl_member_check_owner_sym());
+                jl_value_t *owner_sym = jl_member_check_owner_sym(); // a symbol: never collected
+                JL_GC_PROMISE_ROOTED(owner_sym);
+                jl_array_ptr_1d_push(ext_memberships, owner_sym);
                 jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)cis);
             }
             JL_GC_POP();
