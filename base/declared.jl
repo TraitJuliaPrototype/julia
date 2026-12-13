@@ -96,29 +96,31 @@ Core.@latestworld
 # Base's equality family at a kept form of `Equatable` or `Ordered` (lowering §2; traits §10.6, "the equality family is
 # one unit at a kept form"): `==`, `isequal` and `isless` at two values, each kept form opened to its object at either
 # argument and at both, and `hash`, so a box compares, orders and hashes as the value it holds and `isequal(a, b)` implies
-# `hash(a) == hash(b)`. One method per form for both sets, where two sets' own would be ambiguous at a box of a member of
-# both (`IntegerLike` refines both). Each asserts its declared result: `isequal` and `isless` a `Bool`, `hash` a `UInt`,
-# `==` a `Bool` where both objects are `Equatable` (its declaration at two members), else what it returns (a `BoolLike`).
+# `hash(a) == hash(b)`. Each asserts its declared result. `isequal`, `isless` and `hash`, whose results are declared for
+# every value, have one method per form for both sets. `==` is a `Bool` at two `Equatable`s and a `BoolLike` elsewhere:
+# its forwarders are each set's, asserting a `Bool` at `Equatable`'s, and at their intersection (`IntegerLike`, `FloatLike`
+# refine both), whose members are `Equatable`, one joint method per form, where the two sets' own would be ambiguous.
 # Marked so that Julia makes no forwarder for them and the library reads them as the contract's own.
 const _EqFamily = Union{Equatable, Order.Ordered}
-_eqresult(r, a, b) = (a isa Equatable && b isa Equatable) ? r::Bool : r
-for f in (==, isequal, isless), K in (Core.Dynamic, Core.Compiled)
-    @eval function (::typeof($f))(a::$K{<:_EqFamily}, b::_EqFamily)
+for (f, E, assert) in ((isequal, _EqFamily, true), (isless, _EqFamily, true), (==, Equatable, true),
+                       (==, Order.Ordered, false), (==, Core.All{Tuple{Equatable, Order.Ordered}}, true)),
+    K in (Core.Dynamic, Core.Compiled)
+    ret(call) = assert ? :($call::Bool) : call
+    @eval function (::typeof($f))(a::$K{<:$E}, b::$E)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        $(f === (==) ? :(_eqresult($f(getfield(a, :object), b), getfield(a, :object), b)) : :($f(getfield(a, :object), b)::Bool))
+        $(ret(:($f(getfield(a, :object), b))))
     end
-    @eval function (::typeof($f))(a::_EqFamily, b::$K{<:_EqFamily})
+    @eval function (::typeof($f))(a::$E, b::$K{<:$E})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
-        $(f === (==) ? :(_eqresult($f(a, getfield(b, :object)), a, getfield(b, :object))) : :($f(a, getfield(b, :object))::Bool))
+        $(ret(:($f(a, getfield(b, :object)))))
     end
     for K2 in (Core.Dynamic, Core.Compiled)
-        @eval function (::typeof($f))(a::$K{<:_EqFamily}, b::$K2{<:_EqFamily})
+        @eval function (::typeof($f))(a::$K{<:$E}, b::$K2{<:$E})
             $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
-            $(f === (==) ? :(_eqresult($f(getfield(a, :object), getfield(b, :object)), getfield(a, :object), getfield(b, :object))) :
-                           :($f(getfield(a, :object), getfield(b, :object))::Bool))
+            $(ret(:($f(getfield(a, :object), getfield(b, :object)))))
         end
     end
 end
