@@ -30,6 +30,23 @@ end
 public Equatable, BoolLike
 Core.@latestworld
 
+# The numeric hierarchy and the order (traits §10.1, §10.6): sets of Base's, their operations Base's functions over
+# Base's types, declared here with what `@trait` makes (lowering §2), below. Declared first, so that the equality family's
+# kept forms (next) take `Ordered`'s `isequal` with `Equatable`'s.
+for name in (:Additive, :Arithmetic, :Ordered, :Bounded, :IntegerLike, :FloatLike)
+    Core.declare_global(Base, name, false)
+end
+Core.@latestworld
+for name in (:Additive, :Arithmetic, :Ordered, :Bounded, :IntegerLike, :FloatLike)
+    local t = Core._abstracttype(Base, name, Core.svec())
+    ccall(:jl_set_open_set, Cvoid, (Any,), t)
+    Core._setsuper!(t, Any)
+    Core._typebody!(false, t)
+    Core.declare_const(Base, name, t)
+end
+public Additive, Arithmetic, Ordered, Bounded, IntegerLike, FloatLike
+Core.@latestworld
+
 """
     Equatable
 
@@ -76,19 +93,21 @@ Core.@latestworld
 # opened to its object at either argument and at both, and `hash`, so a box compares and hashes as the value it holds and
 # `isequal(a, b)` implies `hash(a) == hash(b)`. Marked so that Julia makes no forwarder for them and the library reads
 # them as the contract's own.
-for f in (==, isequal), K in (Core.Dynamic, Core.Compiled)
-    @eval function (::typeof($f))(a::$K{<:Equatable}, b::Equatable)
+# (`isequal` is `Ordered`'s operation too: the family is one unit at a kept form, traits §10.6, so its forwarders take a
+# kept form of either set, one method per form, where two sets' own would be ambiguous at a box of a member of both)
+for (f, E) in ((==, Equatable), (isequal, Union{Equatable, Ordered})), K in (Core.Dynamic, Core.Compiled)
+    @eval function (::typeof($f))(a::$K{<:$E}, b::$E)
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         $f(getfield(a, :object), b)::Bool
     end
-    @eval function (::typeof($f))(a::Equatable, b::$K{<:Equatable})
+    @eval function (::typeof($f))(a::$E, b::$K{<:$E})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         $f(a, getfield(b, :object))::Bool
     end
     for K2 in (Core.Dynamic, Core.Compiled)
-        @eval function (::typeof($f))(a::$K{<:Equatable}, b::$K2{<:Equatable})
+        @eval function (::typeof($f))(a::$K{<:$E}, b::$K2{<:$E})
             $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
             $f(getfield(a, :object), getfield(b, :object))::Bool
@@ -193,7 +212,8 @@ _declare_base(read,         (IO, Type{UInt8}),         UInt8,             (), @_
 _declare_base(unsafe_write, (IO, Ptr{UInt8}, UInt),    Union{Int, UInt},  (), @__LINE__)
 _declare_base(unsafe_read,  (IO, Ptr{UInt8}, UInt),    Nothing,           (), @__LINE__)
 
-# --- Base's traits: `IntegerLike` and `HasTLength{L}` (traits §10.1, §10.4; lowering §2, §10) ----------------------
+# --- Base's traits: the numeric hierarchy, `Ordered`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
+# lowering §2, §10) ---------------------------------------------------------------------------------------------------
 # Their operations are Base's functions over Base's types, and only `length`'s owner declares `length`'s signature: so
 # they are Base's, declared here with what `@trait` makes for a library's trait (lowering §2): the open set, its
 # operations for the compiler, its contract as data for the library's checks, the kept forms' memberships and
@@ -226,16 +246,9 @@ function _equation_value_first(f::F, ::Type{C}) where {F, C <: Tuple}
     return v isa NoEquation ? _equation_value_first(f, tuple_type_tail(C)) : v
 end
 
-# the open sets, as `@trait` makes them (compiler §4.1)
-Core.declare_global(Base, :IntegerLike, false)
+# the open set `HasTLength`, as `@trait` makes it (compiler §4.1); the numeric sets are declared above
 Core.declare_global(Base, :HasTLength, false)
 Core.@latestworld
-let t = Core._abstracttype(Base, :IntegerLike, Core.svec())
-    ccall(:jl_set_open_set, Cvoid, (Any,), t)
-    Core._setsuper!(t, Any)
-    Core._typebody!(false, t)
-    Core.declare_const(Base, :IntegerLike, t)
-end
 let L = TypeVar(:L)
     t = Core._abstracttype(Base, :HasTLength, Core.svec(L))
     ccall(:jl_set_open_set, Cvoid, (Any,), t)
@@ -243,19 +256,73 @@ let L = TypeVar(:L)
     Core._typebody!(false, t)
     Core.declare_const(Base, :HasTLength, t)
 end
-public IntegerLike, HasTLength, lengthtype
+public HasTLength, lengthtype
 Core.@latestworld
 
 """
-    IntegerLike
+    Additive
 
-An integer type's values (traits §10.1): arithmetic closed over the type (`n + m`, `n - m`, `n * m` with `m` of the
-same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a value known as `IntegerLike`
-only), comparison (`isless`, which `n < m` calls, and `<=`), `one(n)`, `zero(n)`, conversion from and to `Int`
-(`oftype(n, 3)`, `Int(n)`; each may raise `InexactError`). Base's members: `Signed` and `Unsigned` (`Bool` is neither:
-`true + true` is an `Int`). A set of Base's, exported by the library's BaseTraits.
+Addition closed over a type (traits §10.6): `a + b`, `a - b` with `b` of the same type, and `zero(a)`, each a value of
+the type. The contract is same-type: a member's `+` at two of its values returns its own type, and may wrap at the
+member's width (the fixed-width integers add modulo 2^n). Laws: `+` is commutative; `zero(a)` is its identity under
+`==`; for the members whose `+` is exact (the integers, `Rational`), `+` is associative and `(a + b) - b == a`. It
+leaves equality and order out: a symbolic number, whose `==` is an expression, is an `Additive`. Base's members: by
+`Arithmetic`. A set of Base's.
+"""
+Additive
+
+"""
+    Arithmetic <: Additive
+
+A ring's operations closed over a type (traits §10.6): those of `Additive`, `a * b` with `b` of the same type,
+`one(a)`, and `oftype(a, n::Int)`, the `Int` `n` as a value of the type (which may raise `InexactError`). Laws: `*` is
+commutative; `one(a)` is its identity; `oftype(a, 0) == zero(a)`, `oftype(a, 1) == one(a)`; for the members whose
+arithmetic is exact, `*` is associative and distributes over `+`. Base's members: `IntegerLike` and `FloatLike`
+members, `Rational` of the integers, `Complex` of the integers and floats. A set of Base's.
+"""
+Arithmetic
+
+"""
+    Ordered
+
+A total order (traits §10.6): `isless(a, b)` and `isequal(a, b)` with `b` of the same type, each a `Bool`. Laws: exactly
+one of `isless(a, b)`, `isless(b, a)`, `isequal(a, b)` holds, and `isless` is transitive. `Float64` is a member: `NaN`
+is last, `-0.0` before `0.0`. `<` stays IEEE and outside the trait; sorting calls `isless`. Base's members: by
+`IntegerLike` and `FloatLike`, and `Rational` of the integers. A set of Base's.
+"""
+Ordered
+
+"""
+    Bounded
+
+The least and the greatest value of a type (traits §10.6): `typemin(a)`, `typemax(a)`, each a value of the type. Law:
+`typemin(a) <= a <= typemax(a)`. Base's members: the fixed-width integers; `BigInt` has no bound, and a float's
+`typemax` is its infinity (`FloatLike`). A set of Base's.
+"""
+Bounded
+
+"""
+    IntegerLike <: All{Arithmetic, Equatable, Ordered}
+
+An integer type's values (traits §10.1): `Arithmetic` (`n + m`, `n - m`, `n * m` with `m` of the same type, `zero(n)`,
+`one(n)`, `oftype(n, 3)`), mixed with an `Int` through Julia's promotion (`n + 1`, a value known as `IntegerLike` only),
+`==` a `Bool` (`Equatable`), the order (`isless`, which sorting calls, and `<=`), and `Int(n)` (which may raise
+`InexactError`). `+` wraps at a fixed-width member's width; the laws of the integers over ℤ (`isless(n, n + one(n))`, an
+order kept by `+`) hold for the members that do not wrap, `BigInt`. Base's members: the fixed-width integers and
+`BigInt` (`Bool` is none: `true + true` is an `Int`). A set of Base's, exported by the library's BaseTraits.
 """
 IntegerLike
+
+"""
+    FloatLike <: All{Arithmetic, Equatable, Ordered}
+
+A floating-point type's values (traits §10.6): `Arithmetic`, `a / b` with `b` of the same type, `isnan(a)`, `eps(a)`
+(the gap to the next value, a value of the type), and `typemax(a)`, its infinity. `==` is IEEE's, a `Bool`; the order is
+`isless`'s (`NaN` last). Laws: `isnan(a) == !(a == a)`; `eps(a) > zero(a)` where `a` is finite; no value is greater than
+`typemax(a)` but `NaN`; `+` and `*` are commutative, not associative. Base's members: `Float16`, `Float32`, `Float64`,
+`BigFloat`. A set of Base's.
+"""
+FloatLike
 
 """
     HasTLength{L}
@@ -268,51 +335,112 @@ exported by the library's BaseTraits.
 """
 HasTLength
 
-# The operations for the compiler (compiler §4.1): `(f, sig, rt, default)`, the declared signature and result, `Self` the
-# trait at its parameters; a result that is `Self` is the trait
-let I = IntegerLike, ops = Any[]
-    for f in (+, -, *)
-        push!(ops, Core.svec(f, Tuple{typeof(f), I, I}, I, nothing))
-        push!(ops, Core.svec(f, Tuple{typeof(f), I, Int}, I, nothing))
+# A parameterless trait of Base's (traits §10.6), as `@trait` makes one (lowering §2): its supertraits' memberships;
+# its operations for the compiler (compiler §4.1), each entry with the positions it types `Self` (bit 0 the result, bit i
+# the i-th argument), which a call at a stand-in under the set reads (compiler §7.1; traits §14.1); its contract as data
+# for the library's checks; the kept forms' memberships and forwarding methods, each operation at its declared
+# signature, `Self` the kept form at the receiver and the trait at every further argument, the operation called on the
+# object. `ops`: `(name, f, args, result, forward)`, `args` the arguments as `(name, type)`, the receiver first, each
+# type `:Self`, the trait's own name, or a type of Base's; `forward` false where the kept forms forward the function as
+# a family of sets (`isequal`, `typemax`), one method for both.
+function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
+    xname = nameof(X)
+    ty(s::Symbol) = (s === :Self || s === xname) ? X : getglobal(Base, s)
+    for S in supers
+        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), X, S, Base, nothing, :self)
     end
-    push!(ops, Core.svec(isless, Tuple{typeof(isless), I, I}, Bool, nothing))
-    push!(ops, Core.svec(<=, Tuple{typeof(<=), I, I}, Bool, nothing))
-    push!(ops, Core.svec(one, Tuple{typeof(one), I}, I, nothing))
-    push!(ops, Core.svec(zero, Tuple{typeof(zero), I}, I, nothing))
-    push!(ops, Core.svec(oftype, Tuple{typeof(oftype), I, Int}, I, nothing))
-    push!(ops, Core.svec(Int, Tuple{typeof(Int), I}, Int, nothing))
-    ccall(:jl_set_contract_operations, Cvoid, (Any, Any), I, Core.svec(ops...))
+    entries = Any[]
+    cops = Any[]
+    for (name, f, args, result, forward) in ops
+        mark = result === :Self ? 1 : 0
+        argtys = Any[]
+        for i in 1:length(args)
+            an, at = args[i]
+            (at === :Self || (i == 1 && at === xname)) && (mark |= 1 << i)
+            push!(argtys, ty(at))
+        end
+        push!(entries, Core.svec(f, Tuple{typeof(f), argtys...}, ty(result), nothing, mark))
+        push!(cops, Core.svec(name, f, Core.svec(Any[Core.svec(an, at) for (an, at) in args]...), false, 1, result,
+                              Core.svec(), false))
+    end
+    ccall(:jl_set_contract_operations, Cvoid, (Any, Any), X, Core.svec(entries...))
+    ccall(:jl_set_contract, Cvoid, (Any, Any), X,
+          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(Any[nameof(S) for S in supers]...),
+                    Core.svec(cops...), Core.svec(), Core.svec(), :none, Core.svec()))
+    Z = TypeVar(:Z, X)
+    for K in (Core.Dynamic, Core.Compiled)
+        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(Z, K{Z}), X, Base, :object, :field)
+    end
+    for (name, f, args, result, forward) in ops, K in (Core.Dynamic, Core.Compiled)
+        forward || continue
+        fargs = Any[:(a::$K{<:$X})]
+        cargs = Any[:(getfield(a, :object))]
+        for i in 2:length(args)
+            an, at = args[i]
+            push!(fargs, :($an::$(ty(at))))
+            push!(cargs, an)
+        end
+        fhead = f isa Type ? :(::Type{$f}) : :(::typeof($f))
+        @eval function ($fhead)($(fargs...))
+            $(Expr(:meta, :no_forwarder))
+            $(Expr(:meta, :kept_forwarding))
+            $f($(cargs...))
+        end
+    end
+    nothing
 end
+
+_base_trait!(Additive, (), ((:+, +, ((:a, :Additive), (:b, :Self)), :Self, true),
+                            (:-, -, ((:a, :Additive), (:b, :Self)), :Self, true),
+                            (:zero, zero, ((:a, :Additive),), :Self, true)))
+Core.@latestworld
+_base_trait!(Arithmetic, (Additive,), ((:*, *, ((:a, :Arithmetic), (:b, :Self)), :Self, true),
+                                       (:one, one, ((:a, :Arithmetic),), :Self, true),
+                                       (:oftype, oftype, ((:a, :Arithmetic), (:n, :Int)), :Self, true)))
+Core.@latestworld
+_base_trait!(Ordered, (), ((:isless, isless, ((:a, :Ordered), (:b, :Self)), :Bool, true),
+                           (:isequal, isequal, ((:a, :Ordered), (:b, :Self)), :Bool, false)))
+Core.@latestworld
+_base_trait!(Bounded, (), ((:typemin, typemin, ((:a, :Bounded),), :Self, true),
+                           (:typemax, typemax, ((:a, :Bounded),), :Self, false)))
+Core.@latestworld
+_base_trait!(IntegerLike, (Arithmetic, Equatable, Ordered),
+             ((:+, +, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
+              (:-, -, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
+              (:*, *, ((:a, :IntegerLike), (:b, :Int)), :IntegerLike, true),
+              (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
+              (:Int, Int, ((:a, :IntegerLike),), :Int, true)))
+Core.@latestworld
+_base_trait!(FloatLike, (Arithmetic, Equatable, Ordered),
+             ((:/, /, ((:a, :FloatLike), (:b, :Self)), :Self, true),
+              (:isnan, isnan, ((:a, :FloatLike),), :Bool, true),
+              (:eps, eps, ((:a, :FloatLike),), :Self, true),
+              (:typemax, typemax, ((:a, :FloatLike),), :Self, false)))
+Core.@latestworld
+# `typemax` at a kept form of `Bounded` or `FloatLike`, one method for both (as `isequal` for `Equatable` and `Ordered`)
+for K in (Core.Dynamic, Core.Compiled)
+    @eval function typemax(a::$K{<:Union{Bounded, FloatLike}})
+        $(Expr(:meta, :no_forwarder))
+        $(Expr(:meta, :kept_forwarding))
+        typemax(getfield(a, :object))
+    end
+end
+
+# `HasTLength`'s operation for the compiler (compiler §4.1), and its contract as data for the library's checks
+# (traits §5.10): `svec(:trait_contract, mod, params, bounds, inputs, supers, ops, fields, equations, attribute,
+# concrete)`, each operation `svec(name, f, args, vararg, receiver, result, wherevars, hasdefault)`
 let L = TypeVar(:L)
     ccall(:jl_set_contract_operations, Cvoid, (Any, Any), HasTLength,
-          Core.svec(Core.svec(length, UnionAll(L, Tuple{typeof(length), HasTLength{L}}), L, nothing)))
+          Core.svec(Core.svec(length, UnionAll(L, Tuple{typeof(length), HasTLength{L}}), L, nothing, 2)))
 end
-
-# The contracts as data, for the library's checks (traits §5.10): `svec(:trait_contract, mod, params, bounds, inputs,
-# supers, ops, fields, equations, attribute, concrete)`, each operation `svec(name, f, args, vararg, receiver, result,
-# wherevars, hasdefault)` with its arguments as `svec(name, type)`, the types as written, evaluated in Base
-let a = Core.svec(:a, :IntegerLike), bs = Core.svec(:b, :Self), bi = Core.svec(:b, :Int)
-    op(name, f, args, result) = Core.svec(name, f, Core.svec(args...), false, 1, result, Core.svec(), false)
-    ops = Core.svec(op(:+, +, (a, bs), :Self), op(:-, -, (a, bs), :Self), op(:*, *, (a, bs), :Self),
-                    op(:+, +, (a, bi), :IntegerLike), op(:-, -, (a, bi), :IntegerLike), op(:*, *, (a, bi), :IntegerLike),
-                    op(:isless, isless, (a, bs), :Bool), op(:<=, <=, (a, bs), :Bool),
-                    op(:one, one, (a,), :Self), op(:zero, zero, (a,), :Self),
-                    op(:oftype, oftype, (a, Core.svec(:n, :Int)), :Self), op(:Int, Int, (a,), :Int))
-    ccall(:jl_set_contract, Cvoid, (Any, Any), IntegerLike,
-          Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(), ops, Core.svec(),
-                    Core.svec(), :none, Core.svec()))
+let op = Core.svec(:length, length, Core.svec(Core.svec(:c, :HasTLength)), false, 1, :L, Core.svec(), false)
     ccall(:jl_set_contract, Cvoid, (Any, Any), HasTLength,
           Core.svec(:trait_contract, Base, Core.svec(:L), Core.svec(nothing), Core.svec(), Core.svec(),
-                    Core.svec(op(:length, length, (Core.svec(:c, :HasTLength),), :L)), Core.svec(),
-                    Core.svec(Core.svec(:L, :(lengthtype(Self)))), :none, Core.svec()))
+                    Core.svec(op), Core.svec(), Core.svec(Core.svec(:L, :(lengthtype(Self)))), :none, Core.svec()))
 end
 
-# the kept forms' memberships (lowering §2): `Dynamic{Z}` and `Compiled{Z}` where `Z <: X{P…}`, forwarding by `object`
-let Z = TypeVar(:Z, IntegerLike)
-    for K in (Core.Dynamic, Core.Compiled)
-        ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(Z, K{Z}), IntegerLike, Base, :object, :field)
-    end
-end
+# the kept forms' memberships (lowering §2): `Dynamic{Z}` and `Compiled{Z}` where `Z <: HasTLength{L}`, forwarding by
+# `object`
 let L = TypeVar(:L)
     Z = TypeVar(:Z, HasTLength{L})
     for K in (Core.Dynamic, Core.Compiled)
@@ -321,37 +449,7 @@ let L = TypeVar(:L)
     end
 end
 Core.@latestworld
-
-# The kept forms' forwarding methods (lowering §2): each operation at its declared signature, `Self` the kept form at
-# the receiver and the trait at every further argument, the operation called on the object. Marked so that Julia makes
-# no forwarder for them and the library reads them as the contract's own.
 for K in (Core.Dynamic, Core.Compiled)
-    for f in (+, -, *, isless, <=)
-        @eval function (::typeof($f))(a::$K{<:IntegerLike}, b::IntegerLike)
-            $(Expr(:meta, :no_forwarder))
-            $(Expr(:meta, :kept_forwarding))
-            $f(getfield(a, :object), b)
-        end
-    end
-    for f in (+, -, *, oftype)
-        @eval function (::typeof($f))(a::$K{<:IntegerLike}, b::Int)
-            $(Expr(:meta, :no_forwarder))
-            $(Expr(:meta, :kept_forwarding))
-            $f(getfield(a, :object), b)
-        end
-    end
-    for f in (one, zero)
-        @eval function (::typeof($f))(a::$K{<:IntegerLike})
-            $(Expr(:meta, :no_forwarder))
-            $(Expr(:meta, :kept_forwarding))
-            $f(getfield(a, :object))
-        end
-    end
-    @eval function (::Type{Int})(a::$K{<:IntegerLike})
-        $(Expr(:meta, :no_forwarder))
-        $(Expr(:meta, :kept_forwarding))
-        Int(getfield(a, :object))
-    end
     @eval function length(c::$K{<:HasTLength})
         $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
@@ -375,9 +473,28 @@ lengthtype(::Type{Core.Compiled{W}}) where {W} = lengthtype(W)
 lengthtype(x::Core.Dynamic) = lengthtype(typeof(x))
 lengthtype(x::Core.Compiled) = lengthtype(getfield(x, :object))
 
-# Base's types' memberships (traits §10.1): by Base's abstract types
-for T in (Signed, Unsigned)
-    ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, IntegerLike, Base, nothing, :self)
+# Base's types' memberships (traits §10.1, §10.6): concrete types and closed families, never an open abstract type,
+# whose membership would take every type anyone declares under it (`IntegerLike` refines `Equatable`, traits §10.4)
+let ints = (uniontypes(BitInteger)..., BigInt), floats = (uniontypes(IEEEFloat)..., BigFloat)
+    member(S, X) = ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), S, X, Base, nothing, :self)
+    for T in ints
+        member(T, IntegerLike)
+    end
+    for T in floats
+        member(T, FloatLike)
+    end
+    for T in uniontypes(BitInteger)
+        member(T, Bounded)
+    end
+    # a rational of an integer: exact arithmetic (an overflow raises), a total order; no `eps`, so no `FloatLike`
+    for T in ints
+        member(Rational{T}, Arithmetic)
+        member(Rational{T}, Ordered)
+    end
+    # a complex number of an integer or a float: arithmetic, no order
+    for T in (ints..., floats...)
+        member(Complex{T}, Arithmetic)
+    end
 end
 for T in (AbstractArray, AbstractDict, AbstractSet)
     ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, HasTLength{Int}, Base, nothing, :self)

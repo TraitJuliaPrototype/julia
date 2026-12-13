@@ -183,7 +183,16 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     for i = 2:length(tt.parameters)
         p = tt.parameters[i]
         isvarargtype(p) && break
-        isconcretetype(p) && continue
+        if isconcretetype(p)
+            # a stand-in of the library's check declared under a set (traits §14.1): a member of the set by the check's
+            # assumption, read at the set's entries, a result `Self` the stand-in itself (`operation_entry_result`)
+            X = standin_set(p)
+            if X !== nothing
+                entries === nothing && (entries = Any[])
+                operation_entries!(entries, ft, X, 0)
+            end
+            continue
+        end
         if ccall(:jl_has_open_set, Cint, (Any,), p) != 0
             entries === nothing && (entries = Any[])
             operation_entries!(entries, ft, p, 0)
@@ -202,10 +211,8 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     rt = nothing
     if entries !== nothing
         for e in entries
-            e = e::SimpleVector
-            sig = e[2]
-            atype <: sig || continue
-            r = declared_result_at(sig, e[3], atype)
+            r = operation_entry_result(e::SimpleVector, atype)
+            r === nothing && continue
             rt = rt === nothing ? r : typeintersect(rt, r)
         end
         return rt
@@ -228,6 +235,56 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
         d === nothing || (rt = typeintersect(rt, d))
     end
     return rt
+end
+
+# The set a stand-in of the library's check is declared under (traits §14.1, T-199): `p` a concrete type whose TypeName
+# carries the stand-in bit and whose supertype chain meets a set, the nearest such set instance; else `nothing`. The
+# check makes such a stand-in for a variable bounded by a trait with a same-type operation, so that two values of the
+# variable are of one type, as at every member (`L + one(L)` at `HasLength`'s length type).
+function standin_set(@nospecialize(p))
+    p isa DataType || return nothing
+    getfield(p.name, :flags)::UInt8 & 0x40 == 0x40 || return nothing
+    s = p.super
+    while s isa DataType && s !== Any
+        ccall(:jl_is_open_set, Cint, (Any,), s) != 0 && return s
+        s = s.super
+    end
+    return nothing
+end
+
+# An operation's entry at a call's types (compiler §7.1): its declared result where the call falls under its declared
+# signature, else `nothing`. An entry may mark the positions its operation types `Self` (its fifth element: bit 0 the
+# result, bit i the i-th argument). Where a marked argument holds a stand-in under a set (`standin_set`), the entry
+# applies only where every marked argument is that same stand-in, a member at one type, and a result `Self` is the
+# stand-in: so `a + b` at two values of one variable is of the variable's type, and `a + n` with `n` known only by the
+# set is no call of the same-type entry. Elsewhere the mark is not read: at a set's value `Self` is the set.
+function operation_entry_result(e::SimpleVector, @nospecialize(atype))
+    sig = e[2]
+    atype <: sig || return nothing
+    r = declared_result_at(sig, e[3], atype)
+    length(e) >= 5 || return r
+    mark = e[5]::Int
+    mark == 0 && return r
+    tt = unwrap_unionall(atype)
+    tt isa DataType || return r
+    ps = tt.parameters
+    S = nothing
+    for i = 1:length(ps)-1
+        mark & (1 << i) == 0 && continue
+        p = ps[i+1]
+        isvarargtype(p) && break
+        standin_set(p) === nothing && continue
+        S = p
+        break
+    end
+    S === nothing && return r
+    for i = 1:length(ps)-1
+        mark & (1 << i) == 0 && continue
+        p = ps[i+1]
+        isvarargtype(p) && return nothing
+        p === S || return nothing
+    end
+    return mark & 1 != 0 ? S : r
 end
 
 # The TypeName that keeps the declared signatures of a call whose callee's type is `ft` (compiler §6.8): a function's

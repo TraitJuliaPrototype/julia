@@ -7876,6 +7876,10 @@ static int chain_has_memberships(jl_value_t *t) JL_NOTSAFEPOINT
 {
     if (!jl_is_datatype(t))
         return 0;
+    // a stand-in of the library's check under a set (traits §14.1) is a member by the check's assumption, its input,
+    // not by a declaration: no hook is asked for it, and no answer is kept (the check leaves nothing in the world)
+    if (((jl_datatype_t*)t)->name->standin)
+        return 0;
     for (jl_datatype_t *dt = (jl_datatype_t*)t; dt != NULL && dt != jl_any_type; dt = dt->super)
         if (jl_svec_len(jl_typename_memberships(dt->name)) != 0 || (dt->super != NULL && dt->super->name->open_set))
             return 1;

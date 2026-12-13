@@ -1781,8 +1781,12 @@ JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops)
     size_t n = jl_svec_len(ops);
     for (size_t i = 0; i < n; i++) {
         jl_value_t *e = jl_svecref(ops, i);
-        if (!jl_is_svec(e) || jl_svec_len(e) != 4)
-            jl_error("an operation's entry is svec(f, sig, rt, default)");
+        // (a fifth element, where given, marks the positions typed `Self`: bit 0 the result, bit i the i-th argument;
+        // a call at a stand-in under the set reads them, compiler §7.1, traits §14.1)
+        if (!jl_is_svec(e) || (jl_svec_len(e) != 4 && jl_svec_len(e) != 5))
+            jl_error("an operation's entry is svec(f, sig, rt, default) or svec(f, sig, rt, default, selfmask)");
+        if (jl_svec_len(e) == 5 && !jl_is_long(jl_svecref(e, 4)))
+            jl_error("an operation's Self mark is an Int");
         jl_value_t *sig = jl_unwrap_unionall(jl_svecref(e, 1));
         jl_value_t *rt = jl_svecref(e, 2);
         if (!jl_is_tuple_type(sig) || jl_nparams(sig) < 2 || (!jl_is_type(rt) && !jl_is_typevar(rt)))
