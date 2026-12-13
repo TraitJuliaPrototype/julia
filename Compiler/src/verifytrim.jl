@@ -406,8 +406,7 @@ function verify_no_method(interp::NativeInterpreter, stmt::Expr, codeinfo::CodeI
     # (a method that would bind a variable bounded by a same-type trait at a kept form is no match, traits §10.6)
     kept = closed_drop_kept_bindings(interp, result)
     if !isempty(result.matches) && isempty(kept.matches)
-        return string("no method: the call binds a variable bounded by a trait with a same-type operation at a kept form ",
-                      "(traits §10.6): two boxes may hold two members; open the boxes (`unwrap`) where the values are known")
+        return "no method: the call binds a variable bounded by a trait with a same-type operation at a kept form (traits §10.6): two boxes may hold two members; open the boxes (`unwrap`) where the values are known"
     end
     isempty(result.matches) || return ""
     # (a lookup at concrete types lists no method where the call is ambiguous: the ambiguous ones, asked apart)
