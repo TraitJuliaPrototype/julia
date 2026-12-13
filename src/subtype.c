@@ -1215,28 +1215,55 @@ STATIC_INLINE jl_task_t *query_task(void) JL_NOTSAFEPOINT
     return pgcstack == NULL ? NULL : container_of(pgcstack, jl_task_t, gcstack);
 }
 
+// The task's query world keeps one more bit, its highest: the could-join mode (compiler §4.7, §5.2). A query in
+// that mode answers in the world where every type that could become a member of a set has joined it: a type that is
+// no `never_member` meets every set, and no intersection is unmet. Dispatch's own state is computed in it (the
+// methods an insertion meets, the guards of a cache entry at a widened signature), so that no later membership
+// changes that state. Setting the query world keeps the bit; the exception handlers restore both as one field.
+#define MEMBERSHIP_COULD_BIT ((size_t)1 << (8 * sizeof(size_t) - 1))
+
 JL_DLLEXPORT size_t jl_set_membership_query_world(size_t world) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
     if (ct == NULL)
         return 0;
     size_t last = ct->membership_world;
-    ct->membership_world = world;
-    return last;
+    ct->membership_world = (world & ~MEMBERSHIP_COULD_BIT) | (last & MEMBERSHIP_COULD_BIT);
+    return last & ~MEMBERSHIP_COULD_BIT;
 }
 
 // the task's query world (0: unset)
 JL_DLLEXPORT size_t jl_membership_query_world(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
-    return ct ? ct->membership_world : 0;
+    return ct ? (ct->membership_world & ~MEMBERSHIP_COULD_BIT) : 0;
+}
+
+// the could-join mode on (1) or off (0) for the current task, returning the previous setting
+JL_DLLEXPORT int jl_set_membership_could(int on) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct = query_task();
+    if (ct == NULL)
+        return 0;
+    int last = (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
+    if (on)
+        ct->membership_world |= MEMBERSHIP_COULD_BIT;
+    else
+        ct->membership_world &= ~MEMBERSHIP_COULD_BIT;
+    return last;
+}
+
+int jl_membership_could_mode(void) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct = query_task();
+    return ct != NULL && (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
 }
 
 static size_t jl_membership_world(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
-    if (ct && ct->membership_world)
-        return ct->membership_world;
+    if (ct && (ct->membership_world & ~MEMBERSHIP_COULD_BIT))
+        return ct->membership_world & ~MEMBERSHIP_COULD_BIT;
     return ct ? ct->world_age : 0;
 }
 
@@ -1312,8 +1339,8 @@ static int list_may_reach(jl_svec_t *list, int value, jl_typename_t *yname, size
 static int membership_may_reach(jl_datatype_t *x, jl_typename_t *yname)
 {
     size_t world = jl_membership_world();
-    if (!membership_prune || world == 0)
-        return 1;
+    if (!membership_prune || world == 0 || jl_membership_could_mode())
+        return 1; // in the could-join mode an entry toward any set may still be declared
     jl_typename_t *vhome = value_entries_home(x);
     int mode = vhome != NULL ? 2 : 1;
     jl_typename_t *from = vhome != NULL ? vhome : x->name;
@@ -1408,6 +1435,9 @@ static int subtype_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, in
     // inside an invariant parameter's equality a membership is no answer (compiler §4.5)
     if (e->noentry)
         return 0;
+    // in the could-join mode x is under every set it could join (compiler §4.7)
+    if (jl_membership_could_mode())
+        return jl_could_join((jl_value_t*)x, y);
     size_t world = jl_membership_world();
     jl_value_t *yu = jl_unwrap_unionall(y);
     jl_typename_t *yname = jl_is_datatype(yu) ? ((jl_datatype_t*)yu)->name : NULL;
@@ -5046,6 +5076,9 @@ static jl_value_t *intersect_membership(jl_datatype_t *x, jl_value_t *y, jl_sten
     // structure (compiler §4.5, §4.9)
     if (e->noentry)
         return jl_bottom_type;
+    // in the could-join mode x meets every set it could join (compiler §4.7)
+    if (jl_membership_could_mode())
+        return jl_could_join((jl_value_t*)x, y) ? (jl_value_t*)x : jl_bottom_type;
     size_t world = jl_membership_world();
     jl_typename_t *yname = ((jl_datatype_t*)jl_unwrap_unionall(y))->name;
     // a kind of type object meets a set that takes a type value by an entry (§4.10); the kind itself is

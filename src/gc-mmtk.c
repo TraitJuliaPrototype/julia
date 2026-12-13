@@ -570,6 +570,7 @@ JL_DLLEXPORT void jl_gc_scan_vm_specific_roots(RootsWorkClosure* closure)
     add_node_to_roots_buffer(closure, &buf, &len, jl_atomic_load_relaxed(&jl_activated_entries)); // the entries images activated
     add_node_to_roots_buffer(closure, &buf, &len, jl_absence_sigs); // each set's absence signatures (datatype.c)
     add_node_to_roots_buffer(closure, &buf, &len, jl_func_set_methods); // each function's methods at sets (gf.c)
+    add_node_to_roots_buffer(closure, &buf, &len, jl_membership_shadow_pending); // move 1's shadow log, pending (gf.c)
 
     // constants
     add_node_to_roots_buffer(closure, &buf, &len, jl_emptytuple_type);

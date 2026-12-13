@@ -943,9 +943,11 @@ static void jl_add_methods(jl_array_t *external)
 }
 
 extern _Atomic(int) allow_new_worlds;
-static void jl_activate_methods(jl_array_t *external, jl_array_t *internal, size_t world, const char *pkgname)
+// pass 0: every method; 1: the internal list and the external memberships' methods (`Core.implements`, compiler §5.6);
+// 2: the other external methods, inserted once the image's memberships are in force (move 1, compiler §5.5, §9)
+static void jl_activate_methods(jl_array_t *external, jl_array_t *internal, size_t world, const char *pkgname, int pass)
 {
-    size_t i, l = jl_array_nrows(internal);
+    size_t i, l = (internal != NULL && pass != 2) ? jl_array_nrows(internal) : 0;
     for (i = 0; i < l; i++) {
         // allow_new_worlds doesn't matter here, since we aren't actually changing anything external
         jl_value_t *obj = jl_array_ptr_ref(internal, i);
@@ -975,11 +977,14 @@ static void jl_activate_methods(jl_array_t *external, jl_array_t *internal, size
     l = jl_array_nrows(external);
     if (l) {
         if (!jl_atomic_load_relaxed(&allow_new_worlds)) {
-            jl_printf(JL_STDERR, "WARNING: Method changes for %s have been disabled via a call to disable_new_worlds.\n", pkgname);
+            if (pass != 2)
+                jl_printf(JL_STDERR, "WARNING: Method changes for %s have been disabled via a call to disable_new_worlds.\n", pkgname);
             return;
         }
         for (i = 0; i < l; i++) {
             jl_typemap_entry_t *entry = (jl_typemap_entry_t*)jl_array_ptr_ref(external, i);
+            if (pass != 0 && (pass == 1) != (jl_is_implements_sig((jl_value_t*)entry->sig) != 0))
+                continue;
             //uint64_t t0 = uv_hrtime();
             jl_method_table_activate(entry);
             //jl_printf(JL_STDERR, "%f ", (double)(uv_hrtime() - t0) / 1e6);

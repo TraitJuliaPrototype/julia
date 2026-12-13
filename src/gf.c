@@ -2002,7 +2002,14 @@ jl_method_instance_t *cache_method(
         // now examine what will happen if we chose to use this sig in the cache
         size_t min_valid2 = 1;
         size_t max_valid2 = ~(size_t)0;
-        temp = ml_matches(mt, mc, compilationsig, MAX_UNSPECIALIZED_CONFLICTS, 1, 1, world, 0, &min_valid2, &max_valid2, NULL);
+        // the guards by what could join (move 1, compiler §5.5): a method that meets the widened signature only
+        // once a type joins a set guards the entry too, so no later membership makes the entry answer wrongly. Asked
+        // with no cache, which would answer in the world as it is.
+        int could = (jl_membership_move1() & MOVE1_COULD) != 0;
+        int last_could = could ? jl_set_membership_could(1) : 0;
+        temp = ml_matches(mt, could ? NULL : mc, compilationsig, MAX_UNSPECIALIZED_CONFLICTS, 1, 1, world, 0, &min_valid2, &max_valid2, NULL);
+        if (could)
+            jl_set_membership_could(last_could);
         int guards = 0;
         if (temp == jl_nothing) {
             cache_with_orig = 1;
@@ -2318,7 +2325,8 @@ struct matches_env {
     jl_typemap_entry_t *newentry;
     jl_value_t *shadowed;
     jl_typemap_entry_t *replaced;
-    int replay; // §7: the "new entry" is a dummy standing for a membership, not an insertion
+    int replay; // §7: the "new entry" is a dummy standing for a membership, not an insertion; 2: the could pass of an
+                // insertion (move 1), a plain collection: no replacement, no fast stop
 };
 
 static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_intersection_env *closure0)
@@ -2948,6 +2956,234 @@ JL_DLLEXPORT size_t jl_membership_stat(int which)
     }
 }
 
+// move 1 (compiler §4.7, §5.2, §5.5): the modes of the membership machinery, a mask (julia_internal.h, MOVE1_*), from
+// JULIA_MEMBERSHIP_MOVE1 at the first use, a control for measurements after it. The default: dispatch's state and the
+// guards of a widened cache entry by what could join, an image's memberships in force before its methods, and an
+// activation's walk only for pairs of an older member and an older set.
+static int membership_move1 = -1;
+int jl_membership_move1(void) JL_NOTSAFEPOINT
+{
+    if (membership_move1 == -1) {
+        const char *e = getenv("JULIA_MEMBERSHIP_MOVE1");
+        membership_move1 = e != NULL ? atoi(e) : (MOVE1_COULD | MOVE1_ORDER | MOVE1_SWITCH);
+    }
+    return membership_move1;
+}
+JL_DLLEXPORT int jl_set_membership_move1(int mask)
+{
+    int last = jl_membership_move1();
+    membership_move1 = mask;
+    return last;
+}
+
+// The shadow log (move 1's shadow mode, MOVE1_SHADOW): what the walk does that "could join" should have made
+// unnecessary. Each walk notes its candidates in the entry's world; they are resolved in the latest world once the
+// counter has advanced to it (`jl_membership_shadow_resolve`), since a lookup cannot ask a world past the counter.
+// - an interference the walk adds that the method's list lacks: a disagreement as noted;
+// - a fast path the walk clears that was set: a disagreement where the method's own signature has more than one
+//   match in the new world (the lookup asked with the drops recorded, so no fast path ends it);
+// - a cache entry the walk lowers: a disagreement where the entry would answer otherwise than the new world's most
+//   specific match, no guard excluding the meeting (`tools/cachecheck`'s rule);
+// - an instance the walk ends at an image's activation at a pair with a side new with the image: a disagreement as
+//   noted (the switched walk leaves such pairs out).
+// Kinds: 0 interference, 1 fast path, 2 cache entry, 3 instance. A candidate is [kind, a, b, member, set, class].
+jl_array_t *jl_membership_shadow_pending JL_GLOBALLY_ROOTED = NULL;
+struct membership_shadow_stats {
+    size_t interference;        // added by the walk, absent before, the pair meeting only through a membership
+    size_t interference_plain;  // added by the walk, absent before, the pair meeting with no membership in force
+    size_t fast_path;           // cleared by the walk, set, and wrong in the new world
+    size_t fast_path_spurious;  // cleared by the walk, set, and still right in the new world
+    size_t cache;               // lowered by the walk, and answering wrongly in the new world
+    size_t cache_spurious;      // lowered by the walk, and still answering rightly
+    size_t instance;            // ended by the walk at an activation's pair with a new side
+    size_t new_side_skips;      // walks left out at an activation (switched): a member new with the image
+    size_t new_set_cuts;        // sets left out of a walk at an activation (switched): new with the image
+    size_t replays_older;       // replays at a pair of an older member and an older set (or in a session)
+    size_t replays_new_side;    // replays at an activation's pair with a new side (shadow, the walk in full)
+};
+static struct membership_shadow_stats shadow_stats;
+static int membership_shadow_log_on = -1;
+static int membership_shadow_log(void) JL_NOTSAFEPOINT
+{
+    if (membership_shadow_log_on == -1)
+        membership_shadow_log_on = getenv("JULIA_MEMBERSHIP_SHADOW_LOG") != NULL;
+    return membership_shadow_log_on;
+}
+// the class of the pair a replay is at: 0 a session's declaration, 1 an activation's pair of an older member and an
+// older set, 2 an activation's pair whose member is new with the image, 3 one whose set is new with the image
+static int shadow_cur_class = 0;
+static int shadow_ends_on = 0; // a new-side replay under the shadow log: an instance it lowers is noted (kind 3)
+static jl_value_t *shadow_cur_member = NULL; // (rooted by the walk's caller while set)
+static jl_value_t *shadow_cur_set = NULL;
+static void shadow_note(int kind, jl_value_t *a, jl_value_t *b)
+{
+    if (!(jl_membership_move1() & MOVE1_SHADOW))
+        return;
+    if (jl_membership_shadow_pending == NULL)
+        jl_membership_shadow_pending = jl_alloc_vec_any(0);
+    jl_value_t *k = NULL, *c = NULL;
+    JL_GC_PUSH2(&k, &c);
+    k = jl_box_long(kind);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, k);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, a ? a : jl_nothing);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, b ? b : jl_nothing);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, shadow_cur_member ? shadow_cur_member : jl_nothing);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, shadow_cur_set ? shadow_cur_set : jl_nothing);
+    c = jl_box_long(shadow_cur_class);
+    jl_array_ptr_1d_push(jl_membership_shadow_pending, c);
+    JL_GC_POP();
+}
+// a cache entry the walk lowers: its signature, its method and its guards
+static void shadow_note_entry(jl_typemap_entry_t *e)
+{
+    if (!(jl_membership_move1() & MOVE1_SHADOW))
+        return;
+    jl_value_t *mi = e->func.value;
+    if (mi == NULL || !jl_is_method_instance(mi) || !jl_is_method(((jl_method_instance_t*)mi)->def.value))
+        return;
+    jl_value_t *b = (jl_value_t*)jl_svec2(((jl_method_instance_t*)mi)->def.value, e->guardsigs);
+    JL_GC_PUSH1(&b);
+    shadow_note(2, (jl_value_t*)e->sig, b);
+    JL_GC_POP();
+}
+static const char *shadow_class_name(int c) JL_NOTSAFEPOINT
+{
+    return c == 1 ? "older-older" : c == 2 ? "new-member" : c == 3 ? "new-set" : "session";
+}
+static void shadow_print(const char *where, const char *what, jl_value_t *a, jl_value_t *b, jl_value_t *member,
+                         jl_value_t *set, int cls)
+{
+    if (!membership_shadow_log())
+        return;
+    jl_printf(JL_STDERR, "shadow disagreement (%s) %s at %s: ", where, what, shadow_class_name(cls));
+    jl_static_show(JL_STDERR, a);
+    if (b != NULL && b != jl_nothing) {
+        jl_printf(JL_STDERR, " / ");
+        jl_static_show(JL_STDERR, b);
+    }
+    jl_printf(JL_STDERR, " (membership ");
+    jl_static_show(JL_STDERR, member);
+    jl_printf(JL_STDERR, " in ");
+    jl_static_show(JL_STDERR, set);
+    jl_printf(JL_STDERR, ")\n");
+}
+// resolve the pending candidates in the latest world (called once the counter has advanced past the walks)
+void jl_membership_shadow_resolve(const char *where)
+{
+    if (jl_membership_shadow_pending == NULL || jl_array_nrows(jl_membership_shadow_pending) == 0)
+        return;
+    jl_array_t *pend = jl_membership_shadow_pending;
+    jl_membership_shadow_pending = NULL;
+    jl_value_t *r = NULL, *cells = NULL, *meet = NULL;
+    JL_GC_PUSH4(&pend, &r, &cells, &meet);
+    size_t world = jl_atomic_load_acquire(&jl_world_counter);
+    for (size_t i = 0; i + 5 < jl_array_nrows(pend); i += 6) {
+        int kind = jl_unbox_long(jl_array_ptr_ref(pend, i));
+        jl_value_t *a = jl_array_ptr_ref(pend, i + 1), *b = jl_array_ptr_ref(pend, i + 2);
+        jl_value_t *member = jl_array_ptr_ref(pend, i + 3), *set = jl_array_ptr_ref(pend, i + 4);
+        int cls = jl_unbox_long(jl_array_ptr_ref(pend, i + 5));
+        if (kind == 0) {
+            // a pair that meets with no membership in force (world 1) is upstream's choice at the insertion, which may
+            // leave out a pair a more specific method covers; only a meeting through a membership is "could join"'s
+            size_t lastq = jl_set_membership_query_world(1);
+            int plain = !jl_has_empty_intersection(((jl_method_t*)a)->sig, ((jl_method_t*)b)->sig);
+            jl_set_membership_query_world(lastq);
+            if (plain) {
+                shadow_stats.interference_plain++;
+            }
+            else {
+                shadow_stats.interference++;
+                shadow_print(where, "interference added", a, b, member, set, cls);
+            }
+        }
+        else if (kind == 3) {
+            shadow_stats.instance++;
+            shadow_print(where, "instance made before the image ended", a, b, member, set, cls);
+        }
+        else if (kind == 1) {
+            // a: the method whose fast path was cleared
+            jl_method_t *m = (jl_method_t*)a;
+            size_t min_valid = 1, max_valid = ~(size_t)0;
+            int ambig = 0;
+            cells = jl_nothing;
+            int last_stop = jl_set_dispatch_fast_stop(0);
+            r = ml_matches_c(jl_method_table, NULL, (jl_tupletype_t*)m->sig, -1, 1, 1, world, 0,
+                             &min_valid, &max_valid, &ambig, &cells);
+            jl_set_dispatch_fast_stop(last_stop);
+            size_t nm = jl_is_array(r) ? jl_array_nrows((jl_array_t*)r) : 0;
+            if (nm > 1) {
+                shadow_stats.fast_path++;
+                shadow_print(where, "fast path left set, wrong", a, NULL, member, set, cls);
+            }
+            else {
+                shadow_stats.fast_path_spurious++;
+            }
+        }
+        else if (kind == 2) {
+            // a: the entry's signature; b: svec(the entry's method, its guards)
+            jl_method_t *em = (jl_method_t*)jl_svecref(b, 0);
+            jl_svec_t *guards = (jl_svec_t*)jl_svecref(b, 1);
+            size_t min_valid = 1, max_valid = ~(size_t)0;
+            int ambig = 0;
+            cells = jl_nothing;
+            r = ml_matches_c(jl_method_table, NULL, (jl_tupletype_t*)a, -1, 1, 1, world, 0,
+                             &min_valid, &max_valid, &ambig, &cells);
+            int wrong = 0;
+            if (jl_is_array(r) && jl_array_nrows((jl_array_t*)r) > 0) {
+                jl_method_t *top = ((jl_method_match_t*)jl_array_ptr_ref((jl_array_t*)r, 0))->method;
+                if (top != em) {
+                    meet = jl_type_intersection(a, top->sig);
+                    wrong = 1;
+                    for (size_t g = 0; g < jl_svec_len(guards); g++)
+                        if (jl_subtype(meet, jl_svecref(guards, g))) {
+                            wrong = 0;
+                            break;
+                        }
+                }
+            }
+            if (wrong) {
+                shadow_stats.cache++;
+                shadow_print(where, "cache entry, would answer wrongly", a, (jl_value_t*)em, member, set, cls);
+            }
+            else {
+                shadow_stats.cache_spurious++;
+            }
+        }
+    }
+    JL_GC_POP();
+}
+// gates and the stage's tools read these by index: 0 interference, 1 fast path, 2 fast path spurious, 3 cache,
+// 4 cache spurious, 5 instance, 6 walks left out (new member), 7 sets left out (new set), 8 replays at older pairs,
+// 9 replays at new-side pairs, 10 interferences added whose pair meets with no membership
+JL_DLLEXPORT size_t jl_membership_shadow_stat(int which)
+{
+    switch (which) {
+    case 0: return shadow_stats.interference;
+    case 1: return shadow_stats.fast_path;
+    case 2: return shadow_stats.fast_path_spurious;
+    case 3: return shadow_stats.cache;
+    case 4: return shadow_stats.cache_spurious;
+    case 5: return shadow_stats.instance;
+    case 6: return shadow_stats.new_side_skips;
+    case 7: return shadow_stats.new_set_cuts;
+    case 8: return shadow_stats.replays_older;
+    case 9: return shadow_stats.replays_new_side;
+    case 10: return shadow_stats.interference_plain;
+    default: return 0;
+    }
+}
+
+// The lookup's fast stop at a method whose fast path covers the query (`ml_matches_visitor`): on, but off while move 1's
+// checks ask whether a fast path left set is right (the shadow log's resolution; the stage's harm.jl), since a wrong
+// fast path would answer for itself there. Off costs only time: another thread's lookup then visits every entry.
+static int dispatch_fast_stop = 1;
+JL_DLLEXPORT int jl_set_dispatch_fast_stop(int on)
+{
+    int last = dispatch_fast_stop;
+    dispatch_fast_stop = on;
+    return last;
+}
+
 static int membership_log_on = -1;
 static int membership_replay_log_on = -1;
 
@@ -3267,6 +3503,10 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
     if (replacedmaxworld == ~(size_t)0 || every_world) {
         if (every_world)
             jl_atomic_store_release(&member_ended_any, 1);
+        // move 1's shadow log: code valid in the latest world, so made before the activation, that a replay at a pair
+        // with a side new with the image ends (an image's own code, not yet validated, is not lowered here)
+        if (shadow_ends_on && replacedmaxworld == ~(size_t)0)
+            shadow_note(3, (jl_value_t*)replaced, NULL);
         size_t own_max = max_world < replaced_min - 1 ? replaced_min - 1 : max_world;
         jl_atomic_store_release(&replaced->max_world, own_max);
         // deep-G2 code compiled by facts ended: kept for the library's report (compiler §10.2)
@@ -3769,6 +4009,8 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
                 jl_array_ptr_1d_push(_jl_debug_method_invalidation, loctag);
                 JL_GC_POP();
             }
+            if (env->stats)
+                shadow_note_entry(oldentry);
             jl_atomic_store_relaxed(&oldentry->max_world, env->max_world);
             if (env->stats)
                 env->stats->cache_lowerings++;
@@ -4227,29 +4469,44 @@ static int invalidate_intersecting(jl_value_t *type, jl_method_t *method,
         // this is bit-identical there; for the §7 replay `type` is the
         // substituted sig, which only drives the intersections below.
         char ambig = !morespec[j] && !jl_type_morespecific((jl_value_t*)method->sig, m->sig);
-        // Compute updates to the dispatch state bits
+        // Compute updates to the dispatch state bits. A replay under move 1's switch keeps no state: the insertions
+        // computed it by what could join (compiler §5.2); under the shadow log, what it would change is noted.
+        int keep_state = !replay || !(jl_membership_move1() & MOVE1_SWITCH);
         int m_dispatch = jl_atomic_load_relaxed(&m->dispatch_status);
         if (morespec[j] || ambig) {
             // !morespecific(new, old)
             *dispatch_bits &= ~METHOD_SIG_LATEST_ONLY;
             // Add the old method to this interference set
             ssize_t idx;
-            if (!has_key(*interferences, (jl_value_t*)m))
-                *interferences = jl_idset_put_key(*interferences, (jl_value_t*)m, &idx);
+            if (!has_key(*interferences, (jl_value_t*)m)) {
+                if (replay)
+                    shadow_note(0, (jl_value_t*)method, (jl_value_t*)m);
+                if (keep_state)
+                    *interferences = jl_idset_put_key(*interferences, (jl_value_t*)m, &idx);
+            }
         }
         if (!morespec[j]) {
             // !morespecific(old, new)
             if (m_dispatch & METHOD_SIG_LATEST_ONLY) {
                 if (stats)
                     stats->latest_only_clears++;
+                if (replay)
+                    shadow_note(1, (jl_value_t*)m, NULL);
             }
-            m_dispatch &= ~METHOD_SIG_LATEST_ONLY;
+            if (keep_state)
+                m_dispatch &= ~METHOD_SIG_LATEST_ONLY;
             // Add the new method to its interference set
             jl_genericmemory_t *m_interferences = jl_atomic_load_relaxed(&m->interferences);
-            ssize_t idx;
-            m_interferences = jl_idset_put_key(m_interferences, (jl_value_t*)method, &idx);
-            jl_atomic_store_release(&m->interferences, m_interferences);
-            jl_gc_wb(m, m_interferences);
+            if (!has_key(m_interferences, (jl_value_t*)method)) {
+                if (replay)
+                    shadow_note(0, (jl_value_t*)m, (jl_value_t*)method);
+                if (keep_state) {
+                    ssize_t idx;
+                    m_interferences = jl_idset_put_key(m_interferences, (jl_value_t*)method, &idx);
+                    jl_atomic_store_release(&m->interferences, m_interferences);
+                    jl_gc_wb(m, m_interferences);
+                }
+            }
         }
         // Add methods that intersect but are not more specific to interference list.
         // A replay writes these too: probe 3's stale LATEST_ONLY on a chain-matched
@@ -4350,6 +4607,62 @@ static int invalidate_intersecting(jl_value_t *type, jl_method_t *method,
 }
 
 
+// move 1 (compiler §5.2): the methods of the new method's function that could meet its signature once a type joins a
+// set, beyond those it meets in the world before its insertion (`have`, extended in place, or a new list): every method
+// of the function where the new signature names a set, else the function's methods at sets (where neither signature
+// names a set, their meeting asks no membership). Asked in the could-join mode, so that the fast paths and the
+// interferences the insertion computes hold whatever joins later: no membership changes dispatch's state.
+static jl_value_t *could_meet_more(jl_methtable_t *mt, jl_typemap_entry_t *newentry, jl_value_t *have, size_t world)
+{
+    jl_value_t *sig = (jl_value_t*)newentry->sig;
+    jl_method_t *method = newentry->func.method;
+    if (jl_is_implements_sig(sig))
+        return have;
+    jl_value_t *found = NULL, *out = have;
+    JL_GC_PUSH2(&found, &out);
+    int last = jl_set_membership_could(1);
+    if (jl_has_open_set_in(sig)) {
+        jl_typemap_entry_t *replaced = NULL;
+        found = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, world, 2);
+    }
+    else {
+        jl_value_t *uw = jl_unwrap_unionall(sig);
+        if (jl_is_datatype(uw) && jl_nparams(uw) > 0 && !jl_is_vararg(jl_tparam0(uw))) {
+            jl_svec_t *ms = (jl_svec_t*)jl_func_methods_at_sets(jl_tparam0(uw));
+            size_t l = jl_svec_len(ms);
+            for (size_t i = 0; i < l; i++) {
+                jl_method_t *m = (jl_method_t*)jl_svecref(ms, i);
+                if (m == method || jl_atomic_load_relaxed(&m->primary_world) > world ||
+                    !(jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_WHICH))
+                    continue;
+                if (jl_has_empty_intersection(m->sig, sig))
+                    continue;
+                if (found == NULL)
+                    found = (jl_value_t*)jl_alloc_vec_any(0);
+                jl_array_ptr_1d_push((jl_array_t*)found, (jl_value_t*)m);
+            }
+        }
+    }
+    jl_set_membership_could(last);
+    size_t nf = found ? jl_array_nrows((jl_array_t*)found) : 0;
+    for (size_t i = 0; i < nf; i++) {
+        jl_value_t *m = jl_array_ptr_ref((jl_array_t*)found, i);
+        if (m == (jl_value_t*)method)
+            continue;
+        size_t nh = out ? jl_array_nrows((jl_array_t*)out) : 0, k;
+        for (k = 0; k < nh; k++)
+            if (jl_array_ptr_ref((jl_array_t*)out, k) == m)
+                break;
+        if (k < nh)
+            continue;
+        if (out == NULL)
+            out = (jl_value_t*)jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push((jl_array_t*)out, m);
+    }
+    JL_GC_POP();
+    return out;
+}
+
 void jl_method_table_activate(jl_typemap_entry_t *newentry)
 {
     JL_TIMING(ADD_METHOD, ADD_METHOD);
@@ -4388,6 +4701,10 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
     jl_typemap_entry_t *replaced = NULL;
     // Check what entries this intersects with in the prior world.
     oldvalue = get_intersect_matches(jl_atomic_load_relaxed(&mt->defs), newentry, &replaced, max_world, 0);
+    // and the methods it could meet once a type joins a set (move 1, compiler §5.2): fast paths and interferences
+    // by what could join
+    if (replaced == NULL && (jl_membership_move1() & MOVE1_COULD))
+        oldvalue = could_meet_more(mt, newentry, oldvalue, max_world);
     jl_method_t *const *d;
     size_t j, n;
     if (oldvalue == NULL) {
@@ -5039,6 +5356,8 @@ static int invalidate_all_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
 {
     struct invalidate_mt_env *env = (struct invalidate_mt_env*)closure0;
     if (jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0) {
+        if (env->stats)
+            shadow_note_entry(oldentry);
         jl_atomic_store_relaxed(&oldentry->max_world, env->max_world);
         if (env->stats)
             env->stats->cache_lowerings++;
@@ -5311,9 +5630,19 @@ static int activation_new_more_specific(jl_method_t *m, jl_value_t *sig)
     }
     return 0;
 }
+// the cut's mask in force: under move 1's shadow log or switch, its bits 2 and 8 (a set of the image left out of the
+// variable replays; a member whose type the image defines left out, its fast paths cleared) give way to the rule on
+// pairs (`jl_memberships_activated`, the walk's filter of the image's sets); bits 1 and 4 (repeats in one world) stay
+static int cut_mask(void) JL_NOTSAFEPOINT
+{
+    int m = activation_cut_mask;
+    if (jl_membership_move1() & (MOVE1_SHADOW | MOVE1_SWITCH))
+        m &= ~(2 | 8);
+    return m;
+}
 int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT
 {
-    return activation_cut_mask;
+    return cut_mask();
 }
 
 // A walk of a (member, set instance) that ran already in this activation (compiler §5.5): its replays are the same, at
@@ -5321,7 +5650,7 @@ int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT
 static int activation_walked_already(jl_value_t *member, jl_value_t *set_instance)
 {
     jl_array_t *walked = activation_walked;
-    if (activation_blob == ~(size_t)0 || !(activation_cut_mask & 4) || walked == NULL)
+    if (activation_blob == ~(size_t)0 || !(cut_mask() & 4) || walked == NULL)
         return 0;
     JL_GC_PROMISE_ROOTED(walked); // (rooted by `jl_memberships_activated`'s frame while the context is set)
     for (size_t i = 0; i + 1 < jl_array_nrows(walked); i += 2)
@@ -5343,14 +5672,14 @@ static int activation_walked_already(jl_value_t *member, jl_value_t *set_instanc
 //   set and the member, every walk of the activation runs in the same world, and the first replay ended what it meets.
 static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets, jl_array_t *cut_image)
 {
-    if (activation_blob == ~(size_t)0 || activation_cut_mask == 0)
+    if (activation_blob == ~(size_t)0 || cut_mask() == 0)
         return sets;
     jl_array_t *vsets = jl_alloc_vec_any(0);
     JL_GC_PUSH1(&vsets);
     for (size_t k = 0; k < jl_array_nrows(sets); k++) {
         jl_value_t *X = jl_array_ptr_ref(sets, k);
         jl_value_t *Xuw = jl_unwrap_unionall(X);
-        if ((activation_cut_mask & 2) && jl_is_datatype(Xuw)) {
+        if ((cut_mask() & 2) && jl_is_datatype(Xuw)) {
             jl_typename_t *tn = ((jl_datatype_t*)Xuw)->name;
             if (tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == activation_blob) {
                 membership_stats.activation_vcut_image++;
@@ -5360,7 +5689,7 @@ static jl_array_t *activation_variable_sets(jl_value_t *member, jl_array_t *sets
             }
         }
         jl_array_t *vpairs = activation_vpairs;
-        if ((activation_cut_mask & 1) && vpairs != NULL) {
+        if ((cut_mask() & 1) && vpairs != NULL) {
             JL_GC_PROMISE_ROOTED(vpairs); // (rooted by `jl_memberships_activated`'s frame while the context is set)
             int seen = 0;
             for (size_t i = 0; i + 1 < jl_array_nrows(vpairs) && !seen; i += 2)
@@ -5620,12 +5949,27 @@ JL_DLLEXPORT void jl_membership_walk_fast_paths(jl_value_t *member, jl_value_t *
 
 // A membership's walk (compiler §5.5): the member, then the types it puts under a set through a pattern
 // bounded by a set (the kept forms at the member, `Compiled{S}`), each such pattern replayed as a member.
+// move 1: whether the member of the walks that follow is new with the activated image (set by
+// `jl_memberships_activated` around a walk the shadow log runs in full; the switch leaves such walks out)
+static int walk_member_new = 0;
+void jl_membership_walk_member_new(int on) JL_NOTSAFEPOINT
+{
+    walk_member_new = on;
+}
+void jl_membership_shadow_count_skip(void) JL_NOTSAFEPOINT
+{
+    shadow_stats.new_side_skips++;
+}
+
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
         return; // entries land at package *execution*, not serialization (M6 replays them)
     membership_stats.declares++;
+    // (the arguments are rooted by the caller for the whole walk)
+    shadow_cur_member = member;
+    shadow_cur_set = set_instance;
     membership_dispatch_walk_one(member, set_instance, entry_min_world);
     jl_array_t *sets = NULL, *derived = NULL;
     JL_GC_PUSH2(&sets, &derived);
@@ -5640,6 +5984,9 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
         membership_dispatch_walk_one(jl_array_ptr_ref(derived, k), jl_array_ptr_ref(derived, k + 1), entry_min_world);
     jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
+    shadow_cur_member = NULL;
+    shadow_cur_set = NULL;
+    shadow_cur_class = 0;
     JL_GC_POP();
 }
 
@@ -5651,14 +5998,40 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
         return;
     size_t max_world = entry_min_world - 1; // I5: align to entry visibility (n3 semantics), not the counter
     // gc slots: 0 sets, 1 targets, 2 ms, 3 oldmi, 4 oldvalue, 5 dummy_sig, 6 dummy,
-    // 7 loctag, 8 isect, 9 isect2. JL_GC_PUSHARGS slots hold the values themselves,
+    // 7 loctag, 8 isect, 9 isect2, 10 lbt, 11 vt, 12 vsets, 13 cut, 14 older sets, 15 older targets, 16 vflags. JL_GC_PUSHARGS slots hold the values themselves,
     // so the address-taking consumers below point at &gc[k] directly.
     jl_value_t **gc;
-    JL_GC_PUSHARGS(gc, 14);
+    JL_GC_PUSHARGS(gc, 17);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
+    // move 1 (compiler §5.5): at an image's activation, which sets of the closure are new with the image. Under the
+    // switch the walk leaves them out: the image's methods at them are inserted with its memberships in force, and no
+    // code made before the image names them. Under the shadow log they are walked, the replays counted by class.
+    int mode1 = jl_membership_move1();
+    int act = activation_blob != ~(size_t)0;
+    int classify = act && !clear_only && (mode1 & (MOVE1_SHADOW | MOVE1_SWITCH));
+    jl_array_t *older_sets = NULL; // (rooted in gc[14])
+    if (classify) {
+        older_sets = (jl_array_t*)(gc[14] = (jl_value_t*)jl_alloc_vec_any(0));
+        for (size_t k = 0; k < jl_array_nrows(sets); k++) {
+            jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, k));
+            int isnew = jl_is_datatype(Yuw) && ((jl_datatype_t*)Yuw)->name->open_set &&
+                        external_blob_index((jl_value_t*)((jl_datatype_t*)Yuw)->name) == activation_blob;
+            if (!isnew)
+                jl_array_ptr_1d_push(older_sets, jl_array_ptr_ref(sets, k));
+        }
+        if (mode1 & MOVE1_SWITCH) {
+            shadow_stats.new_set_cuts += jl_array_nrows(sets) - jl_array_nrows(older_sets);
+            if (jl_array_nrows(older_sets) == 0) {
+                JL_GC_POP();
+                return;
+            }
+            sets = older_sets;
+            gc[0] = (jl_value_t*)sets;
+        }
+    }
     jl_array_t *targets = (jl_array_t*)(gc[1] = (jl_value_t*)jl_alloc_vec_any(0));
     for (size_t s = 0; s < jl_array_nrows(sets); s++) {
         jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
@@ -5674,6 +6047,22 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
         }
     }
     gc[2] = NULL;
+    // the class of a replay at a method found at a set: older-older where an older set names it (and the member is
+    // older), else at a new set
+    jl_array_t *older_targets = NULL;
+    if (classify && !(mode1 & MOVE1_SWITCH)) {
+        older_targets = (jl_array_t*)(gc[15] = (jl_value_t*)jl_alloc_vec_any(0));
+        for (size_t s = 0; s < jl_array_nrows(older_sets); s++) {
+            jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(older_sets, s));
+            jl_array_t *ms = (jl_array_t*)jl_methods_at_set(((jl_datatype_t*)Yuw)->name);
+            JL_GC_PUSH1(&ms);
+            for (size_t i = 0; i < jl_array_nrows(ms); i++)
+                if (!in_list(older_targets, jl_array_ptr_ref(ms, i)))
+                    jl_array_ptr_1d_push(older_targets, jl_array_ptr_ref(ms, i));
+            JL_GC_POP();
+        }
+    }
+    int any_older_set = !classify || jl_array_nrows(older_sets) > 0;
     // the methods whose lower bound the member meets (C-162): the membership adds the set's types under them
     jl_array_t *lbt = (jl_array_t*)(gc[10] = (jl_value_t*)jl_alloc_vec_any(0));
     lower_bound_targets(member, entry_min_world, targets, lbt);
@@ -5696,7 +6085,25 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
             gc[2] = NULL;
         }
     }
-    bound_variable_targets(member, vsets, vt);
+    // under the shadow log at an activation, the variable replays set by set, each marked older or new with its set
+    jl_array_t *vflags = NULL;
+    if (older_targets != NULL) {
+        jl_array_t *one = (jl_array_t*)(gc[2] = (jl_value_t*)jl_alloc_vec_any(1));
+        vflags = (jl_array_t*)(gc[16] = (jl_value_t*)jl_alloc_vec_any(0));
+        for (size_t k = 0; k < jl_array_nrows(vsets); k++) {
+            jl_value_t *Y = jl_array_ptr_ref(vsets, k);
+            jl_array_ptr_set(one, 0, Y);
+            size_t before = jl_array_nrows(vt);
+            bound_variable_targets(member, one, vt);
+            int older = in_list(older_sets, Y);
+            for (size_t e = before; e < jl_array_nrows(vt); e += 2)
+                jl_array_ptr_1d_push(vflags, older ? jl_true : jl_false);
+        }
+        gc[2] = NULL;
+    }
+    else {
+        bound_variable_targets(member, vsets, vt);
+    }
     size_t ntargets = jl_array_nrows(targets);
     size_t nall = ntargets + jl_array_nrows(vt) / 2;
     int rlog = membership_replay_log();
@@ -5705,9 +6112,10 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
         jl_static_show(JL_STDERR, member);
         jl_printf(JL_STDERR, " in ");
         jl_static_show(JL_STDERR, set_instance);
-        jl_printf(JL_STDERR, ": sets=%zu targets=%zu lower=%zu variable=%zu prep_ns=%llu\n",
+        jl_printf(JL_STDERR, ": sets=%zu targets=%zu lower=%zu variable=%zu prep_ns=%llu class=%s\n",
                   jl_array_nrows(sets), ntargets, jl_array_nrows(lbt), jl_array_nrows(vt) / 2,
-                  (unsigned long long)(jl_hrtime() - walk_t0));
+                  (unsigned long long)(jl_hrtime() - walk_t0),
+                  !act ? "session" : walk_member_new ? "new-member" : older_targets == NULL ? "older-older" : "mixed");
     }
 
     for (size_t i = 0; i < nall; i++) {
@@ -5733,6 +6141,29 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
         }
         if (clean == 2)
             continue; // m names the set only at other instances: the membership does not reach it
+        // the pair this replay is at (move 1): a session's declaration, or an activation's pair older-older, with a new
+        // member, or with a new set
+        int cls = 0;
+        if (act) {
+            int older;
+            if (older_targets == NULL)
+                older = any_older_set;
+            else if (at_variable)
+                older = jl_array_ptr_ref(vflags, i - ntargets) == jl_true;
+            else if (in_list(lbt, (jl_value_t*)m))
+                older = any_older_set;
+            else
+                older = in_list(older_targets, (jl_value_t*)m);
+            cls = walk_member_new ? 2 : older ? 1 : 3;
+        }
+        shadow_cur_class = cls;
+        shadow_ends_on = cls >= 2 && (mode1 & MOVE1_SHADOW);
+        if (!clear_only) {
+            if (cls >= 2)
+                shadow_stats.replays_new_side++;
+            else
+                shadow_stats.replays_older++;
+        }
         if (clear_only) {
             jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
             membership_stats.activation_fast_path_clears++;
@@ -5771,8 +6202,12 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
             invalidated |= shadow_env.invalidated;
             // a member's own methods now meet m's signature, so m is no longer the only method there;
             // `which(m.sig)` is still m (a membership adds no method): LATEST_WHICH stays, or validation
-            // would read m as deleted and an image would drop its code
-            jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
+            // would read m as deleted and an image would drop its code. Under move 1's switch the fast path is
+            // by what could join, computed at the insertions (compiler §5.2)
+            if (jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_ONLY)
+                shadow_note(1, (jl_value_t*)m, NULL);
+            if (!(mode1 & MOVE1_SWITCH))
+                jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
             type = (jl_value_t*)m->sig;
         }
         else {
@@ -5828,8 +6263,12 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
                 if (more && clean != 3) // (at the method's own signature the member's signature is not known)
                     membership_replaced_at_member(m, dummy_sig, oldmi);
             }
-            // clear m's fast path (probe 3 abused the stale LATEST_ONLY bit); LATEST_WHICH stays, as above
-            jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
+            // clear m's fast path (probe 3 abused the stale LATEST_ONLY bit); LATEST_WHICH stays, as above; under
+            // move 1's switch it is by what could join, computed at the insertions (compiler §5.2)
+            if (jl_atomic_load_relaxed(&m->dispatch_status) & METHOD_SIG_LATEST_ONLY)
+                shadow_note(1, (jl_value_t*)m, NULL);
+            if (!(mode1 & MOVE1_SWITCH))
+                jl_atomic_fetch_and_relaxed(&m->dispatch_status, ~METHOD_SIG_LATEST_ONLY);
             type = dummy_sig;
         }
         // tail exactly as activate
@@ -5880,6 +6319,7 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
             gc[7] = (jl_value_t*)jl_cstr_to_string("jl_membership_dispatch_walk");
             jl_array_ptr_1d_push(_jl_debug_method_invalidation, gc[7]);
         }
+        shadow_ends_on = 0;
         if (rlog) {
             // kind: s the member in the set's place, o the method's own signature, v a variable bound by an argument
             jl_printf(JL_STDERR, "replay %c n=%zu oldmi=%zu inv=%d miss=%d specs=%zu caches=%zu visits=%zu ns=%llu ",
@@ -5898,6 +6338,7 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
         gc[5] = NULL;
         gc[6] = NULL;
     }
+    shadow_ends_on = 0;
     JL_GC_POP();
 }
 
@@ -9406,7 +9847,7 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
     size_t len = jl_array_nrows(closure->t);
     // with the drops recorded every entry is visited: a method that meets no other at its insertion may
     // meet one through a membership declared later (compiler §4.8)
-    if (closure->match.issubty && only && closure->drops == NULL) {
+    if (closure->match.issubty && only && closure->drops == NULL && dispatch_fast_stop) {
         if (len == 0)
             closure->t = (jl_value_t*)jl_alloc_vec_any(1);
         else if (len > 1)

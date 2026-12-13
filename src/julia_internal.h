@@ -498,6 +498,7 @@ extern jl_array_t *jl_deep_endings JL_GLOBALLY_ROOTED;
 extern jl_value_t *jl_deep_ending_kind JL_GLOBALLY_ROOTED;  // the cause of what invalidations end (gf.c)
 extern jl_value_t *jl_deep_ending_cause JL_GLOBALLY_ROOTED;
 extern jl_array_t *jl_activation_ambiguities JL_GLOBALLY_ROOTED; // strict mode's findings at an image's activation (datatype.c)
+extern jl_array_t *jl_membership_shadow_pending JL_GLOBALLY_ROOTED; // move 1's shadow log, pending (gf.c)
 JL_DLLEXPORT int jl_deep_ending_push(const char *kind, jl_value_t *cause);
 JL_DLLEXPORT void jl_deep_ending_pop(int pushed);
 // a membership taken back (compiler §4.3, §5.5; gf.c)
@@ -1044,6 +1045,17 @@ JL_DLLEXPORT int jl_membership_flip_possible(jl_value_t *a, jl_value_t *b);
 // (compiler §4.11)
 JL_DLLEXPORT size_t jl_set_membership_query_world(size_t world) JL_NOTSAFEPOINT;
 JL_DLLEXPORT size_t jl_membership_query_world(void) JL_NOTSAFEPOINT;
+// move 1 (compiler §4.7, §5.5): the task's could-join mode, and the mask of the membership machinery's modes
+JL_DLLEXPORT int jl_set_membership_could(int on) JL_NOTSAFEPOINT;
+int jl_membership_could_mode(void) JL_NOTSAFEPOINT;
+#define MOVE1_COULD  1  // dispatch's state and the guards of a widened cache entry computed by what could join
+#define MOVE1_ORDER  2  // an image's memberships in force before its methods are inserted
+#define MOVE1_SHADOW 4  // the walk's disagreements with "could join" logged (JULIA_MEMBERSHIP_SHADOW_LOG)
+#define MOVE1_SWITCH 8  // an activation walks only pairs of an older member and an older set; the walk keeps no state
+int jl_membership_move1(void) JL_NOTSAFEPOINT;
+void jl_membership_shadow_resolve(const char *where);
+void jl_membership_walk_member_new(int on) JL_NOTSAFEPOINT;
+void jl_membership_shadow_count_skip(void) JL_NOTSAFEPOINT;
 // subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9)
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b);
 // the world range over which the memberships a question about t can read are what
