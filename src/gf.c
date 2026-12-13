@@ -3031,6 +3031,7 @@ struct membership_shadow_stats {
     size_t replays_new_side;    // replays at an activation's pair with a new side (shadow, the walk in full)
     size_t derived_new_side;    // derived patterns new with the image (rule 8a): left out (switched) or walked new-side
     size_t held_sets;           // sets of a walk's closure under which the member was already (rule 8b)
+    size_t held_walks;          // memberships whose entry the world before satisfied already (rule 8b): not walked
     size_t unorders;            // pairs of methods a set-in-set removal unordered: fast paths cleared, lists recorded
 };
 static struct membership_shadow_stats shadow_stats;
@@ -3212,6 +3213,7 @@ JL_DLLEXPORT size_t jl_membership_shadow_stat(int which)
     case 13: return shadow_stats.held_sets;
     case 14: return shadow_stats.unorders;
     case 15: return promote_refusals;
+    case 16: return shadow_stats.held_walks;
     default: return 0;
     }
 }
@@ -6067,6 +6069,36 @@ void jl_membership_shadow_count_skip(void) JL_NOTSAFEPOINT
     shadow_stats.new_side_skips++;
 }
 
+// move 1, rule 8b (compiler §5.5): whether a member's instances are fixed whatever joins a set: no set occurs in it, a
+// variable's bounds included, or it is a set (a set's members do not change by its own membership in another)
+static int membership_member_fixed(jl_value_t *member)
+{
+    jl_value_t *b = jl_unwrap_unionall(member);
+    if (jl_is_datatype(b) && ((jl_datatype_t*)b)->name->open_set)
+        return 1;
+    for (jl_value_t *u = member; jl_is_unionall(u); u = ((jl_unionall_t*)u)->body) {
+        jl_tvar_t *v = ((jl_unionall_t*)u)->var;
+        if (jl_has_open_set_in(v->ub) || jl_has_open_set_in(v->lb))
+            return 0;
+    }
+    return !jl_has_open_set_in(b);
+}
+
+// the sets of `sets` under which `member` was, for every value of its variables, in the world `w` (rule 8b): pushed to
+// `held`, the others to `unheld`
+static void membership_held_sets(jl_value_t *member, jl_array_t *sets, size_t w, jl_array_t *held, jl_array_t *unheld)
+{
+    size_t lastq = jl_set_membership_query_world(w);
+    for (size_t k = 0; k < jl_array_nrows(sets); k++) {
+        jl_value_t *Y = jl_array_ptr_ref(sets, k);
+        int h = !jl_has_free_typevars(member) && !jl_has_free_typevars(Y) && jl_subtype(member, Y);
+        jl_array_ptr_1d_push(h ? held : unheld, Y);
+    }
+    jl_set_membership_query_world(lastq);
+}
+
+static int walk_derived = 0; // the walk in progress is of a pattern derived from a membership (rule 8b does not apply)
+
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
@@ -6076,28 +6108,83 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     // (the arguments are rooted by the caller for the whole walk)
     shadow_cur_member = member;
     shadow_cur_set = set_instance;
+    int mode1 = jl_membership_move1();
+    int rules = (mode1 & (MOVE1_SHADOW | MOVE1_SWITCH)) != 0;
+    int top_new = walk_member_new;
+    // move 1, rule 8b (compiler §5.5), its first part: an entry the world before already satisfies (its member, for every
+    // value of its variables there, under its set) changes no answer anywhere: the subtype relation is the least one
+    // closed under the entries, and the old one is closed under this entry too. The switch walks nothing for it, derived
+    // patterns included; the shadow log walks it in full as a pair with a new side.
+    int satisfied = 0;
+    if (rules && !jl_has_free_typevars(member) && !jl_has_free_typevars(set_instance)) {
+        size_t lastq = jl_set_membership_query_world(entry_min_world - 1);
+        satisfied = jl_subtype(member, set_instance);
+        jl_set_membership_query_world(lastq);
+    }
+    if (satisfied) {
+        shadow_stats.held_walks++;
+        if (mode1 & MOVE1_SWITCH) {
+            if (membership_replay_log()) {
+                jl_printf(JL_STDERR, "walk ");
+                jl_static_show(JL_STDERR, member);
+                jl_printf(JL_STDERR, " in ");
+                jl_static_show(JL_STDERR, set_instance);
+                jl_printf(JL_STDERR, ": left out (the pair held already)\n");
+            }
+            jl_membership_log(member, set_instance, entry_min_world - 1, 0);
+            shadow_cur_member = NULL;
+            shadow_cur_set = NULL;
+            shadow_cur_class = 0;
+            return;
+        }
+        walk_member_new = 1;
+    }
     membership_dispatch_walk_one(member, set_instance, entry_min_world);
-    jl_array_t *sets = NULL, *derived = NULL;
-    JL_GC_PUSH2(&sets, &derived);
+    jl_array_t *sets = NULL, *derived = NULL, *held = NULL, *unheld = NULL, *dkept = NULL;
+    JL_GC_PUSH5(&sets, &derived, &held, &unheld, &dkept);
     sets = jl_alloc_vec_any(0);
     membership_superset_sets(set_instance, entry_min_world, sets);
-    derived = jl_alloc_vec_any(0);
+    // its second part: for a member whose instances are fixed, a set of the closure it was under already gains none of
+    // them, so only the patterns bounded by the other sets have new instances (the search adds back each set a derived
+    // pattern's own closure reaches). The switch searches from those sets alone; the shadow log searches from all, and
+    // walks a derived pattern the narrower search leaves out as a pair with a new side.
+    int narrow = rules && !satisfied && membership_member_fixed(member);
+    if (narrow) {
+        held = jl_alloc_vec_any(0);
+        unheld = jl_alloc_vec_any(0);
+        membership_held_sets(member, sets, entry_min_world - 1, held, unheld);
+        if (jl_array_nrows(held) == 0)
+            narrow = 0;
+    }
     uint64_t dt0 = membership_replay_log() ? jl_hrtime() : 0;
-    membership_bounded_patterns(sets, entry_min_world, member, set_instance, derived);
+    if (narrow) {
+        dkept = jl_alloc_vec_any(0);
+        membership_bounded_patterns(unheld, entry_min_world, member, set_instance, dkept);
+    }
+    if (narrow && (mode1 & MOVE1_SWITCH)) {
+        derived = dkept;
+    }
+    else {
+        derived = jl_alloc_vec_any(0);
+        membership_bounded_patterns(sets, entry_min_world, member, set_instance, derived);
+    }
     if (membership_replay_log())
         jl_printf(JL_STDERR, "derived %zu search_ns=%llu\n", jl_array_nrows(derived) / 2,
                   (unsigned long long)(jl_hrtime() - dt0));
-    // move 1, rule 8a (compiler §5.5): a derived pattern new with the image (its outermost type or a set it is bounded by
-    // the image's, its bottom instance holding no value) is new-side, as a membership's member is at the top level
+    // rule 8a (compiler §5.5): a derived pattern new with the image (its outermost type or a set it is bounded by the
+    // image's, its bottom instance holding no value) is new-side, as a membership's member is at the top level
     // (jl_memberships_activated): the switch does not walk it; the shadow log walks it as a new-side pair
-    int mode1 = jl_membership_move1();
-    int top_new = walk_member_new;
     for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2) {
         jl_value_t *p = jl_array_ptr_ref(derived, k), *pinst = jl_array_ptr_ref(derived, k + 1);
-        int dnew = activation_blob != ~(size_t)0 && (mode1 & (MOVE1_SHADOW | MOVE1_SWITCH)) &&
-                   jl_membership_pattern_new_side(p, activation_blob);
+        int dnew = activation_blob != ~(size_t)0 && rules && jl_membership_pattern_new_side(p, activation_blob);
         if (dnew)
             shadow_stats.derived_new_side++;
+        int dheld = 0;
+        if (narrow && derived != dkept) {
+            dheld = 1;
+            for (size_t j = 0; j + 1 < jl_array_nrows(dkept) && dheld; j += 2)
+                dheld = !(jl_array_ptr_ref(dkept, j) == p && jl_array_ptr_ref(dkept, j + 1) == pinst);
+        }
         if (dnew && (mode1 & MOVE1_SWITCH)) {
             if (membership_replay_log()) {
                 jl_printf(JL_STDERR, "walk ");
@@ -6108,10 +6195,13 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
             }
             continue;
         }
-        walk_member_new = top_new || dnew;
+        walk_member_new = top_new || satisfied || dnew || dheld;
+        walk_derived = 1;
         membership_dispatch_walk_one(p, pinst, entry_min_world);
-        walk_member_new = top_new;
+        walk_derived = 0;
+        walk_member_new = top_new || satisfied;
     }
+    walk_member_new = top_new;
     jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
     shadow_cur_member = NULL;
     shadow_cur_set = NULL;
@@ -6162,11 +6252,13 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
             gc[0] = (jl_value_t*)sets;
         }
     }
-    // move 1, rule 8b (compiler §5.5): a pair that holds already is no pair. A set of the closure under which the member,
-    // at its instance and for every value of its variables, was in the world before the entry changes no lookup's answer:
-    // the switch leaves it out, with its variable replays; the shadow log walks it as a pair with a new side. A later
-    // removal of the older path, while this one holds, is walked as any removal is.
-    if (!clear_only && (mode1 & (MOVE1_SHADOW | MOVE1_SWITCH)) && !jl_has_free_typevars(member)) {
+    // move 1, rule 8b (compiler §5.5), at a top-level walk of a member whose instances are fixed: a pair that holds already
+    // is no pair. A set of the closure under which the member, at its instance and for every value of its variables, was
+    // in the world before the entry changes no lookup's answer: the switch leaves it out, with its variable replays; the
+    // shadow log walks it as a pair with a new side. (A derived pattern's values are what the membership changes: its
+    // walk is not narrowed.) A later removal of the older path, while this one holds, is walked as any removal is.
+    if (!clear_only && !walk_derived && (mode1 & (MOVE1_SHADOW | MOVE1_SWITCH)) && !jl_has_free_typevars(member) &&
+            membership_member_fixed(member)) {
         jl_array_t *unheld = (jl_array_t*)(gc[17] = (jl_value_t*)jl_alloc_vec_any(0));
         size_t lastq = jl_set_membership_query_world(max_world);
         for (size_t k = 0; k < jl_array_nrows(sets); k++) {
