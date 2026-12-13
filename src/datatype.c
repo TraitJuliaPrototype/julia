@@ -490,6 +490,20 @@ JL_DLLEXPORT jl_value_t *jl_set_member_patterns(jl_value_t *set)
     return (jl_value_t*)out;
 }
 
+// The entries naming a set, in every world (the caller filters by an entry's worlds): the list as it is, which is
+// never mutated (index_entry replaces it), or an empty list. The library's rule on pairs reads a trait's members from
+// it (traits §12.1): the entries at the set and, through each set among their members, at the sets under it.
+JL_DLLEXPORT jl_value_t *jl_set_entries_at(jl_value_t *set)
+{
+    jl_value_t *uw = jl_unwrap_unionall(set);
+    if (jl_is_datatype(uw) && ((jl_datatype_t*)uw)->name->open_set && jl_set_entries != NULL) {
+        jl_value_t *list = jl_eqtable_get(jl_set_entries, (jl_value_t*)((jl_datatype_t*)uw)->name, NULL);
+        if (list != NULL)
+            return list;
+    }
+    return (jl_value_t*)jl_alloc_vec_any(0);
+}
+
 JL_DLLEXPORT jl_value_t *jl_candidates_of(jl_value_t *set)
 {
     jl_value_t *uw = jl_unwrap_unionall(set);
@@ -932,6 +946,16 @@ static int image_pattern_bottom_holds_value(jl_value_t *member, size_t idx)
         holds = 1;
     JL_GC_POP();
     return holds;
+}
+
+// A pattern a walk derives at an image's activation (`membership_bounded_patterns` in gf.c: a pattern bounded by a set
+// the walk's closure holds) is new-side by the activation's own test for a membership's member (compiler §5.5): its
+// outermost type, or a set it is bounded by, new with the image at blob `idx`, and its bottom instance holding no value.
+int jl_membership_pattern_new_side(jl_value_t *member, size_t idx)
+{
+    if (image_set_name(member, idx) || image_type_name(member, idx))
+        return 1;
+    return member_is_image_set(member, idx) && !image_pattern_bottom_holds_value(member, idx);
 }
 
 // The walk and the ambiguity report for each activated entry, as at a declaration (compiler §5.5, §5.4),
