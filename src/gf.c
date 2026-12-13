@@ -2995,7 +2995,8 @@ struct membership_shadow_stats {
     size_t fast_path_spurious;  // cleared by the walk, set, and still right in the new world
     size_t cache;               // lowered by the walk, and answering wrongly in the new world
     size_t cache_spurious;      // lowered by the walk, and still answering rightly
-    size_t instance;            // ended by the walk at an activation's pair with a new side
+    size_t instance;            // ended by the walk at an activation's pair with a new side, through a caller's edge
+    size_t instance_spurious;   // ended there by the walk's own bounding or conservative passes
     size_t new_side_skips;      // walks left out at an activation (switched): a member new with the image
     size_t new_set_cuts;        // sets left out of a walk at an activation (switched): new with the image
     size_t replays_older;       // replays at a pair of an older member and an older set (or in a session)
@@ -3012,7 +3013,10 @@ static int membership_shadow_log(void) JL_NOTSAFEPOINT
 // the class of the pair a replay is at: 0 a session's declaration, 1 an activation's pair of an older member and an
 // older set, 2 an activation's pair whose member is new with the image, 3 one whose set is new with the image
 static int shadow_cur_class = 0;
-static int shadow_ends_on = 0; // a new-side replay under the shadow log: an instance it lowers is noted (kind 3)
+// a new-side replay under the shadow log: 2 while it runs, an instance it lowers counted as the walk's own (its bounding
+// of the replayed method's instances, its conservative passes); 1 while it ends callers through their dispatch edges or
+// their missing-method edges at the member's signature, an instance it lowers then noted (kind 3)
+static int shadow_ends_on = 0;
 static jl_value_t *shadow_cur_member = NULL; // (rooted by the walk's caller while set)
 static jl_value_t *shadow_cur_set = NULL;
 static void shadow_note(int kind, jl_value_t *a, jl_value_t *b)
@@ -3154,7 +3158,8 @@ void jl_membership_shadow_resolve(const char *where)
 }
 // gates and the stage's tools read these by index: 0 interference, 1 fast path, 2 fast path spurious, 3 cache,
 // 4 cache spurious, 5 instance, 6 walks left out (new member), 7 sets left out (new set), 8 replays at older pairs,
-// 9 replays at new-side pairs, 10 interferences added whose pair meets with no membership
+// 9 replays at new-side pairs, 10 interferences added whose pair meets with no membership, 11 instances the walk's own
+// bounding or conservative passes end at a new-side pair
 JL_DLLEXPORT size_t jl_membership_shadow_stat(int which)
 {
     switch (which) {
@@ -3169,6 +3174,7 @@ JL_DLLEXPORT size_t jl_membership_shadow_stat(int which)
     case 8: return shadow_stats.replays_older;
     case 9: return shadow_stats.replays_new_side;
     case 10: return shadow_stats.interference_plain;
+    case 11: return shadow_stats.instance_spurious;
     default: return 0;
     }
 }
@@ -3505,8 +3511,10 @@ static void invalidate_code_instance(jl_code_instance_t *replaced, size_t max_wo
             jl_atomic_store_release(&member_ended_any, 1);
         // move 1's shadow log: code valid in the latest world, so made before the activation, that a replay at a pair
         // with a side new with the image ends (an image's own code, not yet validated, is not lowered here)
-        if (shadow_ends_on && replacedmaxworld == ~(size_t)0)
-            shadow_note(3, (jl_value_t*)replaced, NULL);
+        if (shadow_ends_on == 1 && replacedmaxworld == ~(size_t)0)
+            shadow_note(3, (jl_value_t*)replaced->def, NULL);
+        else if (shadow_ends_on == 2 && replacedmaxworld == ~(size_t)0)
+            shadow_stats.instance_spurious++;
         size_t own_max = max_world < replaced_min - 1 ? replaced_min - 1 : max_world;
         jl_atomic_store_release(&replaced->max_world, own_max);
         // deep-G2 code compiled by facts ended: kept for the library's report (compiler §10.2)
@@ -4547,8 +4555,12 @@ static int invalidate_intersecting(jl_value_t *type, jl_method_t *method,
                 // found that this specialization dispatch got replaced by m
                 // call invalidate_backedges(mi, max_world, "jl_method_table_insert");
                 // but ignore invoke-type edges
+                int se = shadow_ends_on;
+                if (se)
+                    shadow_ends_on = 1; // the callers whose selection changes: what the shadow log asks of a new side
                 int invalidatedmi = (!replay || membership_walk_invalidates) ?
                     _invalidate_dispatch_backedges(mi, type, m, d, n, replaced_dispatch, ambig, max_world, morespec, skip) : 0;
+                shadow_ends_on = se;
                 if (replaced_dispatch) {
                     if (stats)
                         stats->spec_invalidations++;
@@ -6214,7 +6226,7 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
             cls = walk_member_new ? 2 : older ? 1 : 3;
         }
         shadow_cur_class = cls;
-        shadow_ends_on = cls >= 2 && (mode1 & MOVE1_SHADOW);
+        shadow_ends_on = (cls >= 2 && (mode1 & MOVE1_SHADOW)) ? 2 : 0;
         if (!clear_only) {
             if (cls >= 2)
                 shadow_stats.replays_new_side++;
@@ -6337,7 +6349,11 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
         struct _typename_invalidate_backedge typename_env = {type, (jl_value_t*)m->sig, &gc[8], &gc[9], d, n, max_world, invalidated, m};
         inv_isect = invalidated;
         if (membership_walk_invalidates) {
+            int se = shadow_ends_on;
+            if (se && dummy != NULL)
+                shadow_ends_on = 1; // at the member's signature (the conservative path's are its own)
             invalidate_missing_backedges(&typename_env);
+            shadow_ends_on = se;
             inv_missing = typename_env.invalidated && !invalidated;
             invalidated |= typename_env.invalidated;
         }
