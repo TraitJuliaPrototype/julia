@@ -817,8 +817,46 @@ JL_DLLEXPORT jl_value_t *jl_take_activation_ambiguities(void)
     return a;
 }
 
+// Is `member` a set that the image at blob `idx` defines, or a pattern whose outermost variable is bounded by
+// one (`Compiled{Z} where Z <: X`, the library's kept forms)? Every type under such a member is put there by a
+// membership into the set: one of the same image (the set is new with it) or of a later declaration.
+static int image_set_name(jl_value_t *t, size_t idx) JL_NOTSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    if (!jl_is_datatype(t))
+        return 0;
+    jl_typename_t *tn = ((jl_datatype_t*)t)->name;
+    return tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == idx;
+}
+
+// (a pattern: its body a type, not a union, with a direct parameter that is one of its variables bounded by such a
+// set, `(Dynamic{Z} where Z <: Iterable{T}) where T`: each type under it has that parameter under the set)
+static int member_is_image_set(jl_value_t *member, size_t idx) JL_NOTSAFEPOINT
+{
+    if (image_set_name(member, idx))
+        return 1;
+    jl_value_t *body = jl_unwrap_unionall(member);
+    if (!jl_is_datatype(body))
+        return 0;
+    size_t np = jl_nparams(body);
+    for (size_t i = 0; i < np; i++) {
+        jl_value_t *p = jl_tparam(body, i);
+        if (!jl_is_typevar(p))
+            continue;
+        for (jl_value_t *u = member; jl_is_unionall(u); u = ((jl_unionall_t*)u)->body) {
+            if (((jl_unionall_t*)u)->var == (jl_tvar_t*)p && image_set_name(((jl_tvar_t*)p)->ub, idx))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 // The walk and the ambiguity report for each activated entry, as at a declaration (compiler §5.5, §5.4),
 // under the world counter's lock, in the entries' `world` before the counter advances to it (§4.3).
+// A membership whose member is a set its own image defines, or a kept form of one, is not walked: code
+// compiled before the image meets that member only through the types the image's memberships into the set
+// put under it, and each of those memberships is walked here, through every superset (the closure) and
+// every kept form (the patterns bounded by a set). The entries are all in force before the first walk.
 void jl_memberships_activated(jl_array_t *list, size_t world)
 {
     size_t n = jl_array_nrows(list);
@@ -832,9 +870,15 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
             continue;
-        int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
-        jl_membership_dispatch_walk(en->member, en->instance, world);
-        jl_deep_ending_pop(pushed);
+        size_t idx = external_blob_index((jl_value_t*)en);
+        if (idx < n_linkage_blobs() && member_is_image_set(en->member, idx)) {
+            jl_membership_log_skip(en->member, en->instance, world);
+        }
+        else {
+            int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
+            jl_membership_dispatch_walk(en->member, en->instance, world);
+            jl_deep_ending_pop(pushed);
+        }
         if (!collect) {
             jl_membership_ambiguity_report(en->member, en->instance, world);
             continue;
@@ -1636,11 +1680,32 @@ JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops)
 // `kw` a NamedTuple type or nothing. The entries are replaced copy-on-write, so a reader takes no lock. The
 // declaring module is the function's owner's (the library checks who); a declaration while an image is written
 // is kept by that image only where the image defines the function.
+// The callee type of a declared callable and the TypeName that keeps its entries: a function's type and its TypeName;
+// for a type called as a constructor (`IteratorSize(T)`, traits §10.6), `Type{X}` and `X`'s own TypeName. Entries of a
+// type's constructor and of its instances' calls share that TypeName; each reader takes the entries whose signature
+// holds the call. NULL where `f` is neither.
+static jl_typename_t *declared_callee(jl_value_t *f JL_PROPAGATES_ROOT, jl_value_t **ft) JL_NOTSAFEPOINT
+{
+    if (jl_is_datatype(f) || jl_is_unionall(f)) {
+        jl_value_t *u = jl_unwrap_unionall(f);
+        if (!jl_is_datatype(u) || jl_is_kind(f) || ((jl_datatype_t*)u)->name == ((jl_datatype_t*)jl_type_type->body)->name)
+            return NULL;
+        *ft = NULL;      // `Type{f}`, made by the caller where it needs it
+        return ((jl_datatype_t*)u)->name;
+    }
+    jl_value_t *t = jl_typeof(f);
+    if (!jl_is_datatype(t) || !jl_is_concrete_type(t) || jl_is_kind(t))
+        return NULL;
+    *ft = t;
+    return ((jl_datatype_t*)t)->name;
+}
+
 JL_DLLEXPORT void jl_declare_signature(jl_value_t *f, jl_value_t *entry)
 {
-    jl_value_t *ft = jl_typeof(f);
-    if (!jl_is_datatype(ft) || !jl_is_concrete_type(ft) || jl_is_kind(ft))
-        jl_error("a declared signature is of a function, a value of a concrete type");
+    jl_value_t *ft = NULL;
+    jl_typename_t *tn = declared_callee(f, &ft);
+    if (tn == NULL)
+        jl_error("a declared signature is of a function, a value of a concrete type, or of a type's constructor");
     JL_TYPECHK(jl_declare_signature, simplevector, entry);
     if (jl_svec_len(entry) != 6)
         jl_error("a declared signature's entry is svec(sig, rt, kw, module, file, line)");
@@ -1648,15 +1713,16 @@ JL_DLLEXPORT void jl_declare_signature(jl_value_t *f, jl_value_t *entry)
     jl_value_t *usig = jl_unwrap_unionall(sig);
     jl_value_t *rt = jl_svecref(entry, 1);
     jl_value_t *kw = jl_svecref(entry, 2);
-    if (!jl_is_tuple_type(usig) || jl_nparams(usig) < 1 || jl_tparam0(usig) != ft)
-        jl_error("a declared signature is a tuple type of the function's type and its arguments");
+    if (!jl_is_tuple_type(usig) || jl_nparams(usig) < 1 ||
+        (ft != NULL ? jl_tparam0(usig) != ft :
+                      !(jl_is_type_type(jl_tparam0(usig)) && jl_types_equal(jl_tparam0(jl_tparam0(usig)), f))))
+        jl_error("a declared signature is a tuple type of the function's type (a constructor's `Type{X}`) and its arguments");
     if (!jl_is_type(rt) && !jl_is_typevar(rt))
         jl_error("a declared result is a type");
     if (kw != jl_nothing && !(jl_is_type(kw) && jl_is_namedtuple_type(jl_unwrap_unionall(kw))))
         jl_error("a declared signature's keywords are a NamedTuple type, or nothing");
     if (!jl_is_module(jl_svecref(entry, 3)))
         jl_error("a declared signature names its declaring module");
-    jl_typename_t *tn = ((jl_datatype_t*)ft)->name;
     // an image keeps the entries of the functions it defines: a declaration on another image's function would be lost
     if (jl_generating_output() && jl_options.incremental && jl_object_in_image((jl_value_t*)tn))
         jl_errorf("the signatures of %s are declared in the image that defines it", jl_symbol_name(tn->name));
@@ -1690,10 +1756,11 @@ JL_DLLEXPORT void jl_declare_signature(jl_value_t *f, jl_value_t *entry)
 // the declared signatures of the function `f`, an svec of entries, or nothing
 JL_DLLEXPORT jl_value_t *jl_declared_signatures(jl_value_t *f)
 {
-    jl_value_t *ft = jl_typeof(f);
-    if (!jl_is_datatype(ft))
+    jl_value_t *ft = NULL;
+    jl_typename_t *tn = declared_callee(f, &ft);
+    if (tn == NULL)
         return jl_nothing;
-    jl_value_t *d = jl_atomic_load_acquire(&((jl_datatype_t*)ft)->name->declared);
+    jl_value_t *d = jl_atomic_load_acquire(&tn->declared);
     return d == NULL ? jl_nothing : d;
 }
 

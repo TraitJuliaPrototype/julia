@@ -110,11 +110,13 @@ for K in (Core.Dynamic, Core.Compiled)
     end
 end
 
-# `declare(f, sig, rt; vars, kw)`: the entry `svec(sig, rt, kw, Base, file, line)` on `f`'s TypeName (compiler §6.8),
+# `declare(f, sig, rt; vars, kw)`: the entry `svec(sig, rt, kw, Base, file, line)` on `f`'s TypeName, a type's own for a
+# constructor (compiler §6.8),
 # `sig` and `rt` in the variables `vars`, the signature wrapped in those it names. The runtime checks the entry's
 # shape; the nesting of two entries and Base's own methods are checked by the gate.
 function _declare_base(@nospecialize(f), @nospecialize(argtypes::Tuple), @nospecialize(rt), vars::Tuple, line::Int)
-    sig = Tuple{typeof(f), argtypes...}
+    # (a type called as a constructor, `IteratorSize(T)`: its callee type is `Type{f}`, its entries on its own TypeName)
+    sig = Tuple{f isa Type ? Type{f} : typeof(f), argtypes...}
     for v in reverse(vars)
         sig = UnionAll(v::TypeVar, sig)
     end
@@ -161,12 +163,26 @@ _declare_base(!,         (BoolLike,),          BoolLike, (), @__LINE__)
 _declare_base(&,         (BoolLike, BoolLike), BoolLike, (), @__LINE__)
 _declare_base(|,         (BoolLike, BoolLike), BoolLike, (), @__LINE__)
 
-# Tier 3 (the plan's §5.2), without `convert` (open issue 274) and `string` (open: `string(s::AbstractString)` returns
-# its argument). `length` is `HasTLength{L}`'s operation, its result the member's length type (BaseTraits).
+# Tier 3 (the plan's §5.2), without `string` (open: `string(s::AbstractString)` returns its argument). `length` is
+# `HasTLength{L}`'s operation, its result the member's length type (BaseTraits).
 _declare_base(ndims,       (Any,),             Int,     (), @__LINE__)
 _declare_base(eltype,      (Any,),             Type,    (), @__LINE__)
 _declare_base(displaysize, (IO,),              Tuple{Int, Int}, (), @__LINE__)
 _declare_base(displaysize, (),                 Tuple{Int, Int}, (), @__LINE__)
+
+# The surface's first tier (traits §10.6). `convert`'s identity: a value already of the type converts to itself, Base's
+# `convert(::Type{T}, x::T) where {T} = x` covers every type. Every other conversion is `ConvertsTo{T}`'s operation
+# (below): a conversion with no method stays Julia's failure signal, which a declaration at every type would hide (open
+# issue 274).
+let T = TypeVar(:T)
+    _declare_base(convert, (Type{T}, T),       T,       (T,), @__LINE__)
+end
+# Base's trait functions, each a small union of singletons (traits §10.6): a branch on one is a case analysis over its
+# members. Each has a method at every type (`IteratorSize(::Type) = HasLength()`), so the declaration takes an unbounded
+# variable (traits §6.5).
+_declare_base(IteratorSize,   (Type,),         Union{HasLength, HasShape, IsInfinite, SizeUnknown}, (), @__LINE__)
+_declare_base(IteratorEltype, (Type,),         Union{HasEltype, EltypeUnknown},                     (), @__LINE__)
+_declare_base(IndexStyle,     (Type,),         Union{IndexLinear, IndexCartesian},                  (), @__LINE__)
 
 # `IO`'s operations (compiler §7.5; traits §10.4), each at the result Base's streams return: an `Int` from `write` of a
 # byte, a `UInt8` from `read` of one; `unsafe_write` counts in an `Int` or, at Core's streams and `Filesystem.File`, in
@@ -365,5 +381,86 @@ for T in (Signed, Unsigned)
 end
 for T in (AbstractArray, AbstractDict, AbstractSet)
     ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), T, HasTLength{Int}, Base, nothing, :self)
+end
+Core.@latestworld
+
+# --- `ConvertsTo{T}`: a conversion contract (traits §10.6; open issue 274) -----------------------------------------
+# The conversions other than the identity: the members are the source types, `T` the target, an input (a type converts
+# to several targets, compiler §4.6). Its operation is Base's `convert`, so it is Base's, declared here as `HasTLength`
+# is: no load adds a method of `convert` at its kept forms. Who may declare a membership besides the source type's owner
+# is Open (open issue 281): Base declares its own types' conversions only.
+Core.declare_global(Base, :ConvertsTo, false)
+Core.@latestworld
+let T = TypeVar(:T)
+    t = Core._abstracttype(Base, :ConvertsTo, Core.svec(T))
+    ccall(:jl_set_open_set, Cvoid, (Any,), t)
+    ccall(:jl_set_input_params, Cvoid, (Any, UInt8), t, 0x01)
+    Core._setsuper!(t, Any)
+    Core._typebody!(false, t)
+    Core.declare_const(Base, :ConvertsTo, t)
+end
+public ConvertsTo
+Core.@latestworld
+
+"""
+    ConvertsTo{T}
+
+The source types of a conversion into `T` (traits §10.6): `convert(T, x)` for a member `x` returns a `T`, or raises; it
+never returns another type, the value is the same kind of value, and lossless where it returns, under `isequal`. `T` is
+an input: a type is a member at each target it converts to. Base's members are its widening number conversions: between
+the fixed-width integers, `Bool` and `BigInt` (raising `InexactError` where the value does not fit), the floats'
+widening, and the integers to the floats that hold them exactly. `Int` is no member of `ConvertsTo{Float64}` (the
+conversion rounds), nor is a float of any integer's (`-0.0` becomes `0`). It has no kept forms (traits T-198): a box of
+it is refused where it is made. The identity `convert(::Type{T}, x::T)`
+is declared apart, for every type. A set of Base's.
+"""
+ConvertsTo
+
+# the operation for the compiler (compiler §4.1): `convert(::Type{T}, x::ConvertsTo{T})::T`, the receiver the second
+# argument
+let T = TypeVar(:T)
+    ccall(:jl_set_contract_operations, Cvoid, (Any, Any), ConvertsTo,
+          Core.svec(Core.svec(convert, UnionAll(T, Tuple{typeof(convert), Type{T}, ConvertsTo{T}}), T, nothing)))
+end
+# the contract as data, for the library's checks (traits §5.10)
+let op = Core.svec(:convert, convert, Core.svec(Core.svec(:t, :(Type{T})), Core.svec(:x, :ConvertsTo)), false, 2, :T,
+                   Core.svec(), false)
+    ccall(:jl_set_contract, Cvoid, (Any, Any), ConvertsTo,
+          Core.svec(:trait_contract, Base, Core.svec(:T), Core.svec(nothing), Core.svec(:T), Core.svec(),
+                    Core.svec(op), Core.svec(), Core.svec(), :none, Core.svec()))
+end
+# (no kept forms: `convert` is a function every value reaches, and Base's methods of it at the kept forms made Julia's
+# method lookup report an ambiguity with the identity's methods at every value known by a set, so every `convert` there
+# was left to dispatch and a closed build refused it; traits T-198, open issue 282)
+# a box of `ConvertsTo{T}`, or of an intersection with it, is refused where it is made, naming why (the Opus review of
+# FT-T1, U1): it would be no member, and no conversion would take it
+for sig in (:(x), :(d::Core.Dynamic{X}), :(d::Core.Dynamic{Y}))
+    wh = sig isa Expr && sig.args[2] == :(Core.Dynamic{Y}) ? (:(X <: ConvertsTo), :(Y <: X)) : (:(X <: ConvertsTo),)
+    @eval function (::Type{Core.Dynamic{X}})($sig) where {$(wh...)}
+        throw(ArgumentError(LazyString("Dynamic{", X, "}: `ConvertsTo{T}` has no kept forms, so no box holds a value ",
+                                       "known by it (traits T-198); pass the value as it is")))
+    end
+end
+# Base's types' memberships (traits §10.6): its widening number conversions, each declared by the source type's owner
+# (open issue 281); lossless under `isequal`. A float to an integer is none (`-0.0` becomes `0`)
+let ints = (Bool, uniontypes(BitInteger)..., BigInt), floats = uniontypes(IEEEFloat)
+    member(S, T) = ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), S, ConvertsTo{T}, Base, nothing, :self)
+    # between the integers: raises `InexactError` where the value does not fit
+    for S in ints, T in ints
+        member(S, T)
+    end
+    # a float to a float that holds it
+    for (S, Ts) in ((Float16, (Float16, Float32, Float64)), (Float32, (Float32, Float64)), (Float64, (Float64,)))
+        for T in Ts
+            member(S, T)
+        end
+    end
+    # an integer to a float whose significand holds every value of it
+    for (S, Ts) in ((Bool, floats), (Int8, floats), (UInt8, floats), (Int16, (Float32, Float64)), (UInt16, (Float32, Float64)),
+                    (Int32, (Float64,)), (UInt32, (Float64,)))
+        for T in Ts
+            member(S, T)
+        end
+    end
 end
 Core.@latestworld

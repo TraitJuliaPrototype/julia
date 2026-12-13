@@ -2912,6 +2912,7 @@ struct membership_stats {
                                // not distinct MethodInstances
     size_t cache_lowerings;    // typemap entries whose max_world was lowered
     size_t latest_only_clears; // METHOD_SIG_LATEST_ONLY fast paths cleared
+    size_t activation_skips;   // an image's memberships its activation does not walk (a set of the image)
 };
 static struct membership_stats membership_stats;
 
@@ -2926,6 +2927,7 @@ JL_DLLEXPORT size_t jl_membership_stat(int which)
     case 4: return membership_stats.spec_invalidations;
     case 5: return membership_stats.cache_lowerings;
     case 6: return membership_stats.latest_only_clears;
+    case 7: return membership_stats.activation_skips;
     default: return 0;
     }
 }
@@ -2948,6 +2950,22 @@ static void jl_membership_log(jl_value_t *member, jl_value_t *set_instance, size
               membership_stats.morespec_skips, membership_stats.spec_invalidations,
               membership_stats.cache_lowerings, membership_stats.latest_only_clears,
               max_world);
+    jl_uv_flush(JL_STDERR);
+}
+
+// an image's membership whose walk its activation leaves out (datatype.c, `jl_memberships_activated`)
+void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world)
+{
+    membership_stats.activation_skips++;
+    if (membership_log_on == -1)
+        membership_log_on = getenv("JULIA_MEMBERSHIP_LOG") != NULL;
+    if (!membership_log_on)
+        return;
+    jl_printf(JL_STDERR, "membership ");
+    jl_static_show(JL_STDERR, member);
+    jl_printf(JL_STDERR, " in ");
+    jl_static_show(JL_STDERR, set_instance);
+    jl_printf(JL_STDERR, ": not walked at the image's activation (a set of the image) max_world=%zu\n", world - 1);
     jl_uv_flush(JL_STDERR);
 }
 
