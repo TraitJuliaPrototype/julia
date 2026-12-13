@@ -438,13 +438,14 @@ _base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable),
 Core.@latestworld
 # `FloatLike`'s defaults (traits §10.6): methods at the set, which a member's own method of Base's at a closed type
 # outranks (compiler §5.2), so they serve a member with none; each from the contract's IEEE operations. `max` and `min`
-# give a `NaN` where either argument is one, as Base's do.
+# give a `NaN` where either argument is one, as Base's do. Each is typed so that no method of Base's at a member is less
+# specific in any argument (`^`'s power an `Integer`, as Base's): otherwise the two are ambiguous there. `clamp`'s default
+# is Base's own method at every type, which a method at the set would outrank for Base's floats.
 # (marked as a trait's own methods: Julia makes no forwarder for them, and the library reads them as the contract's own)
 for (sig, body) in ((:(max(a::FloatLike, b::FloatLike)), :(isnan(a) ? a : isnan(b) ? b : a < b ? b : a)),
                     (:(min(a::FloatLike, b::FloatLike)), :(isnan(a) ? a : isnan(b) ? b : b < a ? b : a)),
-                    (:(clamp(a::FloatLike, lo::FloatLike, hi::FloatLike)), :(min(max(a, lo), hi))),
                     (:(abs2(a::FloatLike)), :(a * a)),
-                    (:(^(a::FloatLike, n::Int)), :(_floatlike_pow(a, n))))
+                    (:(^(a::FloatLike, n::Integer)), :(_floatlike_pow(a, Int(n)))))
     Core.eval(Base, Expr(:function, sig, Expr(:block, Expr(:meta, :no_forwarder), Expr(:meta, :kept_forwarding), body)))
 end
 # `a ^ n` by squaring, from `*`, `one` and `/`
@@ -473,9 +474,9 @@ _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
               (:max, max, ((:a, :FloatLike), (:b, :Self)), :Self, true, which(max, Tuple{FloatLike, FloatLike})),
               (:min, min, ((:a, :FloatLike), (:b, :Self)), :Self, true, which(min, Tuple{FloatLike, FloatLike})),
               (:clamp, clamp, ((:a, :FloatLike), (:lo, :Self), (:hi, :Self)), :Self, true,
-               which(clamp, Tuple{FloatLike, FloatLike, FloatLike})),
+               which(clamp, Tuple{Any, Any, Any})),
               (:abs2, abs2, ((:a, :FloatLike),), :Self, true, which(abs2, Tuple{FloatLike})),
-              (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, true, which(^, Tuple{FloatLike, Int}))))
+              (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, true, which(^, Tuple{FloatLike, Integer}))))
 Core.@latestworld
 # `typemax` at a kept form of `Bounded` or `FloatLike`, one method for both (as `isequal` for `Equatable` and `Comparable`)
 for K in (Core.Dynamic, Core.Compiled)
