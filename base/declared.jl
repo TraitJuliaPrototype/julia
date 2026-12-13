@@ -445,11 +445,7 @@ for (sig, body) in ((:(max(a::FloatLike, b::FloatLike)), :(isnan(a) ? a : isnan(
                     (:(clamp(a::FloatLike, lo::FloatLike, hi::FloatLike)), :(min(max(a, lo), hi))),
                     (:(abs2(a::FloatLike)), :(a * a)),
                     (:(^(a::FloatLike, n::Int)), :(_floatlike_pow(a, n))))
-    @eval function $sig
-        $(Expr(:meta, :no_forwarder))
-        $(Expr(:meta, :kept_forwarding))
-        $body
-    end
+    Core.eval(Base, Expr(:function, sig, Expr(:block, Expr(:meta, :no_forwarder), Expr(:meta, :kept_forwarding), body)))
 end
 # `a ^ n` by squaring, from `*`, `one` and `/`
 function _floatlike_pow(a, n::Int)
