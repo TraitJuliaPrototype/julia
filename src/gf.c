@@ -4663,6 +4663,46 @@ static jl_value_t *could_meet_more(jl_methtable_t *mt, jl_typemap_entry_t *newen
     return out;
 }
 
+// move 1 (compiler §5.5): an insertion's search for the cache entries it meets, by what could join. A live entry whose
+// signature names a set, that the new method could meet once a type joins the set and that no guard of it covers, is
+// lowered: the next lookup caches it again, with the method among its guards. So no membership lowers an entry at a
+// widened signature (one made before the method, at a set it meets only through a later member, R11's case).
+static void membership_visit_function(jl_typemap_t *map, jl_value_t *search, size_t world,
+                                      jl_typemap_visitor_fptr fptr, void *closure);
+static jl_value_t *method_function_search_type(jl_method_t *m);
+struct could_cache_env {
+    jl_value_t *newsig;
+    jl_method_t *method;
+    size_t max_world;
+};
+static int could_lower_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
+{
+    struct could_cache_env *env = (struct could_cache_env*)closure0;
+    if (jl_atomic_load_relaxed(&oldentry->max_world) != ~(size_t)0 || !jl_has_open_set_in((jl_value_t*)oldentry->sig))
+        return 1;
+    jl_value_t *mi = oldentry->func.value;
+    if (mi == NULL || !jl_is_method_instance(mi) || ((jl_method_instance_t*)mi)->def.method == env->method)
+        return 1;
+    int last = jl_set_membership_could(1);
+    int meets = !jl_has_empty_intersection((jl_value_t*)oldentry->sig, env->newsig);
+    jl_set_membership_could(last);
+    if (!meets)
+        return 1;
+    jl_svec_t *guards = oldentry->guardsigs;
+    for (size_t i = 0; i < jl_svec_len(guards); i++)
+        if (jl_subtype(env->newsig, jl_svecref(guards, i)))
+            return 1;
+    if (_jl_debug_method_invalidation) {
+        jl_array_ptr_1d_push(_jl_debug_method_invalidation, mi);
+        jl_value_t *loctag = jl_cstr_to_string("could_lower_mt_cache");
+        JL_GC_PUSH1(&loctag);
+        jl_array_ptr_1d_push(_jl_debug_method_invalidation, loctag);
+        JL_GC_POP();
+    }
+    jl_atomic_store_relaxed(&oldentry->max_world, env->max_world);
+    return 1;
+}
+
 void jl_method_table_activate(jl_typemap_entry_t *newentry)
 {
     JL_TIMING(ADD_METHOD, ADD_METHOD);
@@ -4805,7 +4845,22 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
     }
 
     jl_methcache_t *mc = jl_method_table->cache;
+    // move 1: the cache entries at a set this method could meet (could_lower_mt_cache), where its function has a
+    // method at a set (only such a method makes an entry at a set); found before the cache's lock is taken
+    { // (a scope for the root below)
+    jl_value_t *could_search = NULL;
+    if ((jl_membership_move1() & MOVE1_COULD) && !jl_is_implements_sig(type)) {
+        jl_value_t *uw = jl_unwrap_unionall(type);
+        if (jl_is_datatype(uw) && jl_nparams(uw) > 0 && !jl_is_vararg(jl_tparam0(uw)) &&
+                jl_svec_len((jl_svec_t*)jl_func_methods_at_sets(jl_tparam0(uw))) > 0)
+            could_search = method_function_search_type(method);
+    }
+    JL_GC_PUSH1(&could_search);
     JL_LOCK(&mc->writelock);
+    if (could_search != NULL) {
+        struct could_cache_env cenv = {type, method, max_world};
+        membership_visit_function(jl_atomic_load_relaxed(&mc->cache), could_search, world, could_lower_mt_cache, &cenv);
+    }
     struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL};
     invalidate_missing_backedges(&typename_env);
     invalidated |= typename_env.invalidated;
@@ -4833,6 +4888,8 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
         jl_atomic_store_relaxed(&mc->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
     }
     JL_UNLOCK(&mc->writelock);
+    JL_GC_POP(); // could_search
+    }
     if (invalidated && _jl_debug_method_invalidation) {
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)method);
         loctag = jl_cstr_to_string("jl_method_table_insert");
