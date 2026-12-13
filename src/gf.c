@@ -2918,6 +2918,7 @@ struct membership_stats {
     size_t derived_max;        // the most such entries one walk had
     size_t activation_vcut_image;  // the activation's cut: a set of the image the variable replays leave out (§5.5)
     size_t activation_vcut_repeat; // the activation's cut: a (member, set) whose variable replays ran already
+    size_t activation_walk_repeat; // the activation's cut: a walk of a (member, set instance) that ran already
 };
 static struct membership_stats membership_stats;
 
@@ -2938,6 +2939,7 @@ JL_DLLEXPORT size_t jl_membership_stat(int which)
     case 10: return membership_stats.derived_max;
     case 11: return membership_stats.activation_vcut_image;
     case 12: return membership_stats.activation_vcut_repeat;
+    case 13: return membership_stats.activation_walk_repeat;
     default: return 0;
     }
 }
@@ -5199,20 +5201,43 @@ static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t
 // The activation's context for the variable replays (compiler §5.5), set by `jl_memberships_activated` under the world
 // counter's lock while an image's memberships are walked: the image's blob, and the (member, set) pairs whose variable
 // replays ran in this activation ([member, set, ...], rooted by the caller). A control for measurements turns each part
-// off: bit 1 the pairs run once, bit 2 the image's sets left out.
+// off: bit 1 the pairs run once, bit 2 the image's sets left out, bit 4 a walk of a (member, set instance) runs once,
+// bit 8 a member whose type the image defines is not walked (datatype.c).
 static size_t activation_blob = ~(size_t)0;
 static jl_array_t *activation_vpairs = NULL;
-static int activation_cut_mask = 3;
+static jl_array_t *activation_walked = NULL;
+static int activation_cut_mask = 15;
 JL_DLLEXPORT int jl_set_membership_activation_cut(int mask)
 {
     int old = activation_cut_mask;
     activation_cut_mask = mask;
     return old;
 }
-void jl_membership_activation_context(size_t idx, jl_array_t *vpairs) JL_NOTSAFEPOINT
+void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked) JL_NOTSAFEPOINT
 {
     activation_blob = idx;
     activation_vpairs = vpairs;
+    activation_walked = walked;
+}
+int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT
+{
+    return activation_cut_mask;
+}
+
+// A walk of a (member, set instance) that ran already in this activation (compiler §5.5): its replays are the same, at
+// the same signatures (the sets are the instance's closure in the same world), and the first ended what they meet.
+static int activation_walked_already(jl_value_t *member, jl_value_t *set_instance)
+{
+    if (activation_blob == ~(size_t)0 || !(activation_cut_mask & 4) || activation_walked == NULL)
+        return 0;
+    for (size_t i = 0; i + 1 < jl_array_nrows(activation_walked); i += 2)
+        if (jl_array_ptr_ref(activation_walked, i) == member && jl_array_ptr_ref(activation_walked, i + 1) == set_instance) {
+            membership_stats.activation_walk_repeat++;
+            return 1;
+        }
+    jl_array_ptr_1d_push(activation_walked, member);
+    jl_array_ptr_1d_push(activation_walked, set_instance);
+    return 0;
 }
 
 // The sets at which a walk at an image's activation replays the methods whose variable another argument binds. Such a
@@ -5498,6 +5523,8 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
 
 static void membership_dispatch_walk_one(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world)
 {
+    if (activation_walked_already(member, set_instance))
+        return;
     size_t max_world = entry_min_world - 1; // I5: align to entry visibility (n3 semantics), not the counter
     // gc slots: 0 sets, 1 targets, 2 ms, 3 oldmi, 4 oldvalue, 5 dummy_sig, 6 dummy,
     // 7 loctag, 8 isect, 9 isect2. JL_GC_PUSHARGS slots hold the values themselves,

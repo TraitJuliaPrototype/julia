@@ -829,6 +829,18 @@ static int image_set_name(jl_value_t *t, size_t idx) JL_NOTSAFEPOINT
     return tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == idx;
 }
 
+// Is `member`'s outermost type one the image at blob `idx` defines (`MyType`, `MyType{T} where T`)? Every type under
+// such a member names that type, which is new with the image: no code compiled before the image is at one, and a call
+// at a wider signature matched the replayed methods before the membership as after it (compiler §5.5). (The image's
+// sets are the case `image_set_name` tests; a pattern whose outermost type is older, `Vector{Z} where Z <: S`, is not.)
+static int image_type_name(jl_value_t *member, size_t idx) JL_NOTSAFEPOINT
+{
+    jl_value_t *t = jl_unwrap_unionall(member);
+    if (!jl_is_datatype(t))
+        return 0;
+    return external_blob_index((jl_value_t*)((jl_datatype_t*)t)->name) == idx;
+}
+
 // (a pattern: its body a type, not a union, with a direct parameter that is one of its variables bounded by such a
 // set, `(Dynamic{Z} where Z <: Iterable{T}) where T`: each type under it has that parameter under the set)
 static int member_is_image_set(jl_value_t *member, size_t idx) JL_NOTSAFEPOINT
@@ -936,17 +948,24 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
     size_t mq = jl_set_membership_query_world(world);
     // under strict mode in a session, the library reports the ambiguities after the load
     int collect = jl_atomic_load_relaxed(&strict_memberships) && !jl_generating_output();
-    jl_array_t *found = NULL, *vpairs = NULL;
+    jl_array_t *found = NULL, *vpairs = NULL, *walked = NULL;
     jl_value_t *msg = NULL;
-    JL_GC_PUSH3(&found, &msg, &vpairs);
+    JL_GC_PUSH4(&found, &msg, &vpairs, &walked);
     vpairs = jl_alloc_vec_any(0); // the (member, set) pairs whose variable replays ran (gf.c, compiler §5.5)
+    walked = jl_alloc_vec_any(0); // the (member, set instance) pairs walked
     for (size_t i = 0; i + 1 < n; i += 2) {
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
             continue;
         size_t idx = external_blob_index((jl_value_t*)en);
-        int cut = idx < n_linkage_blobs() && member_is_image_set(en->member, idx);
-        int bottom_holds = cut && !image_set_name(en->member, idx) && image_pattern_bottom_holds_value(en->member, idx);
+        int image = idx < n_linkage_blobs();
+        // a set of the image, or (bit 8 of the control) any type the image defines: every type under it is new
+        int own = image && (image_set_name(en->member, idx) ||
+                            ((jl_membership_activation_cut_mask() & 8) && image_type_name(en->member, idx)));
+        // a pattern bounded by a set of the image, its outermost type older: walked where its bottom instance holds a value
+        int pattern = image && !own && member_is_image_set(en->member, idx);
+        int bottom_holds = pattern && image_pattern_bottom_holds_value(en->member, idx);
+        int cut = own || (pattern && !bottom_holds);
         if (cut && !bottom_holds) {
             jl_membership_log_skip(en->member, en->instance, world, 0);
         }
@@ -954,9 +973,9 @@ void jl_memberships_activated(jl_array_t *list, size_t world)
             if (bottom_holds)
                 jl_membership_log_skip(en->member, en->instance, world, 1);
             int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
-            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs);
+            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs, walked);
             jl_membership_dispatch_walk(en->member, en->instance, world);
-            jl_membership_activation_context(~(size_t)0, NULL);
+            jl_membership_activation_context(~(size_t)0, NULL, NULL);
             jl_deep_ending_pop(pushed);
         }
         if (!collect) {
