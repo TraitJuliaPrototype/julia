@@ -829,11 +829,26 @@ static int image_set_name(jl_value_t *t, size_t idx) JL_NOTSAFEPOINT
     return tn->abstract && tn->open_set && external_blob_index((jl_value_t*)tn) == idx;
 }
 
+// (a pattern: its body a type, not a union, with a direct parameter that is one of its variables bounded by such a
+// set, `(Dynamic{Z} where Z <: Iterable{T}) where T`: each type under it has that parameter under the set)
 static int member_is_image_set(jl_value_t *member, size_t idx) JL_NOTSAFEPOINT
 {
     if (image_set_name(member, idx))
         return 1;
-    return jl_is_unionall(member) && image_set_name(((jl_unionall_t*)member)->var->ub, idx);
+    jl_value_t *body = jl_unwrap_unionall(member);
+    if (!jl_is_datatype(body))
+        return 0;
+    size_t np = jl_nparams(body);
+    for (size_t i = 0; i < np; i++) {
+        jl_value_t *p = jl_tparam(body, i);
+        if (!jl_is_typevar(p))
+            continue;
+        for (jl_value_t *u = member; jl_is_unionall(u); u = ((jl_unionall_t*)u)->body) {
+            if (((jl_unionall_t*)u)->var == (jl_tvar_t*)p && image_set_name(((jl_tvar_t*)p)->ub, idx))
+                return 1;
+        }
+    }
+    return 0;
 }
 
 // The walk and the ambiguity report for each activated entry, as at a declaration (compiler §5.5, §5.4),
