@@ -133,6 +133,28 @@ end
 "The shadow log's totals so far in this process, by reader and class (for the harness)."
 shadow_totals() = _SHADOW_TOTALS
 
+
+# (diagnostics) why a record is not settled below: the chain of rows down to the first row not settled, or to a target
+# without a record whose bits say a fault lies there
+function shadow_why_unsettled(rec, depth::Int = 0, seen = IdSet{Any}())
+    (depth > 12 || rec in seen) && return "…"
+    push!(seen, rec)
+    r = rec::Compiler.CallRecord
+    for row in r.rows
+        (row.flags & Compiler.CRF_NESTED) == 0 || continue
+        if !Compiler.cr_settled(row.kind)
+            return Base.string(r.mi, r.constframe ? " (const)" : "", " pc ", row.pc, " kind ", row.kind, " ", shadow_callee_name(row.callee))
+        end
+        for t in row.targets
+            Compiler.target_settled(t, r.owner, r.facts) && continue
+            tr = Compiler.target_record(t, r.owner, r.facts)
+            tr === nothing && return Base.string(r.mi, " pc ", row.pc, " -> no record, bits: ", t)
+            return Base.string(r.mi, r.constframe ? " (const)" : "", " pc ", row.pc, " -> ", shadow_why_unsettled(tr, depth + 1, seen))
+        end
+    end
+    return "settled"
+end
+
 const _SHADOW_CHECKS = Base.Ref(0)
 
 """
@@ -202,6 +224,53 @@ function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vecto
         fl = isempty(sf) ? ("?", 0) : (Base.basename(Base.string(sf[1].file)), Base.Int(sf[1].line))
         vl[(fl[1], fl[2], cls)] = site
     end
+    # (diagnostics) the first rows read at both frames: why the constant's frame is not settled
+    nbd = 0
+    for r in reached
+        nbd >= 5 && break
+        for row in (r::Compiler.CallRecord).rows
+            (row.flags & Compiler.CRF_BOTH) != 0 || continue
+            for t in row.targets
+                (t isa Compiler.CallRecord && t.constframe) || continue
+                shadow_line("reader4-both", id, what, r.mi, row.pc, shadow_callee_name(row.callee), shadow_why_unsettled(t))
+            end
+            nbd += 1
+            nbd >= 5 && break
+        end
+    end
+    # (diagnostics) each fault in I1's direction: the build's callers up to the first frame the record reaches, the
+    # record's rows at that frame's statement
+    function why_unreached(site)
+        ci = site.codeinst; out = Base.IOBuffer(); n = 0
+        while n < 6
+            up = get(parents, ci, nothing)
+            up === nothing && (Base.print(out, " [no caller]"); break)
+            pci, pidx = up
+            fr = shadow_written_frames(pci.debuginfo, pidx)
+            for (def, pc) in fr
+                m = shadow_frame_mi(def)
+                m === nothing && continue
+                inr = m in reached_mis
+                Base.print(out, " <- ", m, "@", pc, inr ? " (reached)" : "")
+                if inr
+                    for r in reached
+                        (r::Compiler.CallRecord).mi === m || continue
+                        for row in r.rows
+                            row.pc == pc || continue
+                            Base.print(out, " row kind ", row.kind, " flags ", row.flags, " targets ")
+                            for t in row.targets
+                                Base.print(out, t isa Compiler.CallRecord ? Base.string("const:", t.mi) :
+                                                t isa CodeInstance ? Base.string("ci:", get_ci_mi(t)) : Base.string("mi:", t), "; ")
+                            end
+                        end
+                    end
+                end
+            end
+            ci = pci; n += 1
+            Base.any(x -> (m = shadow_frame_mi(x[1]); m !== nothing && m in reached_mis), fr) && break
+        end
+        return Base.String(Base.take!(out))
+    end
     both = 0; vonly = 0; ronly = 0
     for (k, site) in vk
         if haskey(rk, k)
@@ -216,6 +285,7 @@ function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vecto
               "the frame's record calls the call settled"
         shadow_line("reader4", id, what, "I1", why, fmi, fpc, shadow_callee_name(f), cls, Base.string(fl[1], ":", fl[2]),
                     Base.replace((site::CallMissing).desc, "\n" => " "), entry)
+        shadow_line("reader4-why", id, fmi, fpc, why_unreached(site))
     end
     for (k, rr) in rk
         haskey(vk, k) && continue
