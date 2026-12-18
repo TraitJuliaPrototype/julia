@@ -318,6 +318,10 @@ mutable struct InferenceState
     # NativeInterpreter. But other interpreters may use this to detect cycles
     interp::AbstractInterpreter
 
+    # the calls of each statement as inference meets them, for the record of each inferred call (compiler §3.4), or
+    # `nothing` where the frame keeps none (the interpreter's mode)
+    callrec::Union{Nothing,Vector{Any}}
+
     # src is assumed to be a newly-allocated CodeInfo, that can be modified in-place to contain intermediate results
     function InferenceState(result::InferenceResult, src::CodeInfo, cache_mode::UInt8,
                             interp::AbstractInterpreter)
@@ -398,7 +402,7 @@ mutable struct InferenceState
             result, unreachable, bestguess, exc_bestguess, ipo_effects,
             _time_ns(), 0.0, 0, 0,
             restrict_abstract_call_sites, cache_mode, insert_coverage,
-            interp)
+            interp, call_record_pending(interp, mi, nstmts))
 
         # some more setups
         if !iszero(cache_mode & CACHE_MODE_LOCAL)

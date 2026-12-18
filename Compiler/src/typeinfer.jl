@@ -191,6 +191,8 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         # deep G2, for code of either policy (compiler §3.2); a cycle's members are decided together
         # once all are finished (`finish_cycle`)
         in_cycle || set_g2!(ci, edges)
+        # the record in shadow (W-192 FT-A3 step (a)): the code's bits against its record's rows
+        record_shadow_path() === nothing || shadow_reader1!(interp, result, ci, in_cycle)
         if is_cached(caller) # CACHE_MODE_GLOBAL
             cache_result!(interp, result, ci)
         end
@@ -717,12 +719,16 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         result.tombstone = true
         me.cache_mode &= ~CACHE_MODE_GLOBAL
         set_inlineable!(me.src, false)
+        # (a frame inference limited keeps no record: no code instance takes it)
+        me.callrec = nothing
     else
         # annotate fulltree with type information,
         # either because we are the outermost code, or we might use this later
         type_annotate!(interp, me)
         # a package's check keeps the typed code as written of each instance at a stand-in (compiler §2.7)
         closed_keep_unopt!(interp, me)
+        # the record of each inferred call (compiler §3.4): where the frame's result is final, before the optimizer
+        write_call_record!(interp, me)
         mayopt = may_optimize(interp)
         doopt = mayopt &&
                 # disable optimization if we don't use this later (because it is not cached)
@@ -2566,6 +2572,9 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         end
         keep === nothing || merge!(owner.counts, closed_tables().candidate_counts)
         errors, parents = Core._call_in_world(owner.mode.verify_world, TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
+        # the record in shadow (W-192 FT-A3 step (a)): the verifier's faults against the records the entries reach
+        record_shadow_path() === nothing ||
+            Core._call_in_world(owner.mode.verify_world, TrimVerifier.shadow_reader4, codeinfos, owner, mis, errors, parents)
         return errors, parents, members, rounds + 1
     finally
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written

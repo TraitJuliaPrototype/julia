@@ -4787,6 +4787,14 @@ end
 function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         arginfo::ArgInfo, si::StmtInfo, sv::AbsIntState,
         max_methods::Int = get_max_methods(interp, f, sv))
+    # the record of each inferred call (compiler §3.4): the call as met here, where the hooks are asked, and its result
+    c = record_pending_call!(sv, f, true, arginfo.argtypes)
+    call = abstract_call_known_impl(interp, f, arginfo, si, sv, max_methods)
+    c === nothing || record_pending_meta!(c, call, interp, sv)
+    return call
+end
+function abstract_call_known_impl(interp::AbstractInterpreter, @nospecialize(f),
+        arginfo::ArgInfo, si::StmtInfo, sv::AbsIntState, max_methods::Int)
     (; fargs, argtypes) = arginfo
     argtypes::Vector{Any} = arginfo.argtypes  # declare type because the closure below captures `argtypes`
     fargs = arginfo.fargs
@@ -5047,6 +5055,15 @@ end
 function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
                                arginfo::ArgInfo, si::StmtInfo, sv::AbsIntState,
                                max_methods::Int)
+    # the record of each inferred call (compiler §3.4): a call of a callee that is no constant, and its result
+    c = record_pending_call!(sv, nothing, false, arginfo.argtypes)
+    call = abstract_call_unknown_impl(interp, ft, arginfo, si, sv, max_methods)
+    c === nothing || record_pending_meta!(c, call, interp, sv)
+    return call
+end
+function abstract_call_unknown_impl(interp::AbstractInterpreter, @nospecialize(ft),
+                                    arginfo::ArgInfo, si::StmtInfo, sv::AbsIntState,
+                                    max_methods::Int)
     if isa(ft, PartialOpaque)
         newargtypes = copy(arginfo.argtypes)
         newargtypes[1] = ft.env
@@ -5390,6 +5407,8 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::St
         # this only is needed for the side-effect, sequenced before any task tries to consume the return value,
         # which this will do even without returning this Future
         sv.stmt_info[sv.currpc] = call.info
+        # (the record of each inferred call: the statement's evaluation is complete)
+        record_stmt_done!(sv)
         nothing
     end
     return call

@@ -1,0 +1,831 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+# The record of each inferred call (compiler §3.4, §2.7): what every check reads instead of reading the code again.
+#
+# Inference writes it, at three points it already has: each known call (`abstract_call_known`, where the hooks are asked),
+# each call of a callee that is no constant (`abstract_call_unknown`), and each call's result. The last evaluation of a
+# statement wins: the converged one, which the optimizer reads. Where the frame's result is final (`finishinfer!`, after
+# its code is annotated and before the optimizer), the frame's calls become its record, one row per call the code as
+# written makes; a statement can make more than one (a splat's iterations and its call, `invoke`'s, `!==`'s `===`), and
+# its rows share its index. The record rides in the code instance's `analysis_results`, so it has the code's owner,
+# policy, worlds and invalidation; a constant's frame's rides in its inference result, which its caller's row holds.
+#
+# It is written where the interpreter's mode says (`CompileMode.record`): in every frame of a check, and in a session for
+# code in a fully typed mode. Nothing decides by it yet: the shadow log (`JULIA_RECORD_SHADOW`) compares it with the
+# present readers (W-192 FT-A3, move 3 step (a)).
+
+# What settled a call (the row's `kind`): settled, then not settled
+const CR_FACT = 0x01         # a fact: matches the build can invoke
+const CR_SPLIT = 0x02        # a closed split over a set's members, every part settled
+const CR_OPERATION = 0x03    # an operation's call, typed by its declared result
+const CR_DECLARED = 0x04     # a declared function's call (the stop at a declaration is one)
+const CR_CALLABLE = 0x05     # a `Callable`'s call
+const CR_BUILTIN = 0x06      # a builtin (and the forms the optimizer makes builtins of)
+const CR_CONSTANT = 0x07     # a constant: inference evaluated the call to a value the inliner puts in its place
+const CR_RTSITE = 0x08       # a run-time site: no fact signature, in code compiled by facts
+const CR_DYNAMIC = 0x09      # left to dispatch
+const CR_NOMETHOD = 0x0a     # no method applies at the types the statement knows
+cr_settled(k::UInt8) = k <= CR_CONSTANT
+
+# The row's flags
+const CRF_RETURNS = 0x0001   # on a path that returns
+const CRF_RAISES = 0x0002    # only raises: its result is `Union{}`
+const CRF_DECLARED = 0x0004  # its result from a declaration
+const CRF_PROGRAM = 0x0008   # left to the program's members (a package's check: the program's build branches over them)
+const CRF_OWNER_ONLY = 0x0010  # the callee is owner-only (facts §1)
+const CRF_INLINE = 0x0020    # read at its constant's frame, so marked to be inlined (§2.7, §7.6)
+const CRF_BOTH = 0x0040      # read at its instance and at its constant's frame: neither is settled
+const CRF_NESTED = 0x0080    # a call the statement makes beside its own (a splat's, `invoke`'s, `!==`'s)
+const CRF_COVERING = 0x0100  # a generic function's lookup that covers the call, unambiguous
+const CRF_OPEN = 0x0200      # an argument holds an open value (a set's value, a stand-in), in a package's check
+const CRF_AMBIGUOUS = 0x0400 # (rule 6) a lookup flagged ambiguous
+const CRF_SPARAMS = 0x0800   # (rule 7) a match whose static parameters are unknown
+
+# What lies below a row (`below`): the bits of the code it invokes (`nortsite`, `nodyncall`, compiler §1.3, §2.7)
+const CRB_RTSITE = 0x01
+const CRB_DYNCALL = 0x02
+
+"""
+One call the code as written makes (compiler §3.4). `targets` are the callee code the build compiles through the call:
+code instances and instances among the code's edges, and the record of a constant's frame where the call is read there.
+`callee`, `argtypes` (as inference met them) and `origin` (each argument's reaching definition in the code as written)
+are kept for a call not settled, a call that only raises, a call of a callee that is no constant, and a call at an open
+value in a package's check; `nothing` otherwise. `frames` are the records of the constant's frames inference made for
+the call, whether or not it is read at one.
+"""
+struct CallRow
+    pc::Int32
+    kind::UInt8
+    below::UInt8
+    flags::UInt16
+    line::Int32                         # a generated function's code is per instance: its line; else 0 (`pc` names it)
+    targets::Vector{Any}
+    callee::Any
+    argtypes::Union{Nothing,Vector{Any}}
+    origin::Union{Nothing,Vector{Any}}
+    frames::Union{Nothing,Vector{Any}}
+end
+
+"""
+The record of each inferred call of one frame (compiler §3.4): its instance, the owner and policy of the code it was
+inferred for, whether it is a constant's frame, and its rows in statement order.
+"""
+mutable struct CallRecord
+    const mi::MethodInstance
+    const owner::Any
+    const facts::Bool
+    const constframe::Bool
+    const rows::Vector{CallRow}
+    settled::Int8                       # "settled below" (§2.7), decided once: -1 not yet, 0 no, 1 yes, 2 while deciding
+end
+
+# The calls of one statement while its frame is inferred: each call as met, with its result once known
+mutable struct PendingCall
+    const f::Any                        # the callee, or `nothing` (a callee that is no constant)
+    const known::Bool
+    const argtypes::Vector{Any}
+    meta::Any                           # its `CallMeta`, or `nothing` until the call's result is in
+end
+mutable struct PendingStmt
+    const calls::Vector{PendingCall}
+    done::Bool                          # the statement's result is in: its next call starts a new evaluation
+end
+
+"Whether the frame of `mi` is recorded under `interp`'s mode (compiler §3.4)."
+function records_calls(interp::AbstractInterpreter, mi::MethodInstance)
+    interp isa NativeInterpreter || return false
+    r = interp.mode.record
+    r === :none && return false
+    def = mi.def
+    def isa Method || return false
+    r === :every && return true
+    return method_fully_typed(def) != 0
+end
+call_record_pending(interp::AbstractInterpreter, mi::MethodInstance, n::Int) =
+    records_calls(interp, mi) ? fill!(Vector{Any}(undef, n), nothing) : nothing
+
+# a lattice element as the record keeps it: a constant, a partial struct and a type; a condition, an alias, an inference's
+# limit widened (they name the frame's slots, or the frames inference was limited by)
+# (a constant only where it is a name, a type, a module, a string, a plain bits value or a singleton: a record goes into an
+# image with its code, and another constant is an object of the program's, the record no place for it)
+function record_argtype(@nospecialize(a))
+    a isa LimitedAccuracy && return record_argtype(a.typ)
+    (a isa Conditional || a isa InterConditional) && return Bool
+    (a isa MustAlias || a isa InterMustAlias) && return record_argtype(widenmustalias(a))
+    if a isa Const
+        v = a.val
+        (v isa Symbol || v isa Type || v isa Module || v isa String || v isa Core.Builtin || (isbits(v) && !(v isa Ptr)) ||
+         (isdefined(typeof(v), :instance) && typeof(v).instance === v)) && return a
+        return widenconst(a)
+    end
+    (a isa PartialStruct || a isa PartialOpaque) && return widenconst(a)
+    return a
+end
+
+function record_argtypes(argtypes::Vector{Any})
+    out = Vector{Any}(undef, length(argtypes))
+    for i = 1:length(argtypes)
+        out[i] = record_argtype(argtypes[i])
+    end
+    return out
+end
+
+# at a call, as inference meets it: a new row of the statement being inferred, or `nothing` where the frame keeps none
+function record_pending_call!(sv::AbsIntState, @nospecialize(f), known::Bool, argtypes::Vector{Any})
+    sv isa InferenceState || return nothing
+    pending = sv.callrec
+    pending === nothing && return nothing
+    pc = sv.currpc
+    (1 <= pc <= length(pending)) || return nothing
+    s = pending[pc]
+    if s === nothing
+        s = PendingStmt(PendingCall[], false)
+        pending[pc] = s
+    elseif (s::PendingStmt).done
+        empty!(s.calls)
+        s.done = false
+    end
+    c = PendingCall(f, known, copy(argtypes), nothing)
+    push!((s::PendingStmt).calls, c)
+    return c
+end
+# the call's result, once known
+function record_pending_meta!(c::PendingCall, call::Future, ::AbstractInterpreter, sv::AbsIntState)
+    sv = sv::InferenceState
+    Future{Any}(call, sv.interp, sv) do call, _, _
+        c.meta = call
+        nothing
+    end
+    return nothing
+end
+# the statement's result is in (the continuation that sets `stmt_info`)
+function record_stmt_done!(sv::InferenceState)
+    pending = sv.callrec
+    pending === nothing && return nothing
+    pc = sv.currpc
+    (1 <= pc <= length(pending)) || return nothing
+    s = pending[pc]
+    s === nothing || ((s::PendingStmt).done = true)
+    return nothing
+end
+
+# The record of a code instance or an inference result, where it has one
+function call_record(x::Union{CodeInstance,InferenceResult})
+    r = traverse_analysis_results(x) do @nospecialize res
+        res isa CallRecord ? res : nothing
+    end
+    return r isa CallRecord ? r : nothing
+end
+
+# --- the rules on a call as written (§2.2) -------------------------------------------------------------------------
+
+has_typevar_param(sp::SimpleVector) = (for x in sp; x isa TypeVar && return true; end; false)
+
+# rule 1: a splat is settled only where every splatted argument has a length inference knows (`inline_apply!`): a tuple
+# type without a vararg, a constant tuple, or an iteration inference completed
+function splat_settled(argtypes::Vector{Any}, info::ApplyCallInfo)
+    for i = 4:length(argtypes)
+        a = argtypes[i]
+        a isa Const && (a.val isa Tuple || a.val isa SimpleVector) && continue
+        t = widenconst(a)
+        (t isa DataType && t.name === Tuple.name && !isvatuple(t)) && continue
+        j = i - 3
+        if j <= length(info.arginfo)
+            ai = info.arginfo[j]
+            (ai !== nothing && (ai::AbstractIterationInfo).complete) && continue
+        end
+        return false
+    end
+    return true
+end
+function splat_settled(argtypes::Vector{Any}, @nospecialize(info))
+    info isa ApplyCallInfo && return splat_settled(argtypes, info)
+    if info isa UnionSplitApplyCallInfo
+        for x in info.infos
+            splat_settled(argtypes, x) || return false
+        end
+        return true
+    end
+    return true
+end
+
+# rule 2: the forms the optimizer makes builtins of (`late_inline_special_case!`)
+function special_builtin(@nospecialize(f), argtypes::Vector{Any}, @nospecialize(rt))
+    la = length(argtypes)
+    (la == 3 && (f === Core.:(!==) || f === Core.:(>:))) && return true
+    (f === TypeVar && 2 <= la <= 4 && widenconst(argtypes[2]) <: Symbol) && return true
+    (f === UnionAll && la == 3 && widenconst(argtypes[2]) <: TypeVar) && return true
+    (is_return_type(f) && (isconstType(rt) || rt isa Const)) && return true
+    return false
+end
+
+# rule 3: a call evaluated to a constant the inliner puts in its place
+row_constant(meta::CallMeta) = (rt = meta.rt; rt isa Const && is_inlineable_constant(rt.val) &&
+                                is_effect_free(meta.effects) && is_nothrow(meta.effects))
+
+# rules 4 to 7: a lookup's cases
+function lookup_kind(info::MethodMatchInfo)
+    r = info.results
+    isempty(r.matches) && return CR_NOMETHOD
+    # (rule 6) a lookup flagged ambiguous is left to dispatch: the inliner has no case for it
+    r.ambig && return CR_DYNAMIC
+    # (rule 5) a lookup that does not cover the call is left to dispatch for the rest
+    info.fullmatch || return CR_DYNAMIC
+    # (rule 7) a match whose static parameters are unknown: left to dispatch
+    for m in r.matches
+        has_typevar_param((m::MethodMatch).sparams) && return CR_DYNAMIC
+    end
+    return CR_FACT
+end
+function lookup_kind(info::UnionSplitInfo)
+    nomethod = 0
+    for x in info.split
+        k = lookup_kind(x)
+        k === CR_DYNAMIC && return CR_DYNAMIC
+        k === CR_NOMETHOD && (nomethod += 1)
+    end
+    nomethod == 0 && return CR_FACT
+    return nomethod == length(info.split) ? CR_NOMETHOD : CR_DYNAMIC
+end
+
+const _RECORD_DYNAMIC_BUILTINS = (Core._apply_iterate, Core._call_latest, Core.invoke_in_world, Core.invoke)
+# what settled a call, from its result's `CallInfo`, its callee and the frame's policy
+function info_kind(@nospecialize(info), @nospecialize(f), meta::CallMeta, facts::Bool)
+    if info isa DeclaredResultInfo
+        return info.declared ? CR_DECLARED : CR_OPERATION
+    elseif info isa SplitCallInfo
+        return info.closed ? CR_SPLIT : CR_OPERATION
+    elseif info isa CallableCallInfo
+        return CR_CALLABLE
+    elseif info isa ConstCallInfo
+        return lookup_kind(info.call)
+    elseif info isa MethodMatchInfo || info isa UnionSplitInfo
+        return lookup_kind(info)
+    elseif info isa InvokeCallInfo
+        return has_typevar_param(info.match.sparams) ? CR_DYNAMIC : CR_FACT
+    elseif info isa ApplyCallInfo
+        return info_kind(info.call, f, meta, facts)
+    elseif info isa UnionSplitApplyCallInfo
+        worst = CR_FACT
+        for x in info.infos
+            k = info_kind(x, f, meta, facts)
+            (k === CR_DYNAMIC || k === CR_NOMETHOD || k === CR_RTSITE) && (worst = k; k === CR_DYNAMIC && break)
+        end
+        return worst
+    elseif info isa NoCallInfo
+        if f isa Builtin || f isa IntrinsicFunction
+            for g in _RECORD_DYNAMIC_BUILTINS
+                f === g && return CR_DYNAMIC
+            end
+            return CR_BUILTIN
+        end
+        facts && !is_nortsite(meta.effects) && return CR_RTSITE
+        return CR_DYNAMIC
+    elseif info isa ReturnTypeCallInfo || info isa GlobalAccessInfo || info isa FinalizerInfo ||
+           info isa ModifyOpInfo || info isa OpaqueClosureCreateInfo
+        return CR_BUILTIN
+    elseif info isa MethodResultPure || info isa OpaqueClosureCallInfo || info isa InvokeCICallInfo ||
+           info isa VirtualMethodMatchInfo
+        return CR_FACT
+    end
+    return CR_DYNAMIC
+end
+
+# the function a splat calls: `_apply_iterate(iterate, f, args...)`
+splat_callee(argtypes::Vector{Any}) = length(argtypes) >= 3 ? singleton_type(argtypes[3]) : nothing
+
+# a row's kind (§2.1), from the call as met and its result
+function row_kind(c::PendingCall, meta::CallMeta, facts::Bool)
+    f = c.f
+    if c.known
+        special_builtin(f, c.argtypes, meta.rt) && return CR_BUILTIN
+        if f === Core._apply_iterate && (meta.info isa ApplyCallInfo || meta.info isa UnionSplitApplyCallInfo)
+            splat_settled(c.argtypes, meta.info) || return CR_DYNAMIC
+            row_constant(meta) && return CR_CONSTANT
+            return info_kind(meta.info, splat_callee(c.argtypes), meta, facts)
+        end
+    end
+    row_constant(meta) && return CR_CONSTANT
+    return info_kind(meta.info, f, meta, facts)
+end
+
+# --- the targets, and constant frames (§2.3) -----------------------------------------------------------------------
+
+# whether a callee can be inlined: not declared `@noinline`, no generated function, its static parameters known
+function record_inlinable(m::MethodMatch)
+    meth = m.method
+    isdefined(meth, :generator) && return false
+    has_typevar_param(m.sparams) && return false
+    src = meth.source
+    src === nothing && return true
+    return ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) != 0x02
+end
+
+# The code of `mi` under `owner` (of policy `facts` where the owner is Julia's), valid now, where it exists
+function record_code_of(mi::MethodInstance, @nospecialize(owner), facts::Bool)
+    isdefined(mi, :cache) || return nothing
+    want = owner === nothing && mi.def isa Method ? mi_policy_facts_at(mi, facts) : facts
+    ci = mi.cache
+    while true
+        if ci.owner === owner && ci.max_world == typemax(UInt) && (owner !== nothing || ci_policy_facts(ci) == want)
+            return ci
+        end
+        isdefined(ci, :next) || return nothing
+        ci = ci.next
+    end
+end
+# the record a target names: a constant's frame's, a code instance's, an instance's code's
+function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
+    t isa CallRecord && return t
+    if t isa MethodInstance
+        t = record_code_of(t, owner, facts)
+        t === nothing && return nothing
+    end
+    t isa CodeInstance && return call_record(t)
+    return nothing
+end
+# the bits of the code a target names (`nortsite`, `nodyncall`), or `nothing` where it has no code yet
+function target_effects(@nospecialize(t), @nospecialize(owner), facts::Bool)
+    t isa MethodInstance && (t = record_code_of(t, owner, facts))
+    t isa CodeInstance && return decode_effects(t.ipo_purity_bits)
+    return nothing
+end
+bits_settled(e::Effects) = is_nortsite(e) && is_nodyncall(e)
+
+"""
+Whether everything a record reaches is settled (§2.7, "settled below"): its rows', down the reach, and for a callee
+compiled without a record its code's bits. A record met again while deciding (a cycle) counts as settled.
+"""
+function settled_below(rec::CallRecord)
+    rec.settled == 1 && return true
+    rec.settled == 0 && return false
+    rec.settled == 2 && return true
+    rec.settled = Int8(2)
+    ok = true
+    for row in rec.rows
+        row.flags & CRF_NESTED == 0 || continue
+        if !cr_settled(row.kind)
+            ok = false
+            break
+        end
+        for t in row.targets
+            if !target_settled(t, rec.owner, rec.facts)
+                ok = false
+                break
+            end
+        end
+        ok || break
+    end
+    rec.settled = ok ? Int8(1) : Int8(0)
+    return ok
+end
+function target_settled(@nospecialize(t), @nospecialize(owner), facts::Bool)
+    r = target_record(t, owner, facts)
+    r === nothing || return settled_below(r)
+    e = target_effects(t, owner, facts)
+    return e === nothing || bits_settled(e)
+end
+# whether a constant's frame is settled below: its record's, else its bits (a frame inferred without a record)
+function frame_settled(cfr::InferenceResult)
+    r = call_record(cfr)
+    r === nothing || return settled_below(r)
+    return bits_settled(cfr.ipo_effects)
+end
+# whether an instance is settled below; `nothing` where it cannot be decided (no code yet: a recursion cycle's member)
+function instance_settled(@nospecialize(inst), @nospecialize(owner), facts::Bool)
+    r = target_record(inst, owner, facts)
+    r === nothing || return settled_below(r)
+    e = target_effects(inst, owner, facts)
+    e === nothing && return nothing
+    return bits_settled(e)
+end
+
+# what a call reaches through each match: its code instance where inference has one, else its instance where one exists
+function match_target(x::MethodMatchInfo, i::Int)
+    e = i <= length(x.edges) ? x.edges[i] : nothing
+    e isa CodeInstance && return e
+    return specialize_method(x.results[i]::MethodMatch; preexisting = true)
+end
+
+mutable struct RowTargets
+    targets::Vector{Any}
+    frames::Union{Nothing,Vector{Any}}
+    flags::UInt16
+    below::UInt8
+end
+function push_target!(rt::RowTargets, @nospecialize(t), @nospecialize(owner), facts::Bool, @nospecialize(e = nothing))
+    t === nothing && return nothing
+    push!(rt.targets, t)
+    if e === nothing
+        t isa CallRecord && return nothing
+        e = target_effects(t, owner, facts)
+        e === nothing && return nothing
+    end
+    e = e::Effects
+    is_nortsite(e) || (rt.below |= CRB_RTSITE)
+    is_nodyncall(e) || (rt.below |= CRB_DYNCALL)
+    return nothing
+end
+
+# The callee code a statement's call reaches (§2.1, §2.2): what the build compiles through it
+function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nospecialize(owner), facts::Bool)
+    if info isa UnionSplitApplyCallInfo
+        for x in info.infos
+            row_targets!(rt, x.call, meta, owner, facts)
+        end
+        return rt
+    end
+    info isa ApplyCallInfo && (info = info.call)
+    info isa SplitCallInfo && (info = info.info)
+    if info isa ConstCallInfo
+        # a call evaluated at inference (its result a constant) is its constant
+        all_concrete = true
+        for r in info.results
+            r isa ConcreteResult || (all_concrete = false; break)
+        end
+        all_concrete && return rt
+        call = info.call
+        # every constant's frame inference made, whether or not the call is read at one
+        for r in info.results
+            cfr = r isa ConstPropResult ? r.result : r isa VolatileInferenceResult ? r.inf_result : nothing
+            cfr === nothing && continue
+            crec = call_record(cfr)
+            crec === nothing && continue
+            rt.frames === nothing && (rt.frames = Any[])
+            push!(rt.frames::Vector{Any}, crec)
+        end
+        if call isa MethodMatchInfo && length(call.results) == length(info.results)
+            for i = 1:length(info.results)
+                m = call.results[i]::MethodMatch
+                inst = match_target(call, i)
+                r = info.results[i]
+                cfr = r isa ConstPropResult ? r.result : r isa VolatileInferenceResult ? r.inf_result : nothing
+                if cfr !== nothing && inst !== nothing && record_inlinable(m)
+                    is = instance_settled(inst, owner, facts)
+                    fs = frame_settled(cfr)
+                    crec = call_record(cfr)
+                    if is === false && fs && crec !== nothing
+                        # (§2.3) read at its constant's frame, settled below where the instance is not: inlined
+                        push_target!(rt, crec, owner, facts, cfr.ipo_effects)
+                        rt.flags |= CRF_INLINE
+                        continue
+                    elseif is === false && !fs && crec !== nothing
+                        # (§2.3) neither settled: the build may inline the frame or invoke the instance; both read
+                        push_target!(rt, inst, owner, facts)
+                        push_target!(rt, crec, owner, facts, cfr.ipo_effects)
+                        rt.flags |= CRF_BOTH
+                        continue
+                    end
+                end
+                push_target!(rt, inst, owner, facts)
+            end
+            return rt
+        end
+        info = call
+    end
+    if info isa MethodMatchInfo || info isa UnionSplitInfo
+        xs = info isa MethodMatchInfo ? MethodMatchInfo[info] : info.split
+        nall = 0
+        for x in xs
+            nall += length(x.results)
+        end
+        for x in xs
+            # (rule 6) an ambiguous lookup reaches nothing: the inliner has no case for it
+            x.results.ambig && continue
+            for i = 1:length(x.results)
+                m = x.results[i]::MethodMatch
+                # (rule 7) a single match whose static parameters are unknown is left to dispatch, and reaches nothing
+                (nall == 1 && has_typevar_param(m.sparams)) && continue
+                push_target!(rt, match_target(x, i), owner, facts)
+            end
+        end
+    elseif info isa InvokeCallInfo
+        e = info.edge
+        push_target!(rt, e isa CodeInstance ? e : specialize_method(info.match; preexisting = true), owner, facts)
+    end
+    return rt
+end
+
+# --- the origin of an argument: its reaching definition in the code as written ---------------------------------------
+
+_assign_rhs(@nospecialize(st), i::Int) = (v = (st::Expr).args[2]; v isa Expr ? SSAValue(i) : v)
+
+# the container whose element a value is, where it comes from `iterate`'s tuple: `getfield(t, 1)` of a `t` that `iterate`
+# returned (F5: the place a build counts)
+function iterate_container(sv::InferenceState, @nospecialize(x), depth::Int)
+    depth > 8 && return nothing
+    src = sv.src
+    if x isa SlotNumber
+        for i = 1:length(src.code)
+            st = src.code[i]
+            if isexpr(st, :(=)) && st.args[1] == x
+                c = iterate_container(sv, _assign_rhs(st, i), depth + 1)
+                c === nothing || return c
+            end
+        end
+        return nothing
+    elseif x isa SSAValue
+        st = src.code[x.id]
+        isexpr(st, :(=)) && (st = st.args[2])
+        if isexpr(st, :call)
+            pending = sv.callrec
+            s = pending === nothing ? nothing : pending[x.id]
+            if s !== nothing && !isempty((s::PendingStmt).calls)
+                c = (s::PendingStmt).calls[1]
+                if c.f === iterate && length(c.argtypes) >= 2
+                    return widenconst(c.argtypes[2])
+                end
+            end
+            return nothing
+        elseif st isa SlotNumber || st isa SSAValue
+            return iterate_container(sv, st, depth + 1)
+        end
+    end
+    return nothing
+end
+
+function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int = 0)
+    depth > 6 && return (:value,)
+    src = sv.src
+    def = sv.linfo.def
+    nargs = def isa Method ? Int(def.nargs) : 0
+    if x isa SlotNumber
+        if at > 0
+            b = block_for_inst(sv.cfg, at)
+            for i = (at - 1):-1:first(sv.cfg.blocks[b].stmts)
+                st = src.code[i]
+                (isexpr(st, :(=)) && st.args[1] == x) && return record_origin(sv, _assign_rhs(st, i), i, depth + 1)
+            end
+        end
+        n = 0; first_i = 0; T1 = nothing; joined = false
+        for i = 1:length(src.code)
+            st = src.code[i]
+            if isexpr(st, :(=)) && st.args[1] == x
+                n += 1
+                t = widenconst(src.ssavaluetypes[i])
+                if first_i == 0
+                    first_i = i; T1 = t
+                elseif t !== T1
+                    joined = true
+                end
+            end
+        end
+        n == 0 && return x.id <= nargs ? (:argument, x.id) : (:value,)
+        joined && return (:phi, x.id)
+        return record_origin(sv, _assign_rhs(src.code[first_i], first_i), first_i, depth + 1)
+    elseif x isa Argument
+        return (:argument, x.n)
+    elseif x isa GlobalRef
+        return (:global, x)
+    elseif x isa SSAValue
+        st = src.code[x.id]
+        isexpr(st, :(=)) && (st = st.args[2])
+        if isexpr(st, :call)
+            pending = sv.callrec
+            s = pending === nothing ? nothing : pending[x.id]
+            c = (s === nothing || isempty((s::PendingStmt).calls)) ? nothing : (s::PendingStmt).calls[1]
+            f = c === nothing ? nothing : c.f
+            if (f === getfield || f === getproperty) && length(st.args) >= 3
+                if f === getfield && length(st.args) >= 3 && st.args[3] === 1
+                    C = iterate_container(sv, st.args[2], 0)
+                    C === nothing || return (:element, x.id, C)
+                end
+                O = c === nothing || length(c.argtypes) < 2 ? Any : widenconst(c.argtypes[2])
+                nm = c === nothing || length(c.argtypes) < 3 ? nothing : c.argtypes[3]
+                return (:field, x.id, O, nm isa Const ? nm.val : nothing)
+            elseif f === getindex && c !== nothing && length(c.argtypes) >= 2 &&
+                   widenconst(c.argtypes[2]) <: Union{AbstractArray,AbstractDict}
+                return (:element, x.id, widenconst(c.argtypes[2]))
+            end
+            meta = c === nothing ? nothing : c.meta
+            info = meta isa CallMeta ? meta.info : nothing
+            (info isa DeclaredResultInfo || info isa SplitCallInfo) && return (:row, x.id, :operation)
+            info isa NoCallInfo && return (:row, x.id, :dispatched)
+            return (:row, x.id, :returns)
+        elseif isexpr(st, :new)
+            return (:new, x.id)
+        elseif st isa SlotNumber || st isa SSAValue || st isa GlobalRef || st isa Argument
+            return record_origin(sv, st, x.id, depth + 1)
+        end
+        return (:value,)
+    end
+    return (:value,)
+end
+
+# --- the record ---------------------------------------------------------------------------------------------------
+
+# the statements of the code as written on a path that returns: a statement typed `Union{}` ends its block's flow
+function returning_mask(sv::InferenceState)
+    src = sv.src
+    code = src.code
+    n = length(code)
+    types = src.ssavaluetypes::Vector{Any}
+    blocks = sv.cfg.blocks
+    nb = length(blocks)
+    hasbot = falses(nb)
+    for b = 1:nb, i in blocks[b].stmts
+        types[i] === Union{} && (hasbot[b] = true)
+    end
+    retb(b) = (t = code[last(blocks[b].stmts)]; t isa ReturnNode && isdefined(t, :val))
+    cont = falses(nb)
+    changed = true
+    while changed
+        changed = false
+        for b = nb:-1:1
+            (cont[b] || hasbot[b]) && continue
+            ok = retb(b)
+            if !ok
+                for s in blocks[b].succs
+                    (s >= 1 && cont[s]) && (ok = true; break)
+                end
+            end
+            ok && (cont[b] = true; changed = true)
+        end
+    end
+    mask = falses(n)
+    for b = 1:nb
+        tail = retb(b)
+        if !tail
+            for s in blocks[b].succs
+                (s >= 1 && cont[s]) && (tail = true; break)
+            end
+        end
+        r = blocks[b].stmts
+        for i = last(r):-1:first(r)
+            types[i] === Union{} && (tail = false)
+            mask[i] = tail
+        end
+    end
+    return mask
+end
+
+function record_line(sv::InferenceState, pc::Int)
+    def = sv.linfo.def
+    (def isa Method && isdefined(def, :generator)) || return Int32(0)
+    di = sv.src.debuginfo
+    loc = getdebugidx(di, pc)
+    return Int32(loc[1])
+end
+
+# whether a call takes an open value, as the boundary pass asks (a set's value, a stand-in, at any depth), or resolves at
+# an abstract type that is no set in a package's check (traits §14.3)
+function record_open_call(interp::NativeInterpreter, argtypes::Vector{Any})
+    interp.mode.methods_final === :own || return false
+    for i = 2:length(argtypes)
+        a = argtypes[i]
+        p = isvarargtype(a) ? unwrapva(a) : widenconst(a)
+        declared_open_argument(interp, p) && return true
+        isvarargtype(a) || (closed_abstract_argument(interp, p) && return true)
+    end
+    return false
+end
+
+function lookup_flags(@nospecialize(info))
+    info isa ConstCallInfo && (info = info.call)
+    info isa ApplyCallInfo && return lookup_flags(info.call)
+    info isa SplitCallInfo && return lookup_flags(info.info)
+    flags = UInt16(0)
+    xs = info isa MethodMatchInfo ? MethodMatchInfo[info] : info isa UnionSplitInfo ? info.split : nothing
+    xs === nothing && return flags
+    for x in xs
+        x.results.ambig && (flags |= CRF_AMBIGUOUS)
+        for m in x.results.matches
+            has_typevar_param((m::MethodMatch).sparams) && (flags |= CRF_SPARAMS)
+        end
+    end
+    return flags
+end
+function lookup_covers(@nospecialize(info))
+    info isa ConstCallInfo && (info = info.call)
+    if info isa MethodMatchInfo
+        return !isempty(info.results.matches) && info.fullmatch && !info.results.ambig
+    elseif info isa UnionSplitInfo
+        isempty(info.split) && return false
+        for x in info.split
+            lookup_covers(x) || return false
+        end
+        return true
+    end
+    return false
+end
+
+"""
+Write the frame's record (compiler §3.4): where its result is final, after its code is annotated and before the
+optimizer. Stacked on the frame's inference result's `analysis_results`, which its code instance takes.
+"""
+function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
+    pending = sv.callrec
+    pending === nothing && return nothing
+    interp isa NativeInterpreter || return nothing
+    owner = cache_owner(interp)
+    facts = interp.facts
+    src = sv.src
+    code = src.code
+    mask = returning_mask(sv)
+    rows = CallRow[]
+    for pc = 1:length(pending)
+        s = pending[pc]
+        s === nothing && continue
+        s = s::PendingStmt
+        (s.done && !isempty(s.calls)) || continue
+        code[pc] isa Const && continue                  # (a statement found unreachable)
+        st = code[pc]
+        isexpr(st, :(=)) && (st = st.args[2])
+        line = record_line(sv, pc)
+        for k = 1:length(s.calls)
+            c = s.calls[k]
+            meta = c.meta
+            meta isa CallMeta || continue
+            kind = row_kind(c, meta, facts)
+            flags = UInt16(0)
+            mask[pc] && (flags |= CRF_RETURNS)
+            meta.rt === Union{} && (flags |= CRF_RAISES)
+            info = meta.info
+            if info isa DeclaredResultInfo
+                info.declared && (flags |= CRF_DECLARED)
+                info.open && (flags |= CRF_PROGRAM)
+            elseif info isa CallableCallInfo
+                info.open && (flags |= CRF_PROGRAM)
+            elseif info isa SplitCallInfo
+                (closed_package(interp) && !info.closed) && (flags |= CRF_PROGRAM)
+            end
+            f = c.f
+            c.known && !(f isa Builtin) && !(f isa IntrinsicFunction) &&
+                is_owner_only(f isa Type ? Type{f} : typeof(f)) && (flags |= CRF_OWNER_ONLY)
+            lookup_covers(info) && (flags |= CRF_COVERING)
+            flags |= lookup_flags(info)
+            open = record_open_call(interp, c.argtypes)
+            open && (flags |= CRF_OPEN)
+            rt = RowTargets(Any[], nothing, UInt16(0), 0x00)
+            if k == 1
+                # (§2.2) a splat left to dispatch, a call evaluated to a constant: the build compiles nothing through it
+                if kind !== CR_CONSTANT
+                    row_targets!(rt, info, meta, owner, facts)
+                end
+            else
+                flags |= CRF_NESTED
+            end
+            flags |= rt.flags
+            keep = !cr_settled(kind) || meta.rt === Union{} || !c.known || open
+            origin = nothing
+            if k == 1 && !cr_settled(kind) && isexpr(st, :call)
+                origin = Any[]
+                for a in (st::Expr).args
+                    push!(origin, record_origin(sv, a, pc))
+                end
+            end
+            push!(rows, CallRow(Int32(pc), kind, rt.below, flags, line, rt.targets,
+                                keep ? f : nothing, keep ? record_argtypes(c.argtypes) : nothing, origin, rt.frames))
+        end
+    end
+    sv.callrec = nothing
+    rec = CallRecord(sv.linfo, owner, facts, is_constproped(sv), rows, Int8(-1))
+    stack_analysis_result!(sv.result, rec)
+    return nothing
+end
+
+# --- the shadow log's switch ------------------------------------------------------------------------------------
+
+# `JULIA_RECORD_SHADOW`, a file the shadow log appends to; off by default (read once a process)
+const RECORD_SHADOW = RefValue{Any}(false)
+function record_shadow_path()
+    p = RECORD_SHADOW[]
+    p === false || return p
+    s = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_RECORD_SHADOW")
+    p = s == C_NULL ? nothing : ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), s)
+    RECORD_SHADOW[] = p
+    return p
+end
+
+# the shadow log's readers (`TrimVerifier.shadow_reader4`, `shadow_reader1`): in the latest world, with Base's IO
+function shadow_reader1!(interp::AbstractInterpreter, result::InferenceResult, @nospecialize(ci), in_cycle::Bool)
+    interp isa NativeInterpreter || return nothing
+    rec = call_record(result)
+    rec === nothing && return nothing
+    Core._call_in_world(typemax(UInt), TrimVerifier.shadow_reader1, rec, ci, result.ipo_effects, in_cycle, interp.mode.kind)
+    return nothing
+end
+
+"""
+    call_record_on_demand(mi, world, facts) -> (record, how)
+
+An on-demand record (compiler §3.4; the design's §2.5): `mi` inferred again as a session infers it, at the policy
+`facts`, with the record on, into no cache. It is checked against the code instance it is for (the review's B10): `how`
+is `:same` where that code has the same result type and effects, `:differs` where not (then it is no source), `:no_code`
+where the session has no such code; `:no_record` where inference made none.
+"""
+function call_record_on_demand(mi::MethodInstance, world::UInt, facts::Bool)
+    interp = NativeInterpreter(world; facts, mode = CompileMode(SESSION; record = :every))
+    result = InferenceResult(mi, typeinf_lattice(interp))
+    frame = InferenceState(result, #=cache_mode=#:local, interp)
+    frame === nothing && return (nothing, :no_record)
+    typeinf(interp, frame)
+    rec = call_record(result)
+    rec === nothing && return (nothing, :no_record)
+    ci = record_code_of(mi, nothing, facts)
+    ci === nothing && return (rec, :no_code)
+    rt = result.result
+    rt isa LimitedAccuracy && (rt = rt.typ)
+    same = widenconst(rt) === ci.rettype && encode_effects(result.ipo_effects) == ci.ipo_purity_bits
+    return (rec, same ? :same : :differs)
+end

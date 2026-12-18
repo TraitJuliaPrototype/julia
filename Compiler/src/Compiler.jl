@@ -225,6 +225,7 @@ include("tfuncs.jl")
 
 include("abstractinterpretation.jl")
 include("facts.jl")
+include("callrecord.jl")
 include("typeinfer.jl")
 include("optimize.jl")
 
@@ -249,11 +250,13 @@ if isdefined(Base, :end_base_include)
     # When this module is loaded as the standard library, include these files as usual
     include(IRShow, "ssair/show.jl")
     include(TrimVerifier, "verifytrim.jl")
+    include(TrimVerifier, "recordshadow.jl")
 else
     function load_irshow!()
         Base.delete_method(Base.which(verify_typeinf_trim, (IO, Vector{Any}, Bool)),)
         include(IRShow, "ssair/show.jl")
         include(TrimVerifier, "verifytrim.jl")
+        include(TrimVerifier, "recordshadow.jl")
     end
     function verify_typeinf_trim(io::IO, codeinfos::Vector{Any}, onlywarn::Bool)
         # stub implementation

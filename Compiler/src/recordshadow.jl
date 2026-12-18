@@ -1,0 +1,279 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+# The record of each inferred call in shadow (W-192 FT-A3, move 3 step (a); the design's §9): beside each reader the
+# record will replace, the log of every disagreement, keyed by the frame, the statement's `pc` and the callee. Nothing
+# decides by the record here. On with `JULIA_RECORD_SHADOW=<file>` (lines appended), off by default.
+#
+# Reader 4 (the build's verifier in a check, compiler §2.7): every fault the verifier lists, of any class (unresolved,
+# only raises, "no method", an asserted result), against the rows not settled of every record the check's entries reach,
+# unpruned (the design's §3, B1). A line in I1's direction is a fault the verifier lists that the record does not name.
+# Reader 1 (the facts inference's bits, compiler §1.3, §2.7): each recorded code instance's `nortsite` and `nodyncall`
+# against its rows, read where the code is finished.
+
+import ..Compiler
+
+const _SHADOW_LINES = Base.Vector{Base.String}()
+
+function shadow_flush()
+    path = Compiler.record_shadow_path()
+    (path === nothing || isempty(_SHADOW_LINES)) && return nothing
+    io = Base.open(path::Base.String, "a")
+    try
+        for l in _SHADOW_LINES
+            Base.println(io, l)
+        end
+    finally
+        Base.close(io)
+    end
+    Base.empty!(_SHADOW_LINES)
+    return nothing
+end
+shadow_line(xs...) = (Base.push!(_SHADOW_LINES, Base.join(Base.map(Base.string, xs), "\t")); nothing)
+
+# the frames of a statement of optimized code, from the outermost: (instance or method, its statement in its code as written)
+function shadow_written_frames(di, pc::Int)
+    out = Base.Any[]
+    depth = 0
+    while di !== nothing && depth < 64
+        depth += 1
+        loc = Compiler.getdebugidx(di, pc)
+        push!(out, (di.def, Base.Int(loc[1])))
+        loc[2] == 0 && break
+        di = di.edges[Base.Int(loc[2])]
+        pc = Base.Int(loc[3])
+    end
+    return out
+end
+shadow_frame_mi(@nospecialize(def)) = def isa MethodInstance ? def : def isa CodeInstance ? get_ci_mi(def) : nothing
+
+# the callee of a statement of optimized code, as the record names it: a call's function, an invoke's, a "no method"'s
+function shadow_stmt_callee(src::CodeInfo, sptypes::Vector{VarState}, idx::Int)
+    st = src.code[idx]
+    isexpr(st, :(=)) && (st = st.args[2])
+    st isa Expr || return nothing
+    (st.head === :call || st.head === :invoke) || return st.head
+    args = st.head === :invoke ? st.args[2:length(st.args)] : st.args
+    isempty(args) && return nothing
+    f = shadow_try_singleton(src, sptypes, args[1])
+    if f === Core.throw_methoderror && length(args) >= 2
+        f = shadow_try_singleton(src, sptypes, args[2])
+    end
+    return f
+end
+shadow_try_singleton(src::CodeInfo, sptypes::Vector{VarState}, @nospecialize(a)) =
+    (try singleton_type(argextype(a, src, sptypes)) catch; nothing end)
+
+# the file and line of a statement of a method's code as written
+const _SHADOW_SRC = IdDict{Any,Any}()
+function shadow_written_line(mi::MethodInstance, pc::Int, line::Int32)
+    m = mi.def
+    m isa Method || return ("?", 0)
+    if line != 0
+        return (Base.basename(Base.string(m.file)), Base.Int(line))
+    end
+    src = Base.get!(_SHADOW_SRC, m) do
+        try Base.uncompressed_ast(m) catch; nothing end
+    end
+    src === nothing && return (Base.basename(Base.string(m.file)), Base.Int(m.line))
+    nodes = try Compiler.IRShow.buildLineInfoNode((src::CodeInfo).debuginfo, m, pc) catch; Base.Any[] end
+    isempty(nodes) && return (Base.basename(Base.string(m.file)), Base.Int(m.line))
+    n = nodes[length(nodes)]
+    return (Base.basename(Base.string(n.file)), Base.Int(n.line))
+end
+
+shadow_callee_name(@nospecialize(f)) = f === nothing ? "?" : (f isa Function || f isa Type || f isa Symbol) ?
+    Base.string(try Base.nameof(f) catch; f end) : Base.string(Base.typeof(f))
+
+# The records a check's entries reach, every row's targets followed (unpruned): the records, and the targets with none
+function shadow_reach(@nospecialize(owner), mis::Vector{Any}, codeinfos::Vector{Any})
+    entries = IdSet{Any}(mis)
+    work = Base.Any[]
+    for x in codeinfos
+        x isa CodeInstance || continue
+        get_ci_mi(x) in entries || continue
+        r = Compiler.call_record(x)
+        r === nothing || push!(work, r)
+    end
+    seen = IdSet{Any}()
+    reached = Base.Any[]
+    missing = 0
+    while !isempty(work)
+        r = Base.pop!(work)
+        r in seen && continue
+        push!(seen, r)
+        push!(reached, r)
+        for row in (r::Compiler.CallRecord).rows
+            for t in row.targets
+                tr = Compiler.target_record(t, owner, false)
+                tr === nothing ? (missing += 1) : (tr in seen || push!(work, tr))
+            end
+        end
+    end
+    return reached, missing
+end
+
+shadow_row_class(row) = row.kind === Compiler.CR_NOMETHOD ? :nomethod :
+                        (row.flags & Compiler.CRF_RAISES) != 0 ? :raises : :unresolved
+function shadow_row_callee(row)
+    f = row.callee
+    if row.kind === Compiler.CR_NOMETHOD && f === Core._apply_iterate && row.argtypes !== nothing
+        f = Compiler.splat_callee(row.argtypes::Base.Vector{Any})
+    end
+    return f
+end
+
+const _SHADOW_TOTALS = Base.Dict{Base.String,Base.Vector{Base.Int}}()
+function shadow_total!(k::Base.String, v::Base.Int...)
+    t = Base.get!(() -> Base.zeros(Base.Int, length(v)), _SHADOW_TOTALS, k)
+    for i in 1:length(v)
+        t[i] += v[i]
+    end
+    return nothing
+end
+"The shadow log's totals so far in this process, by reader and class (for the harness)."
+shadow_totals() = _SHADOW_TOTALS
+
+const _SHADOW_CHECKS = Base.Ref(0)
+
+"""
+Reader 4 in shadow (the design's §3, §9): the verifier's faults in a check against the rows not settled of the records
+its entries reach. Logged per disagreement; totals per check.
+"""
+function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vector{Any}, errors, parents)
+    _SHADOW_CHECKS[] += 1
+    id = _SHADOW_CHECKS[]
+    mode = (owner::Compiler.ClosedCheck).mode
+    pkg = mode.methods_final === :own
+    what = pkg ? "package" : "program"
+    entry = isempty(mis) ? "?" : Base.string(mis[1])
+    reached, missing = shadow_reach(owner, mis, codeinfos)
+    # the record's keys: (frame, pc, callee, class), and by file and line
+    rk = Base.Dict{Base.Any,Base.Any}()
+    rl = Base.Dict{Base.Any,Base.Any}()
+    reached_mis = IdSet{Any}()
+    nrows = 0; nmarked = 0; nboth = 0; ntyped = 0; nargs = 0; ntargets = 0
+    for r in reached
+        r = r::Compiler.CallRecord
+        push!(reached_mis, r.mi)
+        for row in r.rows
+            nrows += 1
+            ntargets += length(row.targets)
+            if row.argtypes !== nothing
+                ntyped += 1
+                nargs += length(row.argtypes::Vector{Any})
+            end
+            (row.flags & Compiler.CRF_INLINE) != 0 && (nmarked += 1)
+            (row.flags & Compiler.CRF_BOTH) != 0 && (nboth += 1)
+            (row.flags & Compiler.CRF_NESTED) == 0 || continue
+            Compiler.cr_settled(row.kind) && continue
+            cls = shadow_row_class(row)
+            f = shadow_row_callee(row)
+            rk[(r.mi, Base.Int(row.pc), f, cls)] = (r, row)
+            fl = shadow_written_line(r.mi, Base.Int(row.pc), row.line)
+            rl[(fl[1], fl[2], cls)] = (r, row)
+        end
+    end
+    # the verifier's keys
+    vk = Base.Dict{Base.Any,Base.Any}()
+    vl = Base.Dict{Base.Any,Base.Any}()
+    other = Base.Any[]
+    build_mis = IdSet{Any}()
+    for x in codeinfos
+        x isa CodeInstance && push!(build_mis, get_ci_mi(x))
+    end
+    for (warn, e) in errors
+        site = e isa NoMethod ? e.site : e isa CallMissing ? e : e isa DeclaredWider ? e.site : nothing
+        if site === nothing
+            push!(other, e)
+            continue
+        end
+        cls = e isa DeclaredWider ? :asserted : e isa NoMethod ? :nomethod : warn ? :raises : :unresolved
+        frames = shadow_written_frames(site.codeinfo.debuginfo, site.stmtidx)
+        fmi = nothing; fpc = 0
+        for (def, pc) in frames
+            m = shadow_frame_mi(def)
+            m === nothing && continue
+            push!(build_mis, m)
+            fmi = m; fpc = pc
+        end
+        f = shadow_stmt_callee(site.codeinfo, site.sptypes, site.stmtidx)
+        vk[(fmi, fpc, f, cls)] = site
+        sf = verify_create_stackframes(site.codeinst, site.stmtidx, ParentMap())
+        fl = isempty(sf) ? ("?", 0) : (Base.basename(Base.string(sf[1].file)), Base.Int(sf[1].line))
+        vl[(fl[1], fl[2], cls)] = site
+    end
+    both = 0; vonly = 0; ronly = 0
+    for (k, site) in vk
+        if haskey(rk, k)
+            both += 1
+            continue
+        end
+        vonly += 1
+        (fmi, fpc, f, cls) = k
+        fl = fmi isa MethodInstance ? shadow_written_line(fmi, fpc, Int32(0)) : ("?", 0)
+        why = haskey(rl, (fl[1], fl[2], cls)) ? "keyed apart: the record names a fault at the line" :
+              !(fmi in reached_mis) ? "the frame is not in the record's reach" :
+              "the frame's record calls the call settled"
+        shadow_line("reader4", id, what, "I1", why, fmi, fpc, shadow_callee_name(f), cls, Base.string(fl[1], ":", fl[2]),
+                    Base.replace((site::CallMissing).desc, "\n" => " "), entry)
+    end
+    for (k, rr) in rk
+        haskey(vk, k) && continue
+        ronly += 1
+        (fmi, fpc, f, cls) = k
+        (r, row) = rr
+        fl = shadow_written_line(fmi, fpc, row.line)
+        where = fmi in build_mis ? "in a frame the build has" : "past a row the record leaves to dispatch (open issue 286)"
+        shadow_line("reader4", id, what, "record-only", where, fmi, fpc, shadow_callee_name(f), cls,
+                    Base.string(fl[1], ":", fl[2]), "kind ", row.kind, " flags ", row.flags, entry)
+    end
+    lboth = 0
+    for k in Base.keys(vl)
+        haskey(rl, k) && (lboth += 1)
+    end
+    for e in other
+        shadow_line("reader4", id, what, "I1", "a fault with no statement", "-", 0, "-", :other, "-",
+                    Base.first(Base.sprint(Base.show, e), 200), entry)
+    end
+    shadow_line("reader4-check", id, what, entry, "verifier", length(vk) + length(other), "record", length(rk), "both", both,
+                "verifier-only", vonly + length(other), "record-only", ronly, "by-line", length(vl), length(rl), lboth,
+                "records", length(reached), "rows", nrows, "missing", missing, "inline", nmarked, "both-read", nboth,
+                "typed", ntyped, "args", nargs, "targets", ntargets, "model-bytes", 16 * nrows + 8 * nargs + 4 * ntargets)
+    shadow_total!(Base.string("reader 4, ", what), length(vk) + length(other), length(rk), both, vonly + length(other), ronly)
+    shadow_total!(Base.string("reader 4 by line, ", what), length(vl), length(rl), lboth)
+    shadow_total!(Base.string("records reached, ", what), length(reached), nrows, missing, nmarked, nboth)
+    shadow_total!(Base.string("record size, ", what), length(reached), nrows, ntyped, nargs, ntargets,
+                  16 * nrows + 8 * nargs + 4 * ntargets)
+    shadow_flush()
+    return nothing
+end
+
+"""
+Reader 1 in shadow: a recorded code instance's bits (`nortsite`, `nodyncall`) against its rows: a run-time site in it,
+or below a settled call; a call left to dispatch on a path that returns, or below such a settled call.
+"""
+function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::Bool, mode::Symbol)
+    rt_d = false; dyn_d = false; lookup = false; constframe = false
+    for row in (rec::Compiler.CallRecord).rows
+        (row.flags & Compiler.CRF_NESTED) == 0 || continue
+        k = row.kind
+        returns = (row.flags & Compiler.CRF_RETURNS) != 0 && (row.flags & Compiler.CRF_RAISES) == 0
+        k === Compiler.CR_RTSITE && (rt_d = true)
+        (returns && (k === Compiler.CR_RTSITE || k === Compiler.CR_DYNAMIC)) && (dyn_d = true)
+        if Compiler.cr_settled(k) && k !== Compiler.CR_BUILTIN && k !== Compiler.CR_CONSTANT
+            (row.below & Compiler.CRB_RTSITE) != 0 && (rt_d = true)
+            (returns && (row.below & Compiler.CRB_DYNCALL) != 0) && (dyn_d = true)
+        end
+        (row.flags & (Compiler.CRF_AMBIGUOUS | Compiler.CRF_SPARAMS)) != 0 && (lookup = true)
+        (row.flags & (Compiler.CRF_INLINE | Compiler.CRF_BOTH)) != 0 && (constframe = true)
+    end
+    rt = !Compiler.is_nortsite(e); dyn = !Compiler.is_nodyncall(e)
+    ok = (rt == rt_d) && (dyn == dyn_d)
+    shadow_total!(Base.string("reader 1, ", mode), 1, ok ? 1 : 0, rt ? 1 : 0, dyn ? 1 : 0)
+    ok && return nothing
+    cls = in_cycle ? "a recursion cycle" : lookup ? "a lookup's cases" : constframe ? "a constant's frame" : "other"
+    shadow_line("reader1", mode, cls, rec.mi, "code nortsite ", !rt, " nodyncall ", !dyn, "; record a site ", rt_d,
+                ", a call left to dispatch ", dyn_d, (rec::Compiler.CallRecord).constframe ? " (a constant's frame)" : "")
+    length(_SHADOW_LINES) > 200 && shadow_flush()
+    return nothing
+end
