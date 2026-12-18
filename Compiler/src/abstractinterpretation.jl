@@ -5066,6 +5066,8 @@ end
 function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
                                arginfo::ArgInfo, si::StmtInfo, sv::AbsIntState,
                                max_methods::Int)
+    # the record of each inferred call (W-192 FT-A3, its review's B4): a call of a callee that is no constant
+    CALL_RECORD[] === nothing || record_unknown_call!(arginfo.argtypes, sv)
     if isa(ft, PartialOpaque)
         newargtypes = copy(arginfo.argtypes)
         newargtypes[1] = ft.env

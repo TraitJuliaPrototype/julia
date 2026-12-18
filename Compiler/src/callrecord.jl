@@ -88,6 +88,22 @@ function record_known_call!(@nospecialize(f), argtypes::Vector{Any}, sv::AbsIntS
     return nothing
 end
 
+# at a call of a callee that is no constant (a value of a type with no singleton): its type and the argument types (the
+# review of FT-A3's design, B4: such a call reaches neither `abstract_call_known` nor, where the lookup fails, a lookup)
+function record_unknown_call!(argtypes::Vector{Any}, sv::AbsIntState)
+    tbl = CALL_RECORD[]
+    tbl isa CallRecordTable || return nothing
+    sv isa InferenceState || return nothing
+    s = call_record_stmt!(tbl, sv)
+    s === nothing && return nothing
+    if s.done
+        empty!(s.calls)
+        s.done = false
+    end
+    push!(s.calls, CallRecordCall(:unknown, nothing, copy(argtypes), false))
+    return nothing
+end
+
 # at a generic function's call, once its matches are known
 function record_gf_call!(@nospecialize(f), argtypes::Vector{Any}, @nospecialize(matches), sv::AbsIntState)
     tbl = CALL_RECORD[]
