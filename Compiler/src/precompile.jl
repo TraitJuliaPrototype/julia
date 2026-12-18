@@ -352,8 +352,13 @@ function compile_and_emit_native(worlds::Vector{UInt},
                                  module_init_order::Vector{Any}, # Vector{Module}
                                  ext_foreign_cis::Vector{Any}) # Vector{CodeInstance}
     latestworld = worlds[end]
-    # a closed build (compiler §7.6): its rules apply from here, to what the build compiles for its output
-    trim_mode == TRIM_NO || (CLOSED_OUTPUT[] = true)
+    # a closed build (compiler §7.6): its rules apply from here, to what the build compiles for its output. The build's
+    # state, made by its driver, is the check or build in progress from here on, and its mode every new interpreter's
+    if trim_mode != TRIM_NO
+        b = closed_build_state()
+        b.output = true
+        CLOSED_ACTIVE[] = b
+    end
 
     # Step 1: Precompile all __init__ methods that will be required
     for mod in module_init_order

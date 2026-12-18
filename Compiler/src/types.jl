@@ -373,6 +373,212 @@ function OptimizationParams(
 end
 
 """
+    CompileMode
+
+How one inference runs (compiler §2.3, §2.7, §7.6): an immutable value, of four kinds. `SESSION` (a session's own
+inference), `RETURN_TYPE` (`return_type`'s run-time answers, §1.4), a package's check (`package_mode`) and a program's
+(`program_mode`: a check in a session, or the build under `--trim`). Each of the closed rules' questions
+(`closed_build`, `closed_package`, `closed_program`, …) is a read of one field. What a check or a build accumulates
+(its members by use, its code, its rounds) is not the mode: it is the state of the check (`ClosedCheck`) or of the
+build (`ClosedBuild`), the mode's `owner`.
+"""
+struct CompileMode
+    kind::Symbol                 # :session, :return_type, :package, :program
+    # how a frame's policy is chosen (compiler §2.3): `:method`, the method's; `:plain`, every method plainly
+    policy::Symbol
+    # a set's members are final (a program's): a split over them, a fold on a membership's absence, a choice at a set
+    # evaluated at compile time (§7.6)
+    members_final::Bool
+    # a function's methods are final: `:none` (a session), `:own` (a package's check: the checked module's own), `:all`
+    # (a program). Where they are, the closed rules that are the compiler's apply (`closed_build`)
+    methods_final::Symbol
+    # `:julia`, Julia's joins; `:build`, a join keeps its union within the bound of the splits (§7.6)
+    joins::Symbol
+    # the declared signatures read (§6.8, §2.7): `:fully_typed`, in frames of a method in a fully typed mode; `:every`,
+    # in every frame, with the stop at a declaration (a package's check); `:none` (a program's: Base's declarations at
+    # a closed type with a contract are read by their own rule, §7.6)
+    declarations::Symbol
+    # where the record of each inferred call is written (§3.4): `:fully_typed`, for frames of a method in a fully typed
+    # mode; `:every`, for every frame; `:none`
+    record::Symbol
+    # a package's check (§2.7): the checked module, or `nothing`; the boundary pass's hook, or `nothing`; the members
+    # assumed at places; whether it stops at a declaration; whether the typed code as written of each frame at a
+    # stand-in is kept
+    root::Any
+    hook::Any
+    assumed::Vector{Any}
+    modular::Bool
+    unopt::Bool
+    # the program's own code (rule 15): the modules of the check's entry methods, or those a build's driver names
+    # (`trim_program!`); empty where no program asks
+    program::Vector{Any}
+    # the build's replacements of Base's methods, laid over the session's (§7.6, traits §16), or `nothing`
+    overlay::Union{Nothing,MethodTable}
+    # the owner of the code (§2.3): `nothing` (Julia's), `:plain_rt`, the check's state
+    owner::Any
+    # a `--trim` process before its output's compile notes the instances its output compile infers again (§7.6)
+    notes::Bool
+    # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`, §7.6)
+    report::Bool
+    # the world the build's verifier runs in (the build's script sets it), or `typemax(UInt)`: the latest
+    verify_world::UInt
+end
+function CompileMode(m::CompileMode; kind::Symbol = m.kind, policy::Symbol = m.policy, members_final::Bool = m.members_final,
+                     methods_final::Symbol = m.methods_final, joins::Symbol = m.joins, declarations::Symbol = m.declarations,
+                     record::Symbol = m.record, @nospecialize(root = m.root), @nospecialize(hook = m.hook),
+                     assumed::Vector{Any} = m.assumed, modular::Bool = m.modular, unopt::Bool = m.unopt,
+                     program::Vector{Any} = m.program, overlay::Union{Nothing,MethodTable} = m.overlay,
+                     @nospecialize(owner = m.owner), notes::Bool = m.notes, report::Bool = m.report,
+                     verify_world::UInt = m.verify_world)
+    return CompileMode(kind, policy, members_final, methods_final, joins, declarations, record, root, hook, assumed,
+                       modular, unopt, program, overlay, owner, notes, report, verify_world)
+end
+
+"A session's inference (compiler §2.3): the method's policy, Julia's joins, records for code in a fully typed mode."
+const SESSION = CompileMode(:session, :method, false, :none, :julia, :fully_typed, :fully_typed, nothing, nothing, Any[],
+                            false, false, Any[], nothing, nothing, false, false, typemax(UInt))
+"`return_type`'s run-time answers (compiler §1.4): every method plainly, under an owner of its own; no record."
+const RETURN_TYPE = CompileMode(SESSION; kind = :return_type, policy = :plain, record = :none, owner = :plain_rt)
+"""
+A package's check (compiler §2.7; traits §14.3): every method plainly, the closed rules that are the compiler's, the
+module's own methods final, the declared signatures read in every frame. `owner` is the check's state.
+"""
+package_mode(@nospecialize(owner); overlay::Union{Nothing,MethodTable} = nothing, @nospecialize(hook = nothing),
+             assumed::Vector{Any} = Any[], @nospecialize(root = nothing), modular::Bool = true, unopt::Bool = false) =
+    CompileMode(SESSION; kind = :package, policy = :plain, methods_final = :own, joins = :build, declarations = :every,
+                record = :every, root, hook, assumed, modular, unopt, overlay, owner)
+"""
+A program's check in a session, or its build (compiler §7.6): every set's members and every function's methods final, the
+build's joins. A check infers every method plainly under its own owner; a build infers under Julia's, each method by its
+policy, and keeps no record (§3.4).
+"""
+program_mode(@nospecialize(owner); overlay::Union{Nothing,MethodTable} = nothing, policy::Symbol = :plain,
+             record::Symbol = :every, program::Vector{Any} = Any[], report::Bool = false,
+             verify_world::UInt = typemax(UInt)) =
+    CompileMode(SESSION; kind = :program, policy, members_final = true, methods_final = :all, joins = :build,
+                declarations = :none, record, overlay, owner, program, report, verify_world)
+
+"""
+The tables of a closed check or build (compiler §7.6): the types its code forgets and where, the flows between places,
+its sites, globals, splits and rounds. The state of one check (`ClosedCheck.tables`) or build (`ClosedBuild.tables`),
+never its mode; outside both, the session's own (`SESSION_TABLES`), which stay empty.
+"""
+mutable struct ClosedTables
+    used_types::Vector{Any}                  # the types forgotten, in the order found
+    used_at::IdDict{Any,Vector{Any}}         # each with the places it was forgotten at
+    used_pairs::Int                          # how many (type, place) pairs and flows were noted
+    flows::IdDict{Any,IdSet{Any}}            # a place, with the places whose values flow to it
+    set_places::Vector{Any}                  # the places typed by a set: an instance, an intersection
+    place_of::IdDict{Any,Any}                # a type, with the object that stands for it as a place
+    unionall_places::Vector{Any}
+    candidates_memo::IdDict{Any,Any}
+    member_unions::IdDict{Any,Any}           # a set type, with the union of its members of that type and their number
+    wrapper_unions::IdDict{Any,Any}          # a set, with the union of its members' wrappers and their number
+    flow_sites::IdDict{Any,Any}              # for the report: the instance whose code first made each flow
+    used_sites::IdDict{Any,Any}              # the same for each type forgotten at a place
+    noting::Any                              # the instance whose code is read
+    site_types::IdDict{Any,Any}              # a site, with its type
+    globals_read::IdDict{Any,Any}            # a global the output's code reads, with its place
+    globals_at_startup::IdSet{Any}           # the globals that code run at the program's start assigns
+    script_globals::IdDict{Any,Any}          # the globals the build's script assigned, with the value it left
+    no_member::Bool                          # the last rounds: a split with no member is a "no method" fact
+    no_member_met::Bool                      # a split with no member was met
+    saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
+    candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
+    operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
+    inferred::IdSet{CodeInstance}            # the code a build inferred by its own rules
+end
+ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
+                              IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
+                              nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
+                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(), IdSet{CodeInstance}())
+const SESSION_TABLES = ClosedTables()
+
+"""
+The state of one closed build's check in a session (compiler §2.7, §7.6), and the owner of its code. Its mode
+(`ClosedCheck.mode`: a package's or a program's) is the one it was made in; what it accumulates is here.
+"""
+mutable struct ClosedCheck
+    # the instances whose inference met an operation's call or a split, so read the program's members (where the
+    # frame's result is not cached, its nearest caller's whose result is): inferred again at each further round,
+    # and, in a check kept between calls (`closed_check(...; keep)`), at each call (open issue 258)
+    opinsts::IdSet{MethodInstance}
+    # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
+    # replayed while its code holds; and the members each split was inferred with, by set type
+    results::IdDict{MethodInstance,Vector{Any}}
+    counts::IdDict{Any,Int}
+    # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
+    # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
+    codes::Vector{Any}
+    # the typed code as written of each instance at a stand-in the check inferred (its frame after inference, before
+    # the optimizer), or `nothing`: a package's check reads its type tests from its own inference, not from a second
+    # reading (traits §14.1; GT-39, proposal (a))
+    unopt::Union{Nothing,IdDict{MethodInstance,CodeInfo}}
+    # the calls the check settled at a declaration, `(caller instance, the call's types, the method that covers them)`:
+    # the library carries a checked package's residuals up to the caller's check (traits §14.3)
+    settled::Vector{Any}
+    # the members by use, the flows and the rounds' notes of the check's inference (§7.6)
+    tables::ClosedTables
+    # the mode the check was made in; its `program` is set at each call, from the call's entries
+    mode::CompileMode
+    function ClosedCheck(unopt::Bool)
+        return new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
+                   unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], ClosedTables())
+    end
+end
+"""
+    ClosedCheck(overlay; package = false, hook = nothing, assumed = Any[], unopt = false, modular = package, root = nothing)
+
+A check's state, made in its mode: a package's (`package`; compiler §2.7) with its boundary pass `hook`, the members
+`assumed` at places, the checked module `root`, the stop at a declaration (`modular`), the typed code as written kept
+(`unopt`); or a program's. `overlay` holds the methods the build replaces in Base, or `nothing`.
+"""
+function ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
+                     unopt::Bool = false, modular::Bool = package, @nospecialize(root = nothing))
+    c = ClosedCheck(unopt)
+    c.mode = package ? package_mode(c; overlay, hook, assumed, root, modular, unopt) :
+                       CompileMode(program_mode(c; overlay); hook, assumed, root, modular, unopt)
+    return c
+end
+ClosedCheck() = ClosedCheck(nothing)
+
+"""
+The state of a build under `--trim` (compiler §7.6), made by its driver: its mode (a program's, under Julia's owner,
+each method by its policy), whether its output's compile has started, and its tables.
+"""
+mutable struct ClosedBuild
+    mode::CompileMode
+    output::Bool
+    tables::ClosedTables
+end
+
+# The check or build in progress, or `nothing`: what a closed rule reads where it has no interpreter (the joins' bound,
+# `specialize_method`, the tables the members by use are noted in, the code cache). A check sets it for its duration;
+# a build from the start of its output's compile.
+const CLOSED_ACTIVE = RefValue{Any}(nothing)
+# The build of this `--trim` process, made at its driver's first request (`trim_program!`, the build script's settings)
+const CLOSED_BUILD_STATE = RefValue{Union{Nothing,ClosedBuild}}(nothing)
+function closed_build_state()
+    b = CLOSED_BUILD_STATE[]
+    b === nothing || return b
+    b = ClosedBuild(program_mode(nothing; policy = :method, record = :none), false, ClosedTables())
+    CLOSED_BUILD_STATE[] = b
+    return b
+end
+"The tables of the check or build in progress (compiler §7.6), or the session's, which stay empty."
+function closed_tables()
+    s = CLOSED_ACTIVE[]
+    s isa ClosedCheck && return s.tables
+    s isa ClosedBuild && return s.tables
+    # a `--trim` process before its output's compile notes into its build's tables: the instances its output compile
+    # infers again (§7.6)
+    b = CLOSED_BUILD_STATE[]
+    b === nothing || return b.tables
+    JLOptions().trim != 0 && return closed_build_state().tables
+    return SESSION_TABLES
+end
+
+"""
     NativeInterpreter <: AbstractInterpreter
 
 This represents Julia's native type inference algorithm and the Julia-LLVM codegen backend.
@@ -381,8 +587,9 @@ struct NativeInterpreter <: AbstractInterpreter
     # The world age we're working inside of
     world::UInt
 
-    # method table to lookup for during inference on this world age
-    method_table::CachedMethodTable{InternalMethodTable}
+    # method table to lookup for during inference on this world age: the session's, or with the mode's overlay laid
+    # over it (a check's or a build's replacements of Base's methods, compiler §7.6)
+    method_table::Union{CachedMethodTable{InternalMethodTable},CachedMethodTable{OverlayMethodTable}}
 
     # Cache of inference results for this particular interpreter
     inf_cache::Vector{InferenceResult}
@@ -396,73 +603,28 @@ struct NativeInterpreter <: AbstractInterpreter
     facts::Bool
     # how many inferences of the other policy this one is nested in (compiler §2.4)
     crossings::Int
-    # `return_type`'s run-time answers: every method inferred plainly, under an owner of its own (§1.4)
-    plainrt::Bool
-    # the closed build's check in a session (compiler §7.6, §2.7): the owner of its code, or `nothing`.
-    # It infers by a closed build's rules, every method plainly, into a cache of its own
-    closed::Any
-    # the check's method table (compiler §7.6): the session's with the build's replacements of Base's
-    # methods laid over it, or `nothing` (a check without replacements, and every other interpreter)
-    overlay_table::Union{Nothing,CachedMethodTable{OverlayMethodTable}}
+    # how it runs: a session's, `return_type`'s, a package's check, a program's (`CompileMode`)
+    mode::CompileMode
 end
 
-"""
-The owner of the code of one closed build's check in a session (compiler §2.7, §7.6). `overlay` holds
-the methods the build replaces in Base, as an overlay method table, or `nothing`.
-"""
-mutable struct ClosedCheck
-    overlay::Union{Nothing,MethodTable}
-    # the instances whose inference met an operation's call or a split, so read the program's members (where the
-    # frame's result is not cached, its nearest caller's whose result is): inferred again at each further round,
-    # and, in a check kept between calls (`closed_check(...; keep)`), at each call (open issue 258)
-    opinsts::IdSet{MethodInstance}
-    # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
-    # replayed while its code holds; and the members each split was inferred with, by set type
-    results::IdDict{MethodInstance,Vector{Any}}
-    counts::IdDict{Any,Int}
-    # the check of a package, not of a program (compiler §2.7): a set's members are not final, so an operation's
-    # call at a set with no member is typed by its declared result (a build branches over the members there),
-    # not a "no method" fact, and the code after it is checked (traits §14)
-    package::Bool
-    # the program's own code (rule 15; compiler §2.7): the modules of the check's entry methods, each with its
-    # submodules. The check is asked for, so a "no method" there is refused; set by `closed_check`
-    program::Vector{Any}
-    # the boundary pass of a package's check (compiler §2.7; traits §14.3): `hook(interp, f, argtypes, sv)`, the
-    # library's, called at each known call that takes an open value (a set's value, a stand-in, at any depth); and
-    # `hook(interp, f, argtypes, sv, :abstract)` at a call resolved at an abstract type that is no set; or `nothing`
-    hook::Any
-    # the members the check assumes at each place, its input, not definitions (traits §14.1): `member => place` pairs,
-    # counted as members by use in every round, as a build counts what its code forgets at a place
-    assumed::Vector{Any}
-    # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
-    # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
-    codes::Vector{Any}
-    # the typed code as written of each instance at a stand-in the check inferred (its frame after inference, before
-    # the optimizer), or `nothing`: a package's check reads its type tests from its own inference, not from a second
-    # reading (traits §14.1; GT-39, proposal (a))
-    unopt::Union{Nothing,IdDict{MethodInstance,CodeInfo}}
-    # a package's check stops at a declaration (traits §14.3, §10.5): a call whose types lie within a declared signature of
-    # a function whose methods are held to it is settled by it at any argument types, and the callee is not inferred
-    # (`closed_modular_result`); off for a measurement's control
-    modular::Bool
-    # the calls the check settled so, `(caller instance, the call's types, the method that covers them)`: the library
-    # carries a checked package's residuals up to the caller's check (traits §14.3)
-    settled::Vector{Any}
-    # the checked module (a package's check), or `nothing`: a call whose argument carries its code is never settled by a
-    # declaration (`carries_module_code`)
-    root::Any
+# The mode a new interpreter takes where none is given: a session's, or the build's where a build's output compile is in
+# progress (compiler §7.6: every inference of the process then follows its rules); in a `--trim` process before it, a
+# session's that notes the instances the output compile infers again
+function default_mode(plainrt::Bool)
+    s = CLOSED_ACTIVE[]
+    if s isa ClosedBuild && s.output
+        m = s.mode
+        return plainrt ? CompileMode(m; policy = :plain, owner = :plain_rt) : m
+    end
+    m = plainrt ? RETURN_TYPE : SESSION
+    return JLOptions().trim != 0 ? CompileMode(m; notes = true) : m
 end
-ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
-            unopt::Bool = false, modular::Bool = package, @nospecialize(root = nothing)) =
-    ClosedCheck(overlay, IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), package, Any[],
-                hook, assumed, Any[], unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, modular, Any[], root)
-ClosedCheck() = ClosedCheck(nothing)
 
 function NativeInterpreter(world::UInt = get_world_counter();
                            inf_params::InferenceParams = InferenceParams(),
                            opt_params::OptimizationParams = OptimizationParams(),
                            facts::Bool = false, crossings::Int = 0, plainrt::Bool = false,
-                           @nospecialize(closed = nothing))
+                           @nospecialize(closed = nothing), mode::Union{Nothing,CompileMode} = nothing)
     curr_max_world = get_world_counter()
     # Sometimes the caller is lazy and passes typemax(UInt).
     # we cap it to the current world age for correctness
@@ -472,14 +634,17 @@ function NativeInterpreter(world::UInt = get_world_counter();
     # If they didn't pass typemax(UInt) but passed something more subtly
     # incorrect, fail out loudly.
     @assert world <= curr_max_world
-    method_table = CachedMethodTable(InternalMethodTable(world))
+    if mode === nothing
+        mode = closed isa ClosedCheck ? closed.mode : default_mode(plainrt)
+    end
     inf_cache = Vector{InferenceResult}() # Initially empty cache
     codegen = IdDict{CodeInstance,CodeInfo}()
-    closed === nothing || (plainrt = true)
-    overlay_table = (closed isa ClosedCheck && closed.overlay !== nothing) ?
-        CachedMethodTable(OverlayMethodTable(world, closed.overlay::MethodTable)) : nothing
-    return NativeInterpreter(world, method_table, inf_cache, codegen, inf_params, opt_params, facts && !plainrt, crossings, plainrt, closed, overlay_table)
+    return NativeInterpreter(world, mode_method_table(world, mode), inf_cache, codegen, inf_params, opt_params,
+                             facts && mode.policy === :method, crossings, mode)
 end
+mode_method_table(world::UInt, mode::CompileMode) =
+    (ov = mode.overlay; ov === nothing ? CachedMethodTable(InternalMethodTable(world)) :
+                                         CachedMethodTable(OverlayMethodTable(world, ov)))
 
 # Quickly and easily satisfy the AbstractInterpreter API contract
 InferenceParams(interp::NativeInterpreter) = interp.inf_params
@@ -488,12 +653,12 @@ get_inference_world(interp::NativeInterpreter) = interp.world
 get_inference_cache(interp::NativeInterpreter) = interp.inf_cache
 # code of either policy is cached under Julia's own owner, with the policy in its flags (compiler §2.3);
 # `return_type`'s run-time answers under one of their own (§1.4)
-cache_owner(interp::NativeInterpreter) = interp.closed !== nothing ? interp.closed : interp.plainrt ? :plain_rt : nothing
+cache_owner(interp::NativeInterpreter) = interp.mode.owner
 
 # the policy of the code an interpreter makes and looks up under Julia's own owner (compiler §2.3): 0
 # plain, 1 facts, -1 the policy the runtime reaches a method with
 code_policy(::AbstractInterpreter) = Cint(-1)
-code_policy(interp::NativeInterpreter) = interp.plainrt ? Cint(-1) : Cint(interp.facts)
+code_policy(interp::NativeInterpreter) = interp.mode.policy === :plain ? Cint(-1) : Cint(interp.facts)
 "A CodeInstance records the policy it is compiled in, before it is published (compiler §2.3)."
 function set_code_policy!(ci::CodeInstance, interp::AbstractInterpreter)
     p = code_policy(interp)
@@ -525,12 +690,12 @@ may_optimize(::AbstractInterpreter) = true
 may_compress(::AbstractInterpreter) = true
 # the code of a closed build's check is never run nor saved: compressed, it would add roots to the methods it was
 # inferred for, which a package's image keeps (traits §14.1, "the check leaves nothing in the world")
-may_compress(interp::NativeInterpreter) = !isa(interp.closed, ClosedCheck)
+may_compress(interp::NativeInterpreter) = !isa(interp.mode.owner, ClosedCheck)
 may_discard_trees(::AbstractInterpreter) = true
 # a closed build's check in a session keeps its code's trees: the check reads them, and a kept check reads them again at
 # its next call instead of inferring the code again (open issue 258)
 may_discard_trees(interp::NativeInterpreter) =
-    interp.closed === nothing && ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
+    !isa(interp.mode.owner, ClosedCheck) && ccall(:jl_get_type_infer_preserve_ir, Int8, ()) == 0
 precompile_keep_ir(::AbstractInterpreter) = false
 precompile_keep_ir(::NativeInterpreter) =
     ccall(:jl_get_precompile_keep_ir, Int8, ()) != 0
@@ -543,10 +708,7 @@ External `AbstractInterpreter` can optionally return `OverlayMethodTable` here
 to incorporate customized dispatches for the overridden methods.
 """
 method_table(interp::AbstractInterpreter) = InternalMethodTable(get_inference_world(interp))
-function method_table(interp::NativeInterpreter)
-    ot = interp.overlay_table
-    return ot === nothing ? interp.method_table : ot
-end
+method_table(interp::NativeInterpreter) = interp.method_table
 
 """
     codegen_cache(interp::AbstractInterpreter) -> Union{Nothing, IdDict{CodeInstance, CodeInfo}}

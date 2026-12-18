@@ -18,7 +18,7 @@ using ..Compiler:
      setproperty!, similar, singleton_type, sptypes_from_meth_instance, sp_type_rewrap,
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
-     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, TRIM_PROGRAM, has_standin, declared_typename,
+     IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, has_standin, declared_typename,
      closed_drop_kept_bindings,
      # misc
      @nospecialize, @assert, C_NULL
@@ -801,7 +801,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
         if isexpr(stmt, :invoke) && verify_is_declared_disjoint(stmt.args[1])
             # a branch at a member by use whose method's result is disjoint from the operation's declared result
             # (compiler §7.6): refused where the program asks, as its "no method"s are; a plain build reports it
-            asked = interp.closed isa ClosedCheck || !isempty(TRIM_PROGRAM)
+            asked = interp.mode.owner isa ClosedCheck || !isempty(interp.mode.program)
             push!(errors, !asked => CallMissing(codeinst, codeinfo, sptypes, i, verify_declared_disjoint_desc(stmt, codeinfo, sptypes)))
             continue
         elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
@@ -927,7 +927,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 # check of its result, which a program's build resolves at each instance (traits §14.3)
                 flags = codeinfo.ssaflags
                 (i <= length(flags) && has_flag(flags[i], IR_FLAG_OPEN_SET) &&
-                 interp.closed isa ClosedCheck && (interp.closed::ClosedCheck).package) && continue
+                 interp.mode.owner isa ClosedCheck && interp.mode.methods_final === :own) && continue
                 error = "unresolved call"
             end
             extyp = argextype(SSAValue(i), codeinfo, sptypes)
@@ -988,6 +988,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
                                  this_world::UInt = get_world_counter())
     # (a check run in a session verifies in the world it inferred in: later worlds bound its code's)
     # (a check's verifier looks methods up as the check inferred them: through its overlay)
+    # (a build's verifier: the build's mode, every interpreter's of its process)
     interp = owner === nothing ? NativeInterpreter(this_world) : NativeInterpreter(this_world; closed = owner)
     inspected = IdSet{CodeInstance}()
     caches = IdDict{MethodInstance,CodeInstance}()
@@ -1053,9 +1054,10 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
     # who answers for each "no method" (rule 15): a check in a session is asked for, by its entries' modules; a
     # build is asked for where its driver names the program (`trim_program!`), and otherwise is a plain program's
     closed = owner isa ClosedCheck ? owner : nothing
-    program, asked = closed !== nothing ? (closed.program, true) :
-                     !isempty(TRIM_PROGRAM) ? (TRIM_PROGRAM, true) : (Any[Core.Main], false)
-    cx = NoMethodContext(program, asked, closed !== nothing && closed.package, srcs, callers,
+    mode = interp.mode
+    program, asked = closed !== nothing ? (mode.program, true) :
+                     !isempty(mode.program) ? (mode.program, true) : (Any[Core.Main], false)
+    cx = NoMethodContext(program, asked, closed !== nothing && mode.methods_final === :own, srcs, callers,
                          IdDict{CodeInstance,Vector{Vector{LineInfoNode}}}())
     verify_attribute_no_methods!(errors, cx)
     return (errors, parents)

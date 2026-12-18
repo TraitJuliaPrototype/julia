@@ -791,8 +791,8 @@ end
 # library reads the type tests of its walk there, from the check's own inference (traits §14.1; GT-39, proposal (a)).
 closed_keep_unopt!(::AbstractInterpreter, ::InferenceState) = nothing
 function closed_keep_unopt!(interp::NativeInterpreter, me::InferenceState)
-    c = interp.closed
-    (c isa ClosedCheck && c.unopt !== nothing) || return nothing
+    c = interp.mode.owner
+    (interp.mode.unopt && c isa ClosedCheck && c.unopt !== nothing) || return nothing
     mi = me.linfo
     (mi.def isa Method && !is_constproped(me)) || return nothing
     ccall(:jl_has_standin_type, Cint, (Any, Cint), mi.specTypes, 0) == 0 && return nothing
@@ -1173,7 +1173,7 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
     # a callee of the other policy: an inference of its own (compiler §2.4); a callee that takes the
     # policy of the code reaching it is inferred under the caller's; `return_type`'s run-time
     # interpreter infers every method plainly (§1.4)
-    if interp isa NativeInterpreter && !interp.plainrt && other_policy(method_policy(method), interp.facts)
+    if interp isa NativeInterpreter && interp.mode.policy === :method && other_policy(method_policy(method), interp.facts)
         return typeinf_other_policy(interp, method, mi, caller, edgecycle, edgelimited)
     end
     cache_mode = CACHE_MODE_GLOBAL # cache edge targets globally by default
@@ -2036,7 +2036,7 @@ function closed_global_read!(@nospecialize(M), @nospecialize(s))
     (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return nothing
     bp = closed_global_place(M.val::Module, s.val::Symbol)
     bp === nothing && return nothing
-    CLOSED_GLOBALS_READ[bp.first] = bp.second
+    closed_tables().globals_read[bp.first] = bp.second
     return bp.second
 end
 # a store to a global variable: the value goes to its place; noted as made at the program's start where code an
@@ -2048,7 +2048,7 @@ function closed_note_global_store!(@nospecialize(M), @nospecialize(s), @nospecia
     (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return nothing
     bp = closed_global_place(M.val::Module, s.val::Symbol)
     bp === nothing && return nothing
-    startup && push!(CLOSED_GLOBALS_AT_STARTUP, bp.first)
+    startup && push!(closed_tables().globals_at_startup, bp.first)
     closed_note_value!(v, bp.second, src, sptypes, argts, mi)
     return nothing
 end
@@ -2158,7 +2158,7 @@ end
 # After a round of a closed build (compiler §7.6): the types its code forgets, and where, read from each
 # instance's optimized code. Returns whether the round found a new one.
 function closed_note_used!(codeinfos::Vector{Any})
-    n = CLOSED_USED_PAIRS[]
+    n = closed_tables().used_pairs
     rt = Any
     sptypes = VarState[]
     spec = nothing
@@ -2171,7 +2171,7 @@ function closed_note_used!(codeinfos::Vector{Any})
             curmi = get_ci_mi(item)
             sptypes = sptypes_from_meth_instance(curmi)
             spec = unwrap_unionall(curmi.specTypes)
-            CLOSED_NOTING[] = curmi
+            closed_tables().noting = curmi
             continue
         end
         item isa CodeInfo || continue
@@ -2282,12 +2282,12 @@ function closed_note_used!(codeinfos::Vector{Any})
         end
     end
     # the value the image holds in each global the code reads, where no code run at the program's start assigns it
-    for (gr, P) in CLOSED_GLOBALS_READ
-        gr in CLOSED_GLOBALS_AT_STARTUP && continue
+    for (gr, P) in closed_tables().globals_read
+        gr in closed_tables().globals_at_startup && continue
         gr = gr::GlobalRef
         isdefinedglobal(gr.mod, gr.name) && closed_note_constant!(getglobal(gr.mod, gr.name), P, 0)
     end
-    grew = CLOSED_USED_PAIRS[] > n
+    grew = closed_tables().used_pairs > n
     grew && closed_memo_reset!()
     return grew
 end
@@ -2295,8 +2295,8 @@ end
 # Whether a closed build infers its splits again with "no member" as a fact (compiler §7.6): where no round
 # adds a member and a split with no member was met
 function closed_no_member_round(rounds::Int)
-    (rounds < 16 && !CLOSED_NO_MEMBER[] && CLOSED_NO_MEMBER_MET[]) || return false
-    CLOSED_NO_MEMBER[] = true
+    (rounds < 16 && !closed_tables().no_member && closed_tables().no_member_met) || return false
+    closed_tables().no_member = true
     return true
 end
 
@@ -2324,17 +2324,19 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         end
         latest > 0 && closed_build_reinfer!(latest)
         closed_used_reset!()
-        CLOSED_REPORT[] = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
+        # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`), a setting of its mode
+        b = closed_build_state()
+        b.mode = CompileMode(b.mode; report = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL)
     end
 
     reverse!(sort!(worlds))
     codeinfos = []
     rounds = 0
     saturated = false
-    trim_mode != TRIM_NO && empty!(CLOSED_SATURATED)
+    trim_mode != TRIM_NO && empty!(closed_tables().saturated)
     while true
         # (a closed build's rounds: see below)
-        empty!(CLOSED_CANDIDATE_COUNTS)
+        empty!(closed_tables().candidate_counts)
         invokelatest_queue = CompilationQueue(;
             interp = NativeInterpreter(get_world_counter(); inf_params)
         )
@@ -2395,24 +2397,24 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
     trim_mode != TRIM_NO && latest > 0 && closed_report_saturated()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`
-    if trim_mode != TRIM_NO && latest > 0 && ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL
+    if trim_mode != TRIM_NO && latest > 0 && closed_report()
         mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), latest)
         # the flows between places, each with the instance whose code first made it: where a value of a type that
         # does not keep its values' types passes on to a place typed by a set, the types forgotten at its place
         # count as the set's members (compiler §7.6)
-        for (P, from) in CLOSED_FLOWS
+        for (P, from) in closed_tables().flows
             for S in from
-                site = get(CLOSED_FLOW_SITES, Pair{Any,Any}(S, P), nothing)
+                site = get(closed_tables().flow_sites, Pair{Any,Any}(S, P), nothing)
                 Core.println(Core.stderr, "  flow: ", S, " -> ", P, site === nothing ? "" : "   (in ", site, ")")
             end
         end
         nflows = 0
-        for (_, from) in CLOSED_FLOWS
+        for (_, from) in closed_tables().flows
             nflows += length(from)
         end
-        Core.println(Core.stderr, "closed build: ", rounds + 1, " rounds, ", length(CLOSED_USED_TYPES),
+        Core.println(Core.stderr, "closed build: ", rounds + 1, " rounds, ", length(closed_tables().used_types),
                      " types forgotten, ", nflows, " flows between places")
-        for (X, n) in CLOSED_CANDIDATE_COUNTS
+        for (X, n) in closed_tables().candidate_counts
             c = closed_candidates(X)
             # (its members of its type, as the check lists them: a box that reaches a place by a flow from a wider
             # place is a candidate, and of the set's type only where it is a box of it)
@@ -2424,11 +2426,11 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
             end
         end
         # the types forgotten at a place typed by a set, with the places
-        for T in CLOSED_USED_TYPES
-            for P in CLOSED_USED_AT[T]
+        for T in closed_tables().used_types
+            for P in closed_tables().used_at[T]
                 ccall(:jl_has_open_set, Cint, (Any,), P) != 0 &&
                     Core.println(Core.stderr, "  forgotten: ", T, " at ", P, "   (in ",
-                                 get(CLOSED_USED_SITES, Pair{Any,Any}(T, P), nothing), ")")
+                                 get(closed_tables().used_sites, Pair{Any,Any}(T, P), nothing), ")")
             end
         end
         nci = 0; nsrc = 0; ntyped = 0
@@ -2478,13 +2480,20 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
     # any code is, by the definitions after it, and the code that read the program's members is inferred again.
     # A package's check (`package`, compiler §2.7) or a program's: a kept check is of the mode it was made in
     owner = keep === nothing ? ClosedCheck(overlay; package) : keep
+    # the program's own code: the entry methods' modules (rule 15; compiler §2.7), a setting of this call's mode
+    program = Any[]
+    for mi in mis
+        mi isa MethodInstance && mi.def isa Method && push!(program, (mi.def::Method).module)
+    end
+    owner.mode = CompileMode(owner.mode; program)
     inf_params = InferenceParams(; force_enable_inference = true)
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     codeinfos = []
-    joins = CLOSED_JOINS[]
+    # the check is the one in progress for its duration: its tables and joins (compiler §7.6)
+    active = CLOSED_ACTIVE[]
     try
-        CLOSED_JOINS[] = true
-        empty!(CLOSED_OPERATION_INSTANCES)
+        CLOSED_ACTIVE[] = owner
+        empty!(closed_tables().operation_instances)
         closed_used_reset!()
         if keep !== nothing
             # the code that met an operation's call or a split and still holds replays what its inference noted of the
@@ -2505,15 +2514,15 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         end
         # the members the check assumes at its places (traits §14.1): counted as a build counts what its code forgets at
         # a place, with no definition made for them
-        for a in owner.assumed
+        for a in owner.mode.assumed
             a = a::Pair
             note_used_type!(a.first, a.second)
         end
         rounds = 0
         while true
-            empty!(CLOSED_CANDIDATE_COUNTS)
+            empty!(closed_tables().candidate_counts)
             # a kept check's first round compares the members with those its splits were inferred with
-            keep === nothing || rounds > 0 || merge!(CLOSED_CANDIDATE_COUNTS, owner.counts)
+            keep === nothing || rounds > 0 || merge!(closed_tables().candidate_counts, owner.counts)
             codeinfos = []
             interp = NativeInterpreter(world; inf_params, closed = owner)
             latest_queue = CompilationQueue(; interp)
@@ -2521,7 +2530,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             append!(workqueue, mis)
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
-            union!(owner.opinsts, CLOSED_OPERATION_INSTANCES)
+            union!(owner.opinsts, closed_tables().operation_instances)
             closed_note_used!(codeinfos)
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
@@ -2529,13 +2538,14 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # in a kept check's first round, members that differ from its splits' (an edit)
             changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
             # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
-            (rounds < 16 && (changed || closed_candidates_grew())) || (!owner.package && closed_no_member_round(rounds)) || break
+            (rounds < 16 && (changed || closed_candidates_grew())) ||
+                (owner.mode.methods_final !== :own && closed_no_member_round(rounds)) || break
             rounds += 1
             # the check's code holds from round to round (its trees are kept): every instance whose inference read the
             # members, in this round or an earlier one, is inferred again, with its callers
-            union!(CLOSED_OPERATION_INSTANCES, owner.opinsts)
+            union!(closed_tables().operation_instances, owner.opinsts)
             if keep !== nothing
-                for mi in CLOSED_OPERATION_INSTANCES
+                for mi in closed_tables().operation_instances
                     delete!(owner.results, mi)
                 end
             end
@@ -2545,7 +2555,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         end
         # each set type a split was made at, with its members of that type
         members = Pair{Any,Vector{Any}}[]
-        for (X, _) in CLOSED_CANDIDATE_COUNTS
+        for (X, _) in closed_tables().candidate_counts
             c = closed_candidates(X)
             c === nothing && continue
             mx = Any[]
@@ -2554,22 +2564,17 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             end
             push!(members, Pair{Any,Vector{Any}}(X, mx))
         end
-        keep === nothing || merge!(owner.counts, CLOSED_CANDIDATE_COUNTS)
-        # the program's own code: the entry methods' modules (rule 15; compiler §2.7)
-        empty!(owner.program)
-        for mi in mis
-            mi isa MethodInstance && mi.def isa Method && push!(owner.program, (mi.def::Method).module)
-        end
-        errors, parents = Core._call_in_world(_verify_trim_world_age[], TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
+        keep === nothing || merge!(owner.counts, closed_tables().candidate_counts)
+        errors, parents = Core._call_in_world(owner.mode.verify_world, TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         return errors, parents, members, rounds + 1
     finally
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
         # after it holds none of it (traits §14.1)
         keep === nothing && closed_drop!(owner, world)
-        empty!(CLOSED_OPERATION_INSTANCES)
+        empty!(closed_tables().operation_instances)
         closed_used_reset!()
-        empty!(CLOSED_CANDIDATE_COUNTS)
-        CLOSED_JOINS[] = joins
+        empty!(closed_tables().candidate_counts)
+        CLOSED_ACTIVE[] = active
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
 end
@@ -2594,20 +2599,33 @@ function closed_drop!(owner::ClosedCheck, world::UInt)
     return nothing
 end
 
-const _verify_trim_world_age = RefValue{UInt}(typemax(UInt))
+"""
+    closed_verify_world!(world::UInt)
 
-# The program's own code in a build that asks to be fully typed (rule 15; compiler §2.7, traits §16): the modules of
-# its entry methods, each with its submodules, given by the build's driver (`make_executable`, `make_library`). Empty
-# for a plain build: there a "no method" in the program's own code is a warning, as on Julia without the design
-const TRIM_PROGRAM = Any[]
+The build's script names the world its verifier runs in (the world after it loaded the verifier's printing): a setting
+of the build's mode (compiler §7.6).
+"""
+function closed_verify_world!(world::UInt)
+    b = closed_build_state()
+    b.mode = CompileMode(b.mode; verify_world = world)
+    return nothing
+end
+
 """
     trim_program!(m::Module)
 
 A build's driver asks for its program to be fully typed (rule 15; compiler §2.7): a call that no method takes at the
 types it knows, in the code of `m` or its submodules, is refused, as `fully_typed` at the program's entry refuses it.
+The program's own code is a setting of the build's mode: the modules of its entry methods, each with its submodules.
+Without one, a plain build: there a "no method" in the program's own code is a warning, as on Julia without the design.
 """
-trim_program!(m::Module) = (push!(TRIM_PROGRAM, m); nothing)
-verify_typeinf_trim(codeinfos::Vector{Any}, onlywarn::Bool) = Core._call_in_world(_verify_trim_world_age[], verify_typeinf_trim, Base.stderr, codeinfos, onlywarn)
+function trim_program!(m::Module)
+    b = closed_build_state()
+    b.mode = CompileMode(b.mode; program = Any[b.mode.program..., m])
+    return nothing
+end
+verify_typeinf_trim(codeinfos::Vector{Any}, onlywarn::Bool) =
+    Core._call_in_world(closed_build_state().mode.verify_world, verify_typeinf_trim, Base.stderr, codeinfos, onlywarn)
 
 function return_type(@nospecialize(f), t::DataType) # this method has a special tfunc
     world = tls_world_age()

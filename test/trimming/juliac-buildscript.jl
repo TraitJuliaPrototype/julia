@@ -78,7 +78,7 @@ let include_result = Base.include(Main, ARGS[1])
     # (the globals the script assigned: of the modules loaded before it, those whose value it changed)
     for (gr, x) in globals_snapshot()
         old = get(globals_before_script, gr, globals_before_script)
-        old === globals_before_script || old === x || (Core.Compiler.CLOSED_SCRIPT_GLOBALS[gr] = x)
+        old === globals_before_script || old === x || (Core.Compiler.closed_build_state().tables.script_globals[gr] = x)
     end
     if ARGS[2] == "--output-exe"
         have_cmain = false
@@ -113,7 +113,7 @@ end
 
 # Run the verifier in the current world (before build-script modifications),
 # so that error messages and types print in their usual way.
-Core.Compiler._verify_trim_world_age[] = Base.get_world_counter()
+Core.Compiler.closed_verify_world!(Base.get_world_counter())
 
 # Apply hacks
 

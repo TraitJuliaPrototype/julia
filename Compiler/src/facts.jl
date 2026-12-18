@@ -232,15 +232,16 @@ queue that compiles what it infers finds the source of code of either policy.
 """
 function policy_interp(interp::NativeInterpreter, facts::Bool; nested::Bool = true)
     world = get_inference_world(interp)
-    return NativeInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceResult[],
+    # (in the same mode: a session's, or the build's, whose rules are every interpreter's in its process)
+    return NativeInterpreter(world, mode_method_table(world, interp.mode), InferenceResult[],
                              interp.codegen, InferenceParams(interp), OptimizationParams(interp),
-                             facts, interp.crossings + Int(nested), false, nothing, nothing)
+                             facts, interp.crossings + Int(nested), interp.mode)
 end
 
 "Whether `interp` infers `mi`'s top frame under the other policy than its method's (facts F-24)."
 infers_other_policy(::AbstractInterpreter, ::MethodInstance) = false
 infers_other_policy(interp::NativeInterpreter, mi::MethodInstance) =
-    !interp.plainrt && mi.def isa Method && mi_policy_facts_at(mi, interp.facts) !== interp.facts
+    interp.mode.policy === :method && mi.def isa Method && mi_policy_facts_at(mi, interp.facts) !== interp.facts
 
 """
 The interpreter that infers code of policy `facts` at the top level (compiler §2.3): `interp` where
@@ -249,12 +250,12 @@ interpreter infers every method plainly, under an owner of its own.
 """
 interp_for_policy(interp::AbstractInterpreter, ::Bool) = interp
 interp_for_policy(interp::NativeInterpreter, facts::Bool) =
-    interp.plainrt || interp.facts === facts ? interp : policy_interp(interp, facts; nested = false)
+    interp.mode.policy === :plain || interp.facts === facts ? interp : policy_interp(interp, facts; nested = false)
 
 "Whether a call from `interp`'s code into `mi` crosses to the other policy (compiler §2.4)."
 crosses_policy(::AbstractInterpreter, ::MethodInstance) = false
 crosses_policy(interp::NativeInterpreter, mi::MethodInstance) =
-    !interp.plainrt && mi.def isa Method && other_policy(method_policy(mi.def::Method), interp.facts)
+    interp.mode.policy === :method && mi.def isa Method && other_policy(method_policy(mi.def::Method), interp.facts)
 
 """
 Constant propagation into a callee of the other policy (compiler §2.4): the callee is inferred again for the
@@ -356,7 +357,7 @@ inference cycle (not yet cached), a membership's instance and an interpreter of 
 are.
 """
 function name_callee_code(interp::AbstractInterpreter, caller::MethodInstance, edges::SimpleVector, worlds::WorldRange)
-    interp isa NativeInterpreter && !interp.plainrt || return edges
+    interp isa NativeInterpreter && interp.mode.policy === :method || return edges
     out = nothing
     for i in 1:length(edges)
         e = edges[i]
