@@ -64,6 +64,7 @@ struct CallRow
     argtypes::Union{Nothing,Vector{Any}}
     origin::Union{Nothing,Vector{Any}}
     frames::Union{Nothing,Vector{Any}}
+    lookup::Union{Nothing,Vector{Any}}  # the types inference looked the callee up at, where they are not the call's (`!==`'s)
 end
 
 """
@@ -85,6 +86,8 @@ mutable struct PendingCall
     const known::Bool
     const argtypes::Vector{Any}
     meta::Any                           # its `CallMeta`, or `nothing` until the call's result is in
+    covering::Bool                      # its generic function's lookup covers it, unambiguous (as the lookup met it)
+    lookup::Any                         # the lookup's types where they are not the call's, or `nothing`
 end
 mutable struct PendingStmt
     const calls::Vector{PendingCall}
@@ -145,7 +148,7 @@ function record_pending_call!(sv::AbsIntState, @nospecialize(f), known::Bool, ar
         empty!(s.calls)
         s.done = false
     end
-    c = PendingCall(f, known, copy(argtypes), nothing)
+    c = PendingCall(f, known, copy(argtypes), nothing, false, nothing)
     push!((s::PendingStmt).calls, c)
     return c
 end
@@ -158,6 +161,28 @@ function record_pending_meta!(c::PendingCall, call::Future, ::AbstractInterprete
     end
     return nothing
 end
+# at a generic function's lookup (`abstract_call_gf_by_type`, where the boundary pass's second hook is asked): whether it
+# covers the call, and its types where inference looked the callee up at other types than the call's (`!==` at `(Any, Any)`)
+function record_pending_lookup!(sv::AbsIntState, @nospecialize(f), argtypes::Vector{Any}, @nospecialize(matches))
+    sv isa InferenceState || return nothing
+    pending = sv.callrec
+    pending === nothing && return nothing
+    pc = sv.currpc
+    (1 <= pc <= length(pending)) || return nothing
+    s = pending[pc]
+    s === nothing && return nothing
+    calls = (s::PendingStmt).calls
+    for k = length(calls):-1:1
+        c = calls[k]
+        (c.known && c.f === f && c.meta === nothing) || continue
+        c.covering = (matches isa MethodMatches || matches isa UnionSplitMethodMatches) &&
+            !isempty(matches.applicable) && fully_covering(matches) && !any_ambig(matches)
+        argtypes === c.argtypes || argtypes == c.argtypes || (c.lookup = copy(argtypes))
+        return nothing
+    end
+    return nothing
+end
+
 # the statement's result is in (the continuation that sets `stmt_info`)
 function record_stmt_done!(sv::InferenceState)
     pending = sv.callrec
@@ -776,9 +801,10 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
             f = c.f
             c.known && !(f isa Builtin) && !(f isa IntrinsicFunction) &&
                 is_owner_only(f isa Type ? Type{f} : typeof(f)) && (flags |= CRF_OWNER_ONLY)
-            lookup_covers(info) && (flags |= CRF_COVERING)
+            (c.covering || lookup_covers(info)) && (flags |= CRF_COVERING)
             flags |= lookup_flags(info)
-            open = record_open_call(interp, c.argtypes)
+            lk = c.lookup
+            open = record_open_call(interp, c.argtypes) || (lk !== nothing && record_open_call(interp, lk::Vector{Any}))
             open && (flags |= CRF_OPEN)
             rt = RowTargets(Any[], nothing, UInt16(0), 0x00)
             if k == 1
@@ -799,7 +825,8 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
                 end
             end
             push!(rows, CallRow(Int32(pc), kind, rt.below, flags, line, rt.targets,
-                                keep ? f : nothing, keep ? record_argtypes(c.argtypes) : nothing, origin, rt.frames))
+                                keep ? f : nothing, keep ? record_argtypes(c.argtypes) : nothing, origin, rt.frames,
+                                (keep && lk !== nothing) ? record_argtypes(lk::Vector{Any}) : nothing))
         end
     end
     sv.callrec = nothing

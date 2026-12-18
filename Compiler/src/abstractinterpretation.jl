@@ -1948,6 +1948,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     record_match_memberships!(interp, sv, applicable)
     # a package's check: a call resolved at an abstract type that is no set rests on methods another package can add to
     closed_abstract_hook(interp, func, argtypes, matches, sv)
+    # the record of each inferred call (compiler §3.4): the lookup, where the hooks are asked, at its own types
+    record_pending_lookup!(sv, func, argtypes, matches)
     # a member's check (compiler §10.4): inference reads the answers and runs no check. A call at a
     # member whose check failed is left to dispatch, which raises the failure; a member with no answer
     # is noted, and the compile queue asks the hook before the code runs
