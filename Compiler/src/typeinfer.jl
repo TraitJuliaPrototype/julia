@@ -717,12 +717,15 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         result.tombstone = true
         me.cache_mode &= ~CACHE_MODE_GLOBAL
         set_inlineable!(me.src, false)
+        CALL_RECORD[] === nothing || finish_call_record!(interp, me, true)
     else
         # annotate fulltree with type information,
         # either because we are the outermost code, or we might use this later
         type_annotate!(interp, me)
         # a package's check keeps the typed code as written of each instance at a stand-in (compiler §2.7)
         closed_keep_unopt!(interp, me)
+        # the record of each inferred call (W-192 FT-A3, the probe E-596)
+        CALL_RECORD[] === nothing || finish_call_record!(interp, me, false)
         mayopt = may_optimize(interp)
         doopt = mayopt &&
                 # disable optimization if we don't use this later (because it is not cached)
@@ -782,6 +785,7 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
                 opt_cache[result.linfo] = ci
             end
         end
+        CALL_RECORD[] === nothing || record_code_instance!(result)
     end
     nothing
 end
@@ -2561,6 +2565,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             mi isa MethodInstance && mi.def isa Method && push!(owner.program, (mi.def::Method).module)
         end
         errors, parents = Core._call_in_world(_verify_trim_world_age[], TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
+        CALL_RECORD[] === nothing || record_closed_run!(owner, mis, codeinfos, errors, parents)
         return errors, parents, members, rounds + 1
     finally
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written

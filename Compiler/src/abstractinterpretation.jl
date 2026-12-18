@@ -1964,6 +1964,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     record_match_memberships!(interp, sv, applicable)
     # a package's check: a call resolved at an abstract type that is no set rests on methods another package can add to
     closed_abstract_hook(interp, func, argtypes, matches, sv)
+    CALL_RECORD[] === nothing || record_gf_call!(func, argtypes, matches, sv)
     # a member's check (compiler §10.4): inference reads the answers and runs no check. A call at a
     # member whose check failed is left to dispatch, which raises the failure; a member with no answer
     # is noted, and the compile queue asks the hook before the code runs
@@ -4813,6 +4814,8 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     # a package's check (compiler §2.7): the boundary pass, the library's hook, at each known call that takes an open
     # value (traits §14.3)
     isa(interp, NativeInterpreter) && closed_boundary_hook(interp, f, argtypes, sv)
+    # the record of each inferred call (W-192 FT-A3, the probe E-596): the call as the hooks meet it
+    CALL_RECORD[] === nothing || record_known_call!(f, argtypes, sv)
     # a closed build (compiler §7.6): nothing is defined after it, so the latest world is the build's and
     # `invokelatest(f, args…)` is the call `f(args…)`; the inliner makes the statement that call
     if f === Core.invokelatest && la >= 2 && closed_build(interp)
@@ -5406,6 +5409,7 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::St
         # this only is needed for the side-effect, sequenced before any task tries to consume the return value,
         # which this will do even without returning this Future
         sv.stmt_info[sv.currpc] = call.info
+        CALL_RECORD[] === nothing || record_call_result!(sv, call)
         nothing
     end
     return call
