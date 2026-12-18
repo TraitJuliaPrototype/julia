@@ -84,10 +84,39 @@ end
 shadow_callee_name(@nospecialize(f)) = f === nothing ? "?" : (f isa Function || f isa Type || f isa Symbol) ?
     Base.string(try Base.nameof(f) catch; f end) : Base.string(Base.typeof(f))
 
+# The record a target names, in a check: a constant's frame's; a code instance's; an instance's, by the code the build
+# compiled for it (the check's last round, `codeinfos`), else its valid code under the check's owner, else the newest
+# such code (an instance whose code a later round ended and no call inferred again: a lookup inference stopped inferring
+# once its result was `Any`, whose match the build compiles)
+function shadow_target_record(@nospecialize(t), @nospecialize(owner), cmap::IdDict{Any,Any})
+    if t isa CodeInstance
+        r = Compiler.call_record(t)
+        r === nothing || return r
+        Compiler.is_edge_only(t) || return nothing
+        t = get_ci_mi(t)
+    end
+    t isa MethodInstance || return Compiler.target_record(t, owner, false)
+    ci = get(cmap, t, nothing)
+    ci isa CodeInstance && return Compiler.call_record(ci)
+    r = Compiler.target_record(t, owner, false)
+    r === nothing || return r
+    isdefined(t, :cache) || return nothing
+    c = t.cache
+    while true
+        c.owner === owner && return Compiler.call_record(c)
+        isdefined(c, :next) || return nothing
+        c = c.next
+    end
+end
+
 # The records a check's entries reach, every row's targets followed (unpruned): the records, and the targets with none
 function shadow_reach(@nospecialize(owner), mis::Vector{Any}, codeinfos::Vector{Any})
     entries = IdSet{Any}(mis)
     work = Base.Any[]
+    cmap = IdDict{Any,Any}()
+    for x in codeinfos
+        x isa CodeInstance && (cmap[get_ci_mi(x)] = x)
+    end
     for x in codeinfos
         x isa CodeInstance || continue
         get_ci_mi(x) in entries || continue
@@ -104,7 +133,7 @@ function shadow_reach(@nospecialize(owner), mis::Vector{Any}, codeinfos::Vector{
         push!(reached, r)
         for row in (r::Compiler.CallRecord).rows
             for t in row.targets
-                tr = Compiler.target_record(t, owner, false)
+                tr = shadow_target_record(t, owner, cmap)
                 tr === nothing ? (missing += 1) : (tr in seen || push!(work, tr))
             end
         end

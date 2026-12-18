@@ -334,9 +334,22 @@ function record_code_of(mi::MethodInstance, @nospecialize(owner), facts::Bool)
         ci = ci.next
     end
 end
+# An edge made for a result inference did not cache (`codeinst_as_edge`: a frame whose instance was cached already, a
+# volatile one) holds no code, no record and no bits: it names its instance, whose code is the cache's
+function is_edge_only(ci::CodeInstance)
+    getfield(ci, :analysis_results) === nothing || return false
+    isdefined(ci, :inferred) || return true
+    return getfield(ci, :inferred, :monotonic) === nothing
+end
 # the record a target names: a constant's frame's, a code instance's, an instance's code's
 function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
     t isa CallRecord && return t
+    if t isa CodeInstance
+        r = call_record(t)
+        r === nothing || return r
+        is_edge_only(t) || return nothing
+        t = get_ci_mi(t)
+    end
     if t isa MethodInstance
         t = record_code_of(t, owner, facts)
         t === nothing && return nothing
@@ -346,6 +359,7 @@ function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
 end
 # the bits of the code a target names (`nortsite`, `nodyncall`), or `nothing` where it has no code yet
 function target_effects(@nospecialize(t), @nospecialize(owner), facts::Bool)
+    (t isa CodeInstance && is_edge_only(t)) && (t = get_ci_mi(t))
     t isa MethodInstance && (t = record_code_of(t, owner, facts))
     t isa CodeInstance && return decode_effects(t.ipo_purity_bits)
     return nothing
