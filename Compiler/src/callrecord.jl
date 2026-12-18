@@ -786,15 +786,11 @@ end
 
 # --- the shadow log's switch ------------------------------------------------------------------------------------
 
-# `JULIA_RECORD_SHADOW`, a file the shadow log appends to; off by default (read once a process)
-const RECORD_SHADOW = RefValue{Any}(false)
+# `JULIA_RECORD_SHADOW`, a file the shadow log appends to; off by default. Read where it is asked (a value kept would be
+# kept by the system image, which is built without it)
 function record_shadow_path()
-    p = RECORD_SHADOW[]
-    p === false || return p
     s = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_RECORD_SHADOW")
-    p = s == C_NULL ? nothing : ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), s)
-    RECORD_SHADOW[] = p
-    return p
+    return s == C_NULL ? nothing : ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), s)
 end
 
 # the shadow log's readers (`TrimVerifier.shadow_reader4`, `shadow_reader1`): in the latest world, with Base's IO
@@ -802,6 +798,7 @@ function shadow_reader1!(interp::AbstractInterpreter, result::InferenceResult, @
     interp isa NativeInterpreter || return nothing
     rec = call_record(result)
     rec === nothing && return nothing
+    record_shadow_path() === nothing && return nothing
     Core._call_in_world(typemax(UInt), TrimVerifier.shadow_reader1, rec, ci, result.ipo_effects, in_cycle, interp.mode.kind)
     return nothing
 end

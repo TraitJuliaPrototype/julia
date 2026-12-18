@@ -192,7 +192,7 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         # once all are finished (`finish_cycle`)
         in_cycle || set_g2!(ci, edges)
         # the record in shadow (W-192 FT-A3 step (a)): the code's bits against its record's rows
-        record_shadow_path() === nothing || shadow_reader1!(interp, result, ci, in_cycle)
+        shadow_reader1!(interp, result, ci, in_cycle)
         if is_cached(caller) # CACHE_MODE_GLOBAL
             cache_result!(interp, result, ci)
         end
