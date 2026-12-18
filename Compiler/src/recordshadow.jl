@@ -238,12 +238,12 @@ function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vecto
     shadow_line("reader4-check", id, what, entry, "verifier", length(vk) + length(other), "record", length(rk), "both", both,
                 "verifier-only", vonly + length(other), "record-only", ronly, "by-line", length(vl), length(rl), lboth,
                 "records", length(reached), "rows", nrows, "missing", missing, "inline", nmarked, "both-read", nboth,
-                "typed", ntyped, "args", nargs, "targets", ntargets, "model-bytes", 16 * nrows + 8 * nargs + 4 * ntargets)
+                "typed", ntyped, "args", nargs, "targets", ntargets, "model-bytes", Base.:+(Base.:*(16, nrows), Base.:*(8, nargs), Base.:*(4, ntargets)))
     shadow_total!(Base.string("reader 4, ", what), length(vk) + length(other), length(rk), both, vonly + length(other), ronly)
     shadow_total!(Base.string("reader 4 by line, ", what), length(vl), length(rl), lboth)
     shadow_total!(Base.string("records reached, ", what), length(reached), nrows, missing, nmarked, nboth)
     shadow_total!(Base.string("record size, ", what), length(reached), nrows, ntyped, nargs, ntargets,
-                  16 * nrows + 8 * nargs + 4 * ntargets)
+                  Base.:+(Base.:*(16, nrows), Base.:*(8, nargs), Base.:*(4, ntargets)))
     shadow_flush()
     return nothing
 end
@@ -272,8 +272,20 @@ function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::B
     shadow_total!(Base.string("reader 1, ", mode), 1, ok ? 1 : 0, rt ? 1 : 0, dyn ? 1 : 0)
     ok && return nothing
     cls = in_cycle ? "a recursion cycle" : lookup ? "a lookup's cases" : constframe ? "a constant's frame" : "other"
+    # (the rows, for naming the class: pc, kind, flags, below, callee, targets with and without code)
+    rs = Base.IOBuffer()
+    for row in (rec::Compiler.CallRecord).rows
+        (row.flags & Compiler.CRF_NESTED) == 0 || continue
+        nt = 0; nmi = 0
+        for t in row.targets
+            t isa MethodInstance ? (nmi += 1) : (nt += 1)
+        end
+        Base.print(rs, row.pc, ":", row.kind, "/", row.flags, "/", row.below, "/",
+                   row.callee === nothing ? "-" : shadow_callee_name(row.callee), "/", nt, "+", nmi, " ")
+    end
     shadow_line("reader1", mode, cls, rec.mi, "code nortsite ", !rt, " nodyncall ", !dyn, "; record a site ", rt_d,
-                ", a call left to dispatch ", dyn_d, (rec::Compiler.CallRecord).constframe ? " (a constant's frame)" : "")
+                ", a call left to dispatch ", dyn_d, (rec::Compiler.CallRecord).constframe ? " (a constant's frame)" : "",
+                Base.String(Base.take!(rs)))
     length(_SHADOW_LINES) > 200 && shadow_flush()
     return nothing
 end

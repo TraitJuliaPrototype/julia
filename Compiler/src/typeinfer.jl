@@ -2573,8 +2573,13 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         keep === nothing || merge!(owner.counts, closed_tables().candidate_counts)
         errors, parents = Core._call_in_world(owner.mode.verify_world, TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         # the record in shadow (W-192 FT-A3 step (a)): the verifier's faults against the records the entries reach
-        record_shadow_path() === nothing ||
-            Core._call_in_world(owner.mode.verify_world, TrimVerifier.shadow_reader4, codeinfos, owner, mis, errors, parents)
+        if record_shadow_path() !== nothing
+            try
+                Core._call_in_world(owner.mode.verify_world, TrimVerifier.shadow_reader4, codeinfos, owner, mis, errors, parents)
+            catch err
+                Core.println(Core.stderr, "the record's shadow log (reader 4) failed: ", err)
+            end
+        end
         return errors, parents, members, rounds + 1
     finally
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written

@@ -799,7 +799,14 @@ function shadow_reader1!(interp::AbstractInterpreter, result::InferenceResult, @
     rec = call_record(result)
     rec === nothing && return nothing
     record_shadow_path() === nothing && return nothing
-    Core._call_in_world(typemax(UInt), TrimVerifier.shadow_reader1, rec, ci, result.ipo_effects, in_cycle, interp.mode.kind)
+    # (inference runs in the compiler's world: the shadow's reader, defined with Base, is called in the latest; the shadow
+    # never breaks inference)
+    try
+        f = Core.invokelatest(getglobal, TrimVerifier, :shadow_reader1)
+        Core.invokelatest(f, rec, ci, result.ipo_effects, in_cycle, interp.mode.kind)
+    catch err
+        Core.println(Core.stderr, "the record's shadow log (reader 1) failed: ", err)
+    end
     return nothing
 end
 
