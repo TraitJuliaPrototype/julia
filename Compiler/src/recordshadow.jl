@@ -58,6 +58,10 @@ function shadow_stmt_callee(src::CodeInfo, sptypes::Vector{VarState}, idx::Int)
     if f === Core.throw_methoderror && length(args) >= 2
         f = shadow_try_singleton(src, sptypes, args[2])
     end
+    # (a splat's call is its function's: the build names it, by its own statement or rewritten as a call)
+    if f === Core._apply_iterate && length(args) >= 3
+        f = shadow_try_singleton(src, sptypes, args[3])
+    end
     return f
 end
 shadow_try_singleton(src::CodeInfo, sptypes::Vector{VarState}, @nospecialize(a)) =
@@ -89,6 +93,10 @@ shadow_callee_name(@nospecialize(f)) = f === nothing ? "?" : (f isa Function || 
 # such code (an instance whose code a later round ended and no call inferred again: a lookup inference stopped inferring
 # once its result was `Any`, whose match the build compiles)
 function shadow_target_record(@nospecialize(t), @nospecialize(owner), cmap::IdDict{Any,Any})
+    if t isa Core.MethodMatch
+        t = Compiler.specialize_method(t; preexisting = true)
+        t === nothing && return nothing
+    end
     if t isa CodeInstance
         r = Compiler.call_record(t)
         r === nothing || return r
@@ -145,7 +153,7 @@ shadow_row_class(row) = row.kind === Compiler.CR_NOMETHOD ? :nomethod :
                         (row.flags & Compiler.CRF_RAISES) != 0 ? :raises : :unresolved
 function shadow_row_callee(row)
     f = row.callee
-    if row.kind === Compiler.CR_NOMETHOD && f === Core._apply_iterate && row.argtypes !== nothing
+    if f === Core._apply_iterate && row.argtypes !== nothing
         f = Compiler.splat_callee(row.argtypes::Base.Vector{Any})
     end
     return f
@@ -289,7 +297,8 @@ function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vecto
                             Base.print(out, " row kind ", row.kind, " flags ", row.flags, " targets ")
                             for t in row.targets
                                 Base.print(out, t isa Compiler.CallRecord ? Base.string("const:", t.mi) :
-                                                t isa CodeInstance ? Base.string("ci:", get_ci_mi(t)) : Base.string("mi:", t), "; ")
+                                                t isa CodeInstance ? Base.string("ci:", get_ci_mi(t)) :
+                                t isa Core.MethodMatch ? Base.string("match:", t.spec_types) : Base.string("mi:", t), "; ")
                             end
                         end
                     end

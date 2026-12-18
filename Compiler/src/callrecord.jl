@@ -341,9 +341,13 @@ function is_edge_only(ci::CodeInstance)
     isdefined(ci, :inferred) || return true
     return getfield(ci, :inferred, :monotonic) === nothing
 end
-# the record a target names: a constant's frame's, a code instance's, an instance's code's
+# the record a target names: a constant's frame's, a code instance's, an instance's code's, a match's instance's code's
 function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
     t isa CallRecord && return t
+    if t isa MethodMatch
+        t = specialize_method(t; preexisting = true)
+        t === nothing && return nothing
+    end
     if t isa CodeInstance
         r = call_record(t)
         r === nothing || return r
@@ -359,6 +363,7 @@ function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
 end
 # the bits of the code a target names (`nortsite`, `nodyncall`), or `nothing` where it has no code yet
 function target_effects(@nospecialize(t), @nospecialize(owner), facts::Bool)
+    t isa MethodMatch && (t = specialize_method(t; preexisting = true))
     (t isa CodeInstance && is_edge_only(t)) && (t = get_ci_mi(t))
     t isa MethodInstance && (t = record_code_of(t, owner, facts))
     t isa CodeInstance && return decode_effects(t.ipo_purity_bits)
@@ -414,11 +419,15 @@ function instance_settled(@nospecialize(inst), @nospecialize(owner), facts::Bool
     return bits_settled(e)
 end
 
-# what a call reaches through each match: its code instance where inference has one, else its instance where one exists
+# what a call reaches through each match: its code instance where inference has one, else its instance where one exists,
+# else the match (a lookup whose result became `Any` before inference reached the match: the code the build compiles
+# for it is read where the record is read)
 function match_target(x::MethodMatchInfo, i::Int)
     e = i <= length(x.edges) ? x.edges[i] : nothing
     e isa CodeInstance && return e
-    return specialize_method(x.results[i]::MethodMatch; preexisting = true)
+    m = x.results[i]::MethodMatch
+    mi = specialize_method(m; preexisting = true)
+    return mi === nothing ? m : mi
 end
 
 mutable struct RowTargets
@@ -515,7 +524,8 @@ function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nosp
         end
     elseif info isa InvokeCallInfo
         e = info.edge
-        push_target!(rt, e isa CodeInstance ? e : specialize_method(info.match; preexisting = true), owner, facts)
+        mi = e isa CodeInstance ? e : specialize_method(info.match; preexisting = true)
+        push_target!(rt, mi === nothing ? info.match : mi, owner, facts)
     end
     return rt
 end
