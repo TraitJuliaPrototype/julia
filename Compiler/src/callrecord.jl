@@ -1184,8 +1184,9 @@ its own recursion cycle keeps its reading (rule 11).
 """
 function record_decide_check!(@nospecialize(owner), codeinfos::Vector{Any})
     work = Any[]
-    for x in codeinfos
-        x isa CodeInstance || continue
+    # (every code the check made and that holds, inlined code among it, and what the build compiles)
+    for xs in (owner isa ClosedCheck ? owner.codes : Any[], codeinfos), x in xs
+        (x isa CodeInstance && x.max_world == typemax(UInt)) || continue
         r = call_record(x)
         r === nothing || push!(work, r)
     end
@@ -1369,7 +1370,7 @@ function shadow_reader1!(interp::AbstractInterpreter, result::InferenceResult, @
     # never breaks inference)
     try
         f = Core.invokelatest(getglobal, TrimVerifier, :shadow_reader1)
-        Core.invokelatest(f, rec, ci, result.ipo_effects, in_cycle, interp.mode.kind)
+        Core.invokelatest(f, rec, ci, result.ipo_effects, in_cycle, interp.mode.kind, result.src)
     catch err
         Core.println(Core.stderr, "the record's shadow log (reader 1) failed: ", err)
     end

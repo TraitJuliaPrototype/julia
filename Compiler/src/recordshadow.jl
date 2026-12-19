@@ -376,7 +376,44 @@ end
 Reader 1 in shadow: a recorded code instance's bits (`nortsite`, `nodyncall`) against its rows: a run-time site in it,
 or below a settled call; a call left to dispatch on a path that returns, or below such a settled call.
 """
-function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::Bool, mode::Symbol)
+# (diagnostics) the first call the optimized code keeps on a path that returns, as the optimizer's half of `nodyncall`
+# reads it (a generic call, a dynamic builtin), or "-": where the bit is cleared and this is "-", inference's half cleared it
+function shadow_code_dyncall(@nospecialize(src))
+    src isa CodeInfo || return "?"
+    code = src.code
+    types = src.ssavaluetypes
+    cfg = try Compiler.compute_basic_blocks(code) catch; return "?" end
+    blocks = cfg.blocks
+    n = length(blocks)
+    normal = Base.falses(n)
+    work = Base.Int[]
+    for b in 1:n
+        t = code[Base.last(blocks[b].stmts)]
+        (t isa Core.ReturnNode && isdefined(t, :val)) && (normal[b] = true; push!(work, b))
+    end
+    while !isempty(work)
+        b = Base.pop!(work)
+        for p in blocks[b].preds
+            (p >= 1 && !normal[p]) && (normal[p] = true; push!(work, p))
+        end
+    end
+    for b in 1:n
+        normal[b] || continue
+        for i in blocks[b].stmts
+            st = code[i]
+            isexpr(st, :call) || continue
+            (types isa Base.Vector && types[i] === Union{}) && continue
+            f = try singleton_type(argextype(st.args[1], src, VarState[])) catch; nothing end
+            if f isa Core.Builtin || f isa Core.IntrinsicFunction
+                (f === Core._apply_iterate || f === Core._call_latest || f === Core.invoke_in_world) || continue
+            end
+            return Base.first(Base.replace(Base.string(i, ": ", st), "\n" => " ", "\t" => " "), 160)
+        end
+    end
+    return "-"
+end
+
+function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::Bool, mode::Symbol, @nospecialize(src = nothing))
     lookup = false; constframe = false
     # (the record's answer, with what its recursion cycle shares: rule 11)
     a = Compiler.record_answer(rec::Compiler.CallRecord)
@@ -404,7 +441,7 @@ function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::B
     end
     shadow_line("reader1", mode, cls, rec.mi, "code nortsite ", !rt, " nodyncall ", !dyn, "; record a site ", rt_d,
                 ", a call left to dispatch ", dyn_d, (rec::Compiler.CallRecord).constframe ? " (a constant's frame)" : "",
-                Base.String(Base.take!(rs)))
+                "the code's call: " * (dyn && !dyn_d ? shadow_code_dyncall(src) : "-"), Base.String(Base.take!(rs)))
     length(_SHADOW_LINES) > 200 && shadow_flush()
     return nothing
 end
