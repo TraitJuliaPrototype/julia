@@ -2059,6 +2059,8 @@ function assemble_inline_todo!(ir::IRCode, state::InliningState)
             # Inference determined this couldn't be analyzed. Don't question it.
             continue
         end
+        # a call at a member past the compile queue's bound stays a dynamic call (compiler §10.4)
+        info isa MemberLeftInfo && continue
         if isa(info, DeclaredResultInfo)
             handle_declared_result!(ir, idx, stmt, info)
             continue

@@ -2923,6 +2923,7 @@ static void gc_mark_roots(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
     gc_try_claim_and_push(mq, jl_member_failed_users, NULL);
     gc_try_claim_and_push(mq, jl_member_failures, NULL);
     gc_try_claim_and_push(mq, jl_member_check_tasks, NULL);
+    gc_try_claim_and_push(mq, jl_member_chain, NULL);              // the queue's chain (gf.c)
     gc_try_claim_and_push(mq, jl_check_endings, NULL);              // a member's check instances (gf.c)
     gc_try_claim_and_push(mq, jl_check_ended_hook, NULL);
     gc_try_claim_and_push(mq, jl_member_check_cis_here, NULL);

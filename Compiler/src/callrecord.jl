@@ -340,6 +340,10 @@ function info_kind(@nospecialize(info), @nospecialize(f), meta::CallMeta, facts:
             (k === CR_DYNAMIC || k === CR_NOMETHOD || k === CR_RTSITE) && (worst = k; k === CR_DYNAMIC && break)
         end
         return worst
+    elseif info isa MemberLeftInfo
+        # a call at a member past the compile queue's bound: dispatched when it runs (compiler §10.4)
+        facts && !is_nortsite(meta.effects) && return CR_RTSITE
+        return CR_DYNAMIC
     elseif info isa NoCallInfo
         if f isa Builtin || f isa IntrinsicFunction
             for g in _RECORD_DYNAMIC_BUILTINS
@@ -896,7 +900,7 @@ function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int
             info = meta isa CallMeta ? meta.info : nothing
             # (a value a call made: the call's function, whose result the value is)
             (info isa DeclaredResultInfo || info isa SplitCallInfo) && return (:row, x.id, :operation, f)
-            info isa NoCallInfo && return (:row, x.id, :dispatched, f)
+            (info isa NoCallInfo || info isa MemberLeftInfo) && return (:row, x.id, :dispatched, f)
             return (:row, x.id, :returns, f)
         elseif isexpr(st, :new)
             return (:new, x.id)

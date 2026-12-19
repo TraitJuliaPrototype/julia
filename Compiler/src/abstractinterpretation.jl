@@ -75,15 +75,34 @@ function record_match_memberships!(interp::AbstractInterpreter, sv::AbsIntState,
     return nothing
 end
 
-function member_check_failed(sv::AbsIntState, applicable::Vector{MethodMatchTarget})
-    failed = false
+# A member's check at a call (compiler §10.4): 1 where a member's check failed (the call is left to dispatch, which
+# raises the failure); 2 where a member noted inside a check stands past the compile queue's bound (`MemberLeftInfo`);
+# 0 where every member passed or is queued.
+function member_check_answer(sv::AbsIntState, applicable::Vector{MethodMatchTarget})
+    failed = left = false
     user = member_use_user(sv)
     for target in applicable
         m = target.match
-        failed |= ccall(:jl_member_note_use, Cint, (Any, Any, Any), m.spec_types, m.method, user) != 0
+        a = ccall(:jl_member_note_use, Cint, (Any, Any, Any, Any), m.spec_types, m.method, user, member_more_complex)
+        failed |= a == 1
+        left |= a == 2
     end
-    return failed
+    return failed ? 1 : left ? 2 : 0
 end
+# The compile queue's measure (compiler §10.4): whether the member `t`, noted inside the check of the member `noter`, is
+# more complex than `c`, the member it is compared with on the queue's chain. Inference's measure of a recursion
+# (`type_more_complex`, as `abstract_call_method` compares a call's signature with the frame's), at a member's type:
+# `t` new against the two members, at the tuple depth inference allows. Called by the runtime (`jl_member_note_use`).
+function member_more_complex(@nospecialize(t), @nospecialize(c), @nospecialize(noter))
+    sources = c === noter ? svec(unwrap_unionall(c)) : svec(unwrap_unionall(c), unwrap_unionall(noter))
+    return type_more_complex(t, c, sources, 1, InferenceParams().tuple_complexity_limit_depth, 0)
+end
+# The effects of a call left to dispatch at a member past the queue's bound (`MemberLeftInfo`): the hook may raise
+# there, and what the call answers rests on the member's check, so it is not evaluated at compile time; a dynamic
+# call, and under the facts mode a run-time site
+member_left_effects(interp::AbstractInterpreter, e::Effects) =
+    Effects(e; consistent = ALWAYS_FALSE, nothrow = false, nodyncall = false,
+               nortsite = facts_mode(interp) ? false : e.nortsite)
 # The code that rests on a member's use (compiler §10.4), which a failed check ends with its callers: the CodeInstance
 # of the frame, cached or not, or of the nearest enclosing frame that has one (a frame cached locally, as constant
 # propagation's, has none, nor has the IR interpreter's, which infers a callee's code again at constant arguments: their
@@ -1964,10 +1983,14 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # is noted, and the compile queue asks the hook before the code runs
     # (in every frame: the IR interpreter's too, which can resolve a call at a member that the frame's own inference saw
     # only at an abstract type; a failed answer leaves the call unrefined there)
-    if interp isa NativeInterpreter && member_check_failed(sv, applicable)
+    # A member noted inside a check past the queue's bound is not queued: the call is inferred, typed as inferred, and
+    # left to dispatch (`MemberLeftInfo`), which asks the hook at the member's first use
+    answer = interp isa NativeInterpreter ? member_check_answer(sv, applicable) : 0
+    if answer == 1
         add_remark!(interp, sv, "Call at a member whose check failed: left to dispatch")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
+    member_left = answer == 2
     # Concrete-only functions refuse to commit (and record no backedge) when any
     # applicable match has a non-concrete signature, regardless of scope. This is the
     # generalization of the top-level `!isdispatchtuple` bail below to a per-function opt-in.
@@ -2032,7 +2055,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 local matches = state.matches
                 this_argtypes = isa(matches, MethodMatches) ? argtypes : matches.applicable_argtypes[state.inferidx]
                 this_arginfo = ArgInfo(arginfo.fargs, this_argtypes)
-                const_call_result = abstract_call_method_with_const_args(interp,
+                # (a call left at a member past the queue's bound runs when it runs: no constant's code for it)
+                const_call_result = member_left ? nothing : abstract_call_method_with_const_args(interp,
                     mresult[], state.func, this_arginfo, si, match, sv)
                 const_result = volatile_inf_result
                 if const_call_result !== nothing
@@ -2237,6 +2261,11 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             else
                 rettype = widenconst(rettype)
             end
+        end
+        if member_left
+            retinfo = MemberLeftInfo(retinfo)
+            effects = member_left_effects(interp, effects)
+            exctype = Any
         end
         gfresult[] = CallMeta(rettype, exctype, effects,
                               retinfo, state.slotrefinements)
@@ -4442,11 +4471,14 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     env = tienv[2]::SimpleVector
     # a member's check (compiler §10.4), as at a call: the invoked method at a set notes its member; a failure leaves
     # the call to run time, where `invoke` asks the hook, which raises
-    if interp isa NativeInterpreter &&
-       ccall(:jl_member_note_use, Cint, (Any, Any, Any), ti, method, member_use_user(sv)) != 0
+    answer = interp isa NativeInterpreter ?
+        ccall(:jl_member_note_use, Cint, (Any, Any, Any, Any), ti, method, member_use_user(sv), member_more_complex) : Cint(0)
+    if answer == 1
         add_remark!(interp, sv, "Invoke at a member whose check failed: left to run time")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
+    # (a member past the queue's bound: the invoke is typed as inferred, and left to run time, `MemberLeftInfo`)
+    member_left = answer == 2
     mresult = abstract_call_method(interp, method, ti, env, false, si, sv)::Future
     match = MethodMatch(ti, env, method, argtype <: method.sig)
     # (the builtin specializes at the values' types: the instance inferred runs where they are concrete)
@@ -4470,7 +4502,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         𝕃ₚ = ipo_lattice(interp)
         ⊑, ⋤, ⊔ = partialorder(𝕃ₚ), strictneqpartialorder(𝕃ₚ), join(𝕃ₚ)
         f = singleton_type(ft′)
-        const_call_result = abstract_call_method_with_const_args(interp,
+        const_call_result = member_left ? nothing : abstract_call_method_with_const_args(interp,
             result, f, arginfo′, si, match, sv, invokecall)
         const_result = volatile_inf_result
         if const_call_result !== nothing
@@ -4494,6 +4526,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             effects = Effects(effects; nothrow=false)
             exct = exct ⊔ TypeError
         end
+        member_left && return CallMeta(rt, Any, member_left_effects(interp, effects), MemberLeftInfo(info))
         return CallMeta(rt, exct, effects, info)
     end
 end

@@ -64,6 +64,8 @@ function bootstrap!()
             # then we create caches for inference entries
             typeinf_ext_tt, typeinf_tt, typeinf_edge_tt, return_type_tt,
             check_frame_tt, check_typeinf_tt, check_edge_tt, check_tts...,
+            # the compile queue's measure, which the runtime calls inside inference (compiler §10.4)
+            Tuple{typeof(member_more_complex), Any, Any, Any},
         ]
         # tfuncs can't be inferred from the inference entries above, so here we infer them manually
         for x in T_FFUNC_VAL

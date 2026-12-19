@@ -457,6 +457,7 @@ jl_array_t *jl_member_checks_passed_here(void);
 extern jl_array_t *jl_member_failed_users JL_GLOBALLY_ROOTED;
 extern jl_array_t *jl_member_failures JL_GLOBALLY_ROOTED;
 extern jl_array_t *jl_member_check_tasks JL_GLOBALLY_ROOTED;
+extern jl_genericmemory_t *jl_member_chain JL_GLOBALLY_ROOTED; // the queue's chain (gf.c)
 extern jl_array_t *jl_check_endings JL_GLOBALLY_ROOTED;
 extern jl_value_t *jl_check_ended_hook JL_GLOBALLY_ROOTED;
 extern jl_array_t *jl_member_check_cis_here JL_GLOBALLY_ROOTED;

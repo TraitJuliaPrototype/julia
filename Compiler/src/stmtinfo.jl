@@ -44,6 +44,19 @@ DeclaredResultInfo(@nospecialize(rt)) = DeclaredResultInfo(rt, false, false)
 add_edges_impl(::Vector{Any}, ::DeclaredResultInfo) = nothing
 
 """
+    info::MemberLeftInfo <: CallInfo
+
+A call at a member whose check the compile queue leaves past its bound (compiler §10.4): a member noted inside a
+member's check, more complex than the member it is compared with on the queue's chain. The call is typed as `info`
+infers it, with `info`'s edges, and stays a dynamic call: dispatch asks the member hook at the member's first use, and
+raises its failure there. Not inlined, not invoked, not evaluated at compile time.
+"""
+struct MemberLeftInfo <: CallInfo
+    info::CallInfo
+end
+add_edges_impl(edges::Vector{Any}, info::MemberLeftInfo) = add_edges!(edges, info.info)
+
+"""
     info::CallableCallInfo <: CallInfo
 
 A call of a value known as `Callable{A, S}` (compiler §7.4) whose arguments inference cannot prove to
