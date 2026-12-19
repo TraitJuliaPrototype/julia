@@ -441,7 +441,7 @@ function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::B
     end
     shadow_line("reader1", mode, cls, rec.mi, "code nortsite ", !rt, " nodyncall ", !dyn, "; record a site ", rt_d,
                 ", a call left to dispatch ", dyn_d, (rec::Compiler.CallRecord).constframe ? " (a constant's frame)" : "",
-                "the code's call: " * (dyn && !dyn_d ? shadow_code_dyncall(src) : "-"), Base.String(Base.take!(rs)))
+                Base.string("the code's call: ", dyn && !dyn_d ? shadow_code_dyncall(src) : "-"), Base.String(Base.take!(rs)))
     length(_SHADOW_LINES) > 200 && shadow_flush()
     return nothing
 end
