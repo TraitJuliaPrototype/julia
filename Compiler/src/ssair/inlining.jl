@@ -1620,6 +1620,42 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
     return cases, handled_all_cases, fully_covered, joint_effects
 end
 
+# The rule above on a lookup that does not cover its call, as inference and the record of each inferred call read it
+# before the optimizer (compiler §2.7; the record's rule 5): where every match of every split is a case, the cases are
+# tested by `isa` and the rest is Julia's `MethodError` (`Core.throw_methoderror`, `ir_inline_unionsplit!`'s
+# `!fully_covered`), so nothing is left to dispatch; a split with no match is part of that rest. Where a match is no
+# case (`handled_all_cases` false), the rest is the dynamic call. A match is a case where its static parameters are known
+# (`validate_sparams`), its signature lies within its method's, its method takes the call's arguments, and its signature
+# is one a split tests: a `DataType` of the call's length without a vararg tail (`analyze_method!` for a match that does
+# not cover, `handle_cases!` for each case of a split). A lookup flagged ambiguous has no case. The rest's edge is
+# inference's, at the signature the lookup does not cover (`_add_edges_impl`): a method defined later that meets it ends
+# the code.
+function lookup_match_case(m::MethodMatch, n::Int)
+    validate_sparams(m.sparams) || return false
+    m.spec_types <: m.method.sig || return false
+    method = m.method
+    na = Int(method.nargs)
+    (na == n || (na > 0 && method.isva)) || return false
+    st = m.spec_types
+    return st isa DataType && length(st.parameters) == n && !isvarargtype(st.parameters[end])
+end
+function lookup_cases_settle(info::MethodMatchInfo)
+    info.results.ambig && return false
+    at = info.atype
+    at isa DataType || return false
+    n = length(at.parameters)
+    for m in info.results.matches
+        lookup_match_case(m::MethodMatch, n) || return false
+    end
+    return true
+end
+function lookup_cases_settle(info::UnionSplitInfo)
+    for x in info.split
+        lookup_cases_settle(x) || return false
+    end
+    return true
+end
+
 function handle_call!(todo::Vector{Pair{Int,Any}},
     ir::IRCode, idx::Int, stmt::Expr, @nospecialize(info::CallInfo), flag::UInt32, sig::Signature,
     state::InliningState)

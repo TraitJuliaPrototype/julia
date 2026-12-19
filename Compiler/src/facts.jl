@@ -414,8 +414,10 @@ end
 # A call that stays a dynamic call in the optimized code, on a path that returns (compiler §2.7): it is left to
 # dispatch when it runs, whatever inference resolved (a covering match at a signature that is no dispatch tuple runs
 # its specialization at the values' types, as Julia's optimizer decides). The effect `nodyncall` says so to the code's
-# callers, of either policy, as it does for a match that does not cover the call. An operation's call on a value known
-# only by its trait is no such call (traits §7.9), and a call on a path that only raises is not counted.
+# callers, of either policy, as inference does for a lookup that does not cover the call where a match is no case the
+# inliner tests (`lookup_cases_settle`). An operation's call on a value known only by its trait is no such call (traits
+# §7.9), and a call on a path that only raises is not counted: the rest of a split that raises `MethodError`
+# (`Core.throw_methoderror`, a builtin, its block ending unreachable) is none.
 const _DYNCALL_BUILTINS = (Core._apply_iterate, Core.invoke, Core._call_latest, Core.invoke_in_world)
 function note_dynamic_calls!(ir::IRCode, result::InferenceResult)
     is_nodyncall(result.ipo_effects) || return nothing

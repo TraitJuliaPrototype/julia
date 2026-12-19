@@ -263,29 +263,36 @@ end
 row_constant(meta::CallMeta) = (rt = meta.rt; rt isa Const && is_inlineable_constant(rt.val) &&
                                 is_effect_free(meta.effects) && is_nothrow(meta.effects))
 
-# rules 4 to 7: a lookup's cases
+# rules 4 to 7: a lookup's cases (`compute_inlining_cases`)
 function lookup_kind(info::MethodMatchInfo)
     r = info.results
     isempty(r.matches) && return CR_NOMETHOD
     # (rule 6) a lookup flagged ambiguous is left to dispatch: the inliner has no case for it
     r.ambig && return CR_DYNAMIC
-    # (rule 5) a lookup that does not cover the call is left to dispatch for the rest
-    info.fullmatch || return CR_DYNAMIC
     # (rule 7) a match whose static parameters are unknown: left to dispatch
     for m in r.matches
         has_typevar_param((m::MethodMatch).sparams) && return CR_DYNAMIC
     end
-    return CR_FACT
+    # (rule 4) a lookup that covers the call: its matches are the cases
+    info.fullmatch && return CR_FACT
+    # (rule 5) a lookup that does not cover the call: settled for its cases where every match is one, the rest only
+    # raising `MethodError`; else left to dispatch for the rest (`lookup_cases_settle`, with the inference of `nodyncall`)
+    return lookup_cases_settle(info) ? CR_FACT : CR_DYNAMIC
 end
 function lookup_kind(info::UnionSplitInfo)
     nomethod = 0
+    covered = true
     for x in info.split
         k = lookup_kind(x)
         k === CR_DYNAMIC && return CR_DYNAMIC
         k === CR_NOMETHOD && (nomethod += 1)
+        x.fullmatch || (covered = false)
     end
-    nomethod == 0 && return CR_FACT
-    return nomethod == length(info.split) ? CR_NOMETHOD : CR_DYNAMIC
+    (nomethod > 0 && nomethod == length(info.split)) && return CR_NOMETHOD
+    covered && return CR_FACT
+    # (rule 5) a split that does not cover its part, or that no method takes (Base's `memoryref` at a union of a
+    # `MemoryRef` and a `Vector`): the rest only raises where every match of every split is a case
+    return lookup_cases_settle(info) ? CR_FACT : CR_DYNAMIC
 end
 
 const _RECORD_DYNAMIC_BUILTINS = (Core._apply_iterate, Core._call_latest, Core.invoke_in_world, Core.invoke)
