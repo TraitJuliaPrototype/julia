@@ -8993,6 +8993,28 @@ static void member_failure_put(jl_value_t *T, jl_value_t *X, jl_value_t *exc)
     jl_array_ptr_1d_push(l, X);
     jl_array_ptr_1d_push(l, exc);
 }
+// The failed checks kept now (compiler §10.4, §7.6): a vector of (member type, set, exception) triples whose answer is
+// a failure. A closed build's verifier names them where its output's code leaves a call to dispatch at such a member.
+JL_DLLEXPORT jl_value_t *jl_member_failed_checks(void)
+{
+    jl_array_t *r = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&r);
+    JL_LOCK(&jl_member_state_lock);
+    jl_array_t *l = jl_member_failures;
+    for (size_t i = 0; l != NULL && i + 2 < jl_array_nrows(l); i += 3) {
+        jl_value_t *T = jl_array_ptr_ref(l, i), *X = jl_array_ptr_ref(l, i + 1);
+        JL_GC_PROMISE_ROOTED(T); // held by jl_member_failures, which is rooted and changes only under the lock
+        JL_GC_PROMISE_ROOTED(X);
+        if (member_state_get(T, X) != jl_false)
+            continue;
+        jl_array_ptr_1d_push(r, T);
+        jl_array_ptr_1d_push(r, X);
+        jl_array_ptr_1d_push(r, jl_array_ptr_ref(l, i + 2));
+    }
+    JL_UNLOCK(&jl_member_state_lock);
+    JL_GC_POP();
+    return (jl_value_t*)r;
+}
 static jl_value_t *member_failure_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOINT
 {
     jl_array_t *l = jl_member_failures;

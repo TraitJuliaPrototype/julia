@@ -36,6 +36,27 @@ struct CallMissing <: Exception
     desc::String
 end
 
+# A call left to dispatch at a member whose check failed (compiler §7.6, §10.4): a closed build refuses the call, and
+# names the member, its set and its check's failure with it (traits §16: a member's fault is refused or reported)
+function verify_failed_member_note(@nospecialize(stmt), codeinfo::CodeInfo, sptypes::Vector{VarState})
+    fails = ccall(:jl_member_failed_checks, Any, ())::Vector{Any}
+    isempty(fails) && return ""
+    for a in (stmt::Expr).args
+        t = widenconst(argextype(a, codeinfo, sptypes))
+        for i in 1:3:length(fails)
+            t === fails[i] || continue
+            msg = try
+                Base.sprint(Base.showerror, fails[i+2])
+            catch
+                Base.string(typeof(fails[i+2]))
+            end
+            msg = Base.first(Base.replace(msg, '\n' => ' '), 400)
+            return Base.string(": the member ", fails[i], " of ", fails[i+1], " failed its check (", msg, ")")
+        end
+    end
+    return ""
+end
+
 # A closed build's branch at a member by use whose method's result the build cannot show within the operation's declared
 # result (`Core._declared_wider`, compiler §7.6): asserted where it returns, never refused, and named by every build, so
 # that a binary that may raise where its session returns a value says so when it is built
@@ -928,7 +949,7 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 flags = codeinfo.ssaflags
                 (i <= length(flags) && has_flag(flags[i], IR_FLAG_OPEN_SET) &&
                  interp.mode.owner isa ClosedCheck && interp.mode.methods_final === :own) && continue
-                error = "unresolved call"
+                error = "unresolved call" * verify_failed_member_note(stmt, codeinfo, sptypes)
             end
             extyp = argextype(SSAValue(i), codeinfo, sptypes)
             if extyp === Union{}
