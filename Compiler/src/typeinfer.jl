@@ -1632,34 +1632,88 @@ struct CompilationQueue
     tocompile::Vector{QueueItems}
     inspected::IdSet{QueueItems}
     interp::Union{AbstractInterpreter,Nothing}
-    # per method, the depths of the signatures of the instances queued because an invoke names them and not
-    # their code (`collectinvokes!`)
-    named::IdDict{Any,Vector{Int}}
+    # per instance the queue reaches, the instance whose code reached it first (by its code instance, or by an
+    # invoke that names it), `nothing` at a root: the chain an instance an invoke names is bounded by
+    # (`collectinvokes!`)
+    reached_by::IdDict{MethodInstance,Any}
+    # each instance an invoke named, with the instance whose code named it, the instance of its method it was
+    # compared with, and whether it was followed (`JULIA_NAMED_INSTANCES_REPORT`)
+    named::IdDict{MethodInstance,Any}
 
     CompilationQueue(;
         interp::Union{AbstractInterpreter,Nothing}
-    ) = new(QueueItems[], IdSet{QueueItems}(), interp, IdDict{Any,Vector{Int}}())
+    ) = new(QueueItems[], IdSet{QueueItems}(), interp, IdDict{MethodInstance,Any}(), IdDict{MethodInstance,Any}())
 
     CompilationQueue(queue::CompilationQueue;
         interp::Union{AbstractInterpreter,Nothing}
-    ) = new(empty!(queue.tocompile), empty!(queue.inspected), interp, empty!(queue.named))
+    ) = new(empty!(queue.tocompile), empty!(queue.inspected), interp, empty!(queue.reached_by), empty!(queue.named))
 end
-# An invoke that names its instance is followed for instances of one method at no more than this many
-# depths of their signatures: a call that inference limited (a recursion over growing types) names a new,
-# deeper instance at each step, while the branches of a split (one instance per member) are of one depth
-const MAX_NAMED_INSTANCES = 4
-# the nesting depth of a signature's types
-function signature_depth(@nospecialize(t), d::Int = 0)
-    d > 32 && return d
-    t isa Union && return max(signature_depth(t.a, d), signature_depth(t.b, d))
-    t isa UnionAll && return signature_depth(t.body, d)
-    isvarargtype(t) && return signature_depth(unwrapva(t), d)
-    t isa DataType || return d
-    m = d
-    for p in t.parameters
-        m = max(m, signature_depth(p, d + 1))
+
+queue_item_mi(@nospecialize item) = item isa CodeInstance ? get_ci_mi(item) : item isa MethodInstance ? item : nothing
+
+# `item` reached from the code of `from` (an instance, or `nothing` at a root): kept where the queue had not reached it
+function note_reached!(queue::CompilationQueue, @nospecialize(item), @nospecialize(from))
+    mi = queue_item_mi(item)
+    mi === nothing && return nothing
+    (mi === from || haskey(queue.reached_by, mi) || isinspected(queue, item)) && return nothing
+    queue.reached_by[mi] = from
+    return nothing
+end
+
+# An invoke that names its instance and not its code is followed as inference follows a recursion (compiler §7.6,
+# `abstract_call_method`): the queue keeps, per instance, the instance whose code reached it first, a chain as
+# inference's stack is one. Where the edge from the namer's method to the named instance's method stands on that chain
+# already (an instance of the named method, reached from code of the namer's method), the named instance is followed
+# only where its signature is no more complex than the signature inference compares a recursion's call with: the
+# namer's, in a direct recursion, else that instance's (`type_more_complex`, with inference's sources). A recursion
+# over growing types (a tuple's length, a type's nesting, a union, an integer parameter, directly or through other
+# methods) names at each step an instance more complex than that, so the queue ends a step after inference limited
+# it; the branches of a split, each named by one caller, repeat no edge. Returns the instance compared with, and
+# whether the named instance is followed.
+function follow_named_instance(queue::CompilationQueue, m::MethodInstance, namer::MethodInstance)
+    method = m.def
+    method isa Method || return (nothing, true)
+    a = namer
+    steps = length(queue.reached_by) + 1   # (the chain is a tree's path: no instance stands on it twice)
+    while a isa MethodInstance && steps > 0
+        p = get(queue.reached_by, a, nothing)
+        if a.def === method && p isa MethodInstance && p.def === namer.def
+            interp = queue.interp
+            depth = interp === nothing ? InferenceParams().tuple_complexity_limit_depth :
+                                         InferenceParams(interp).tuple_complexity_limit_depth
+            spec_len = length((unwrap_unionall(method.sig)::DataType).parameters) + 1
+            if namer.def === method
+                # (a direct recursion: compared with the caller, as inference compares with the frame that calls)
+                comparison = namer.specTypes
+                spec_len = max(spec_len, length((unwrap_unionall(comparison)::DataType).parameters))
+            else
+                comparison = a.specTypes
+            end
+            source = svec(unwrap_unionall(comparison), unwrap_unionall(namer.specTypes))
+            source[1] === source[2] && (source = svec(source[1]))
+            return (a, !type_more_complex(m.specTypes, comparison, source, 1, depth, spec_len))
+        end
+        a = p
+        steps -= 1
     end
-    return m
+    return (nothing, true)
+end
+
+function report_named_instances(queue::CompilationQueue)
+    isempty(queue.named) && return nothing
+    ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_NAMED_INSTANCES_REPORT") == C_NULL && return nothing
+    followed = 0
+    for (_, r) in queue.named
+        (r::SimpleVector)[4]::Bool && (followed += 1)
+    end
+    Core.println(Core.stderr, "named instances: ", length(queue.named), ", followed ", followed, ", left unresolved ",
+                 length(queue.named) - followed)
+    for (_, r) in queue.named
+        r = r::SimpleVector
+        r[4]::Bool && continue
+        Core.println(Core.stderr, "  left: ", r[1], "\n    named by ", r[2], "\n    more complex than ", r[3])
+    end
+    return nothing
 end
 
 Base.push!(queue::CompilationQueue, item) = push!(queue.tocompile, item)
@@ -1697,7 +1751,8 @@ is_threads_call_def(@nospecialize def) = def isa Method && is_base_threads_metho
 function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vector{VarState};
                          invokelatest_queue::Union{CompilationQueue,Nothing} = nothing,
                          external_linkage::Bool = false,
-                         instances::Bool = false)
+                         instances::Bool = false,
+                         from::Union{MethodInstance,Nothing} = nothing)
     src = ci.code
     for i = 1:length(src)
         stmt = src[i]
@@ -1713,19 +1768,29 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             if edge isa CodeInstance &&
                     (isexpr(stmt, :invoke_modify) ||
                      !(external_linkage && ci_from_image(edge) && ci_has_invoke(edge)))
+                from === nothing || note_reached!(workqueue, edge, from)
                 push!(workqueue, edge)
             elseif instances && edge isa MethodInstance
                 # (a build's queue only: the JIT's queue holds code instances) an invoke that names
                 # its instance and not its code: a body inlined from an image's cache, where code
                 # instances are stored as their method instances. The instance is compiled as any
                 # other target. A call that inference limited names its instance too, a new one at
-                # each step of a recursion over growing types: a method's instances are followed
-                # up to a bound, and past it the invoke stays unresolved
-                if !isinspected(workqueue, edge)
-                    depths = get!(() -> Int[], workqueue.named, edge.def)
-                    d = signature_depth(edge.specTypes)
-                    if d in depths || length(depths) < MAX_NAMED_INSTANCES
-                        d in depths || push!(depths, d)
+                # each step of a recursion over growing types: such an instance is followed where it
+                # is no more complex than the instance of its method that reached it, and past that
+                # the invoke stays unresolved (`follow_named_instance`)
+                if isinspected(workqueue, edge)
+                elseif haskey(workqueue.reached_by, edge)
+                    # (reached already: a root, a named instance followed, or its code instance)
+                    push!(workqueue, edge)
+                else
+                    if from === nothing
+                        follow = true; compared = nothing
+                    else
+                        compared, follow = follow_named_instance(workqueue, edge, from)
+                    end
+                    workqueue.named[edge] = svec(edge, from, compared, follow)
+                    if follow
+                        note_reached!(workqueue, edge, from)
                         push!(workqueue, edge)
                     end
                 end
@@ -1875,6 +1940,11 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
 )
     interp = workqueue.interp
     world = get_inference_world(interp)
+    # the queue's roots: no instance's code reached them (the chain `follow_named_instance` reads ends there)
+    for item in workqueue.tocompile
+        mi = queue_item_mi(item)
+        mi === nothing || haskey(workqueue.reached_by, mi) || (workqueue.reached_by[mi] = nothing)
+    end
     while !isempty(workqueue)
         item = pop!(workqueue)
         # each item in this list is either a MethodInstance indicating something
@@ -1941,11 +2011,12 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             markinspected!(workqueue, callee)
             if src isa CodeInfo
                 sptypes = sptypes_from_meth_instance(mi)
-                collectinvokes!(workqueue, src, sptypes; invokelatest_queue, external_linkage, instances = true)
+                collectinvokes!(workqueue, src, sptypes; invokelatest_queue, external_linkage, instances = true, from = mi)
                 # an image holds the code a facts run-time site reaches whatever the values (compiler §9)
                 if invokelatest_queue !== nothing && callee.owner === nothing && ci_policy_facts(callee)
                     for target in rtsite_targets(interp, src, sptypes)
                         isinspected(workqueue, target) && continue
+                        note_reached!(workqueue, target, mi)
                         markinspected!(workqueue, target)
                         target.def.primary_world <= world || continue
                         tci = typeinf_ext(interp_for_policy(interp, mi_policy_facts(target)), target, SOURCE_MODE_GET_SOURCE)
@@ -1967,6 +2038,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             end
         else @assert false "unexpected item in queue" end
     end
+    report_named_instances(workqueue)
     return codeinfos
 end
 
