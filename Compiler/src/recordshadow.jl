@@ -149,6 +149,13 @@ function shadow_reach(@nospecialize(owner), mis::Vector{Any}, codeinfos::Vector{
     return reached, missing
 end
 
+# (open issue 287) a branch the build refuses as disjoint from an operation's declared result: `Core._declared_disjoint`
+function shadow_is_disjoint(site)
+    site isa CallMissing || return false
+    st = site.codeinfo.code[site.stmtidx]
+    return isexpr(st, :invoke) && verify_is_declared_disjoint(st.args[1])
+end
+
 shadow_row_class(row) = row.kind === Compiler.CR_NOMETHOD ? :nomethod :
                         (row.flags & Compiler.CRF_RAISES) != 0 ? :raises : :unresolved
 function shadow_row_callee(row)
@@ -224,6 +231,14 @@ function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vecto
             (row.flags & Compiler.CRF_INLINE) != 0 && (nmarked += 1)
             (row.flags & Compiler.CRF_BOTH) != 0 && (nboth += 1)
             (row.flags & Compiler.CRF_NESTED) == 0 || continue
+            # (open issue 287) a split's branch the build asserts, or refuses as disjoint from the declared result
+            for (fl, g, c) in ((Compiler.CRF_ASSERTED, Core._declared_wider, :asserted),
+                               (Compiler.CRF_DISJOINT, Core._declared_disjoint, :disjoint))
+                (row.flags & fl) != 0 || continue
+                rk[(r.mi, Base.Int(row.pc), g, c)] = (r, row)
+                fl2 = shadow_written_line(r.mi, Base.Int(row.pc), row.line)
+                rl[(fl2[1], fl2[2], c)] = (r, row)
+            end
             Compiler.cr_settled(row.kind) && continue
             cls = shadow_row_class(row)
             f = shadow_row_callee(row)
@@ -246,7 +261,8 @@ function shadow_reader4(codeinfos::Vector{Any}, @nospecialize(owner), mis::Vecto
             push!(other, e)
             continue
         end
-        cls = e isa DeclaredWider ? :asserted : e isa NoMethod ? :nomethod : warn ? :raises : :unresolved
+        cls = e isa DeclaredWider ? :asserted : e isa NoMethod ? :nomethod :
+              shadow_is_disjoint(site) ? :disjoint : warn ? :raises : :unresolved
         frames = shadow_written_frames(site.codeinfo.debuginfo, site.stmtidx)
         fmi = nothing; fpc = 0
         for (def, pc) in frames
@@ -361,17 +377,12 @@ Reader 1 in shadow: a recorded code instance's bits (`nortsite`, `nodyncall`) ag
 or below a settled call; a call left to dispatch on a path that returns, or below such a settled call.
 """
 function shadow_reader1(rec, @nospecialize(ci), e::Compiler.Effects, in_cycle::Bool, mode::Symbol)
-    rt_d = false; dyn_d = false; lookup = false; constframe = false
+    lookup = false; constframe = false
+    # (the record's answer, with what its recursion cycle shares: rule 11)
+    a = Compiler.record_answer(rec::Compiler.CallRecord)
+    rt_d = (a & Compiler.CRB_RTSITE) != 0; dyn_d = (a & Compiler.CRB_DYNCALL) != 0
     for row in (rec::Compiler.CallRecord).rows
         (row.flags & Compiler.CRF_NESTED) == 0 || continue
-        k = row.kind
-        returns = (row.flags & Compiler.CRF_RETURNS) != 0 && (row.flags & Compiler.CRF_RAISES) == 0
-        k === Compiler.CR_RTSITE && (rt_d = true)
-        (returns && (k === Compiler.CR_RTSITE || k === Compiler.CR_DYNAMIC)) && (dyn_d = true)
-        if Compiler.cr_settled(k) && k !== Compiler.CR_BUILTIN && k !== Compiler.CR_CONSTANT
-            (row.below & Compiler.CRB_RTSITE) != 0 && (rt_d = true)
-            (returns && (row.below & Compiler.CRB_DYNCALL) != 0) && (dyn_d = true)
-        end
         (row.flags & (Compiler.CRF_AMBIGUOUS | Compiler.CRF_SPARAMS)) != 0 && (lookup = true)
         (row.flags & (Compiler.CRF_INLINE | Compiler.CRF_BOTH)) != 0 && (constframe = true)
     end

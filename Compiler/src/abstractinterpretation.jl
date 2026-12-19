@@ -578,11 +578,19 @@ function declared_keywords_within(@nospecialize(nt), @nospecialize(kw), @nospeci
     return true
 end
 
-# Whether the frame reads declared signatures (compiler §6.8): a frame whose method is in fully typed mode, in a
-# session. A closed build reads none: it branches over the members at such a call and asserts nothing (§7.6). Plain
-# code, and code compiled by facts outside the modes, read none, so their inference is Julia's.
+# Whether the frame reads declared signatures (compiler §6.8): the interpreter's mode says (`CompileMode.declarations`):
+# a frame whose method is in fully typed mode, in a session and in `return_type`'s answers; every frame in a package's
+# check, which stops at a declaration; none in a program's check or build, which branches over the members at such a
+# call and asserts nothing (§7.6). Plain code, and code compiled by facts outside the modes, read none, so their
+# inference is Julia's. (An interpreter of another kind has no mode: it reads the process's option.)
 reads_declarations(interp::AbstractInterpreter, sv::AbsIntState) =
     closed_build(interp) ? closed_package_check(interp) : frame_in_fully_typed_mode(sv)
+function reads_declarations(interp::NativeInterpreter, sv::AbsIntState)
+    d = interp.mode.declarations
+    d === :every && return true
+    d === :fully_typed && return frame_in_fully_typed_mode(sv)
+    return false
+end
 function frame_in_fully_typed_mode(sv::AbsIntState)
     def = frame_instance(sv).def
     return def isa Method && method_fully_typed(def) != 0
@@ -697,6 +705,7 @@ closed_package(interp::NativeInterpreter) = interp.mode.methods_final === :own
 # within the split's bound, a call compiled at its own argument types, `@nospecializeinfer`, an invoke's policy, the
 # call in the latest world) read `closed_build(interp)`: no package changes them.
 closed_program(interp::AbstractInterpreter) = closed_build(interp) && !closed_package(interp)
+closed_program(interp::NativeInterpreter) = interp.mode.members_final
 # `Compiled{<:X}` where the call is the wrapper's constructor at a value known only by its trait `X`; else nothing
 function closed_wrapper_of(@nospecialize(func), argtypes::Vector{Any})
     (func === Core.Compiled && length(argtypes) == 2) || return nothing

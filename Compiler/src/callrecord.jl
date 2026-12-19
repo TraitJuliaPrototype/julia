@@ -40,6 +40,11 @@ const CRF_COVERING = 0x0100  # a generic function's lookup that covers the call,
 const CRF_OPEN = 0x0200      # an argument holds an open value (a set's value, a stand-in), in a package's check
 const CRF_AMBIGUOUS = 0x0400 # (rule 6) a lookup flagged ambiguous
 const CRF_SPARAMS = 0x0800   # (rule 7) a match whose static parameters are unknown
+const CRF_CYCLE = 0x1000     # (rule 11) a call into a member of its frame's own recursion cycle: read at its instance, its
+                             # `below` the answer the cycle shares (`record_share_cycle!`)
+const CRF_ASSERTED = 0x2000  # (open issue 287) an operation's split in a closed build with a branch whose member's method
+                             # result the build cannot show within the declared result: asserted (`Core._declared_wider`)
+const CRF_DISJOINT = 0x4000  # (open issue 287) ... with a branch whose result is disjoint from it (`Core._declared_disjoint`)
 
 # What lies below a row (`below`): the bits of the code it invokes (`nortsite`, `nodyncall`, compiler §1.3, §2.7)
 const CRB_RTSITE = 0x01
@@ -83,7 +88,12 @@ mutable struct CallRecord
     # each value the code returns whose type is not concrete, `(pc, type, origin)`: its reaching definition in the code
     # as written, as an argument's (a caller's root cause through the call's result, traits §14); `nothing` where none
     const result::Union{Nothing,Vector{Any}}
+    # (rule 11) what its recursion cycle shares (`CRB_RTSITE`, `CRB_DYNCALL`): every member's answer, written where the
+    # cycle is finished (`record_share_cycle!`); none outside a cycle
+    cycle::UInt8
 end
+CallRecord(mi::MethodInstance, @nospecialize(owner), facts::Bool, constframe::Bool, rows::Vector{CallRow},
+           result::Union{Nothing,Vector{Any}}) = CallRecord(mi, owner, facts, constframe, rows, result, 0x00)
 
 """
 A constant's frame inference made without a record (in a session, a callee in no fully typed mode: Base's `ntuple(f, 3)`),
@@ -611,10 +621,34 @@ mutable struct RowTargets
     frames::Union{Nothing,Vector{Any}}
     flags::UInt16
     below::UInt8
+    # (rule 11) the instances of the frame's own recursion cycle, whose code is not finished while its records are written
+    cycle::Union{Nothing,IdSet{Any}}
+end
+RowTargets() = RowTargets(Any[], nothing, UInt16(0), 0x00, nothing)
+RowTargets(cycle::Union{Nothing,IdSet{Any}}) = RowTargets(Any[], nothing, UInt16(0), 0x00, cycle)
+# the instance a target names
+function target_instance(@nospecialize(t))
+    t isa CodeInstance && return get_ci_mi(t)
+    t isa MethodInstance && return t
+    t isa MethodMatch && return specialize_method(t; preexisting = true)
+    return nothing
+end
+# (rule 11) whether a target is a member of the frame's own recursion cycle
+function in_own_cycle(rt::RowTargets, @nospecialize(t))
+    c = rt.cycle
+    c === nothing && return false
+    mi = target_instance(t)
+    return mi !== nothing && mi in c
 end
 function push_target!(rt::RowTargets, @nospecialize(t), @nospecialize(owner), facts::Bool, @nospecialize(e = nothing))
     t === nothing && return nothing
     push!(rt.targets, t)
+    # (rule 11) a member of the frame's own cycle has no finished code yet: its part of `below` is the answer the cycle
+    # shares, written where the cycle is finished, whatever member was finished first
+    if e === nothing && in_own_cycle(rt, t)
+        rt.flags |= CRF_CYCLE
+        return nothing
+    end
     if e === nothing
         t isa CallRecord && return nothing
         e = target_effects(t, owner, facts)
@@ -665,7 +699,8 @@ function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nosp
                 crec = cfr === nothing ? nothing : call_record(cfr)
                 limited = crec === nothing && cfr !== nothing && interp isa AbstractInterpreter &&
                           records_calls(interp, cfr.linfo)
-                if cfr !== nothing && inst !== nothing && record_inlinable(m) && !limited
+                # (a member of the frame's own recursion cycle cannot be inlined there: read at its instance, §2.3)
+                if cfr !== nothing && inst !== nothing && record_inlinable(m) && !limited && !in_own_cycle(rt, inst)
                     is = instance_settled(sb, inst, owner, facts)
                     fs = frame_settled(sb, cfr)
                     # the frame as the row's target: its record, else (a frame inferred without one: in a session, a
@@ -965,6 +1000,8 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
     mask = returning_mask(sv)
     rows = CallRow[]
     sb = SettledBelow(owner)
+    cyc = record_cycle_members(sv)
+    closed = closed_build(interp)
     for pc = 1:length(pending)
         s = pending[pc]
         s === nothing && continue
@@ -999,7 +1036,10 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
             lk = c.lookup
             open = record_open_call(interp, c.argtypes) || (lk !== nothing && record_open_call(interp, lk::Vector{Any}))
             open && (flags |= CRF_OPEN)
-            rt = RowTargets(Any[], nothing, UInt16(0), 0x00)
+            # (open issue 287) a branch's result the build asserts, or refuses as disjoint from the declared result
+            (closed && info isa SplitCallInfo && !(c.known && f isa Builtin) && !callable_split(c)) &&
+                (flags |= split_result_flags(info, owner, facts))
+            rt = RowTargets(cyc)
             if k == 1
                 # (§2.2) a splat left to dispatch, a call evaluated to a constant: the build compiles nothing through it
                 if kind !== CR_CONSTANT
@@ -1009,7 +1049,7 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
                 flags |= CRF_NESTED
             end
             flags |= rt.flags
-            keep = !cr_settled(kind) || meta.rt === Union{} || !c.known || open
+            keep = !cr_settled(kind) || meta.rt === Union{} || !c.known || open || flags & (CRF_ASSERTED | CRF_DISJOINT) != 0
             origin = nothing
             if k == 1 && !cr_settled(kind) && isexpr(st, :call)
                 origin = Any[]
@@ -1028,6 +1068,121 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
     stack_analysis_result!(sv.result, rec)
     return nothing
 end
+
+"""
+    record_answer(rec::CallRecord) -> UInt8
+
+What a record says lies in its code and in the code its calls invoke (`CRB_RTSITE`, `CRB_DYNCALL`; compiler §2.7, the
+bits `nortsite` and `nodyncall`): a run-time site, in it or below a settled call; a call left to dispatch on a path that
+returns, in it or below such a settled call; and what its recursion cycle shares (rule 11).
+"""
+function record_answer(rec::CallRecord)
+    a = rec.cycle
+    for row in rec.rows
+        row.flags & CRF_NESTED == 0 || continue
+        k = row.kind
+        returns = row.flags & CRF_RETURNS != 0 && row.flags & CRF_RAISES == 0
+        k === CR_RTSITE && (a |= CRB_RTSITE)
+        (returns && (k === CR_RTSITE || k === CR_DYNAMIC)) && (a |= CRB_DYNCALL)
+        if cr_settled(k) && k !== CR_BUILTIN && k !== CR_CONSTANT
+            a |= row.below & CRB_RTSITE
+            returns && (a |= row.below & CRB_DYNCALL)
+        end
+    end
+    return a
+end
+
+"""
+    record_share_cycle!(frames, cycleid)
+
+Rule 11 (compiler §2.7, §3.4): a recursion cycle's members share their faults. Where the cycle is finished, every
+member's answer is the cycle's: each member's own (its record's, or, for a member inferred without one, its code's bits
+after the optimizer's passes), joined. Each member's record keeps it (`cycle`), and each of its calls into the cycle has it
+below (`CRF_CYCLE`): so the answer is the same whatever member was inferred or finished first.
+"""
+function record_share_cycle!(frames::Vector{AbsIntState}, cycleid::Int)
+    shared = 0x00
+    anyrec = false
+    for i = cycleid:length(frames)
+        res = (frames[i]::InferenceState).result
+        rec = call_record(res)
+        if rec === nothing
+            e = res.ipo_effects
+            is_nortsite(e) || (shared |= CRB_RTSITE)
+            is_nodyncall(e) || (shared |= CRB_DYNCALL)
+        else
+            anyrec = true
+            shared |= record_answer(rec)
+        end
+    end
+    anyrec || return nothing
+    for i = cycleid:length(frames)
+        rec = call_record((frames[i]::InferenceState).result)
+        rec === nothing && continue
+        rec.cycle = shared
+        rows = rec.rows
+        for j = 1:length(rows)
+            row = rows[j]
+            row.flags & CRF_CYCLE == 0 && continue
+            rows[j] = CallRow(row.pc, row.kind, row.below | shared, row.flags, row.line, row.targets, row.callee,
+                              row.argtypes, row.origin, row.frames, row.lookup)
+        end
+    end
+    return nothing
+end
+
+# (rule 11) the instances of the frame's own recursion cycle, itself among them: the frames from the cycle's top to the
+# end of the call stack, which are finished together (`finish_cycle`)
+function record_cycle_members(sv::InferenceState)
+    s = IdSet{Any}()
+    push!(s, sv.linfo)
+    id = sv.cycleid
+    id == 0 && return s
+    frames = sv.callstack
+    for i = id:length(frames)
+        fr = frames[i]
+        (fr isa InferenceState && fr.cycleid == id) && push!(s, fr.linfo)
+    end
+    return s
+end
+
+# (open issue 287) a `Callable`'s split, checked as the box's call checks (traits §9), not asserted
+callable_split(c::PendingCall) = !isempty(c.argtypes) && callable_set_type(widenconst(c.argtypes[1]))
+
+# (open issue 287) An operation's split in a closed build: where a branch's result is not within the operation's declared
+# result, the build's inliner asserts it (`Core._declared_wider`, a warning every build names) or, where it is disjoint
+# from it, refuses the branch (`Core._declared_disjoint`, refused where the program asks), case by case
+# (`ir_inline_unionsplit!`, compiler §7.6). A case's result is the constant the inliner puts in place, else the result of
+# the code it runs: the instance's where it is invoked (`Any` where the instance has no code), the constant's frame's
+# where it is inlined. Whether a branch is inlined is the optimizer's, so both are read (the safe direction: a flag the
+# build's code may not need).
+function split_result_flags(info::SplitCallInfo, @nospecialize(owner), facts::Bool)
+    drt = info.rt
+    flags = UInt16(0)
+    (drt === Any || !(drt isa Type)) && return flags
+    call = info.info
+    cinfo = call isa ConstCallInfo ? call : nothing
+    lk = cinfo === nothing ? call : cinfo.call
+    xs = lk isa MethodMatchInfo ? MethodMatchInfo[lk] : lk isa UnionSplitInfo ? lk.split : return flags
+    k = 0
+    for x in xs
+        for i = 1:length(x.results)
+            k += 1
+            r = (cinfo === nothing || k > length(cinfo.results)) ? nothing : cinfo.results[k]
+            if r isa ConcreteResult && isdefined(r, :result)
+                flags |= split_case_flags(Core.Typeof(r.result), drt)
+                continue
+            end
+            t = match_target(x, i)
+            ci = t isa CodeInstance ? t : t isa MethodInstance ? record_code_of(t, owner, facts) : nothing
+            flags |= split_case_flags(ci isa CodeInstance ? ci.rettype : Any, drt)
+            r isa ConstPropResult && (flags |= split_case_flags(widenconst(ignorelimited(r.result.result)), drt))
+        end
+    end
+    return flags
+end
+split_case_flags(@nospecialize(T), @nospecialize(drt)) =
+    declared_disjoint(T, drt) ? CRF_DISJOINT : T <: drt ? UInt16(0) : CRF_ASSERTED
 
 # the type of a value of the code as written, as inference annotated it
 function record_value_type(sv::InferenceState, @nospecialize(x))

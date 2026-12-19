@@ -261,6 +261,8 @@ function finish_nocycle(::AbstractInterpreter, frame::InferenceState, time_befor
     if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
         optimize(frame.interp, opt, frame.result)
     end
+    # (rule 11: a frame that calls itself is a cycle of one, its calls into itself have its own answer below)
+    call_record(frame.result) === nothing || record_share_cycle!(AbsIntState[frame], 1)
     empty!(opt_cache)
     validation_world = get_world_counter()
     finish!(frame.interp, frame, validation_world, time_before)
@@ -307,7 +309,8 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         # A cycle with a method in fully typed mode (compiler §2.7): its members share their effects, so a call one
         # member's optimized code leaves to dispatch is every member's. The passes run first for all, the members'
         # `nodyncall` is merged, and only then is each member's check placed and its code finished (no member is
-        # inlined into another here: none is finished while the others' passes run).
+        # inlined into another here: none is finished while the others' passes run). A cycle without such a method
+        # shares the bit too, after its passes (below).
         irs = Vector{Any}(undef, length(frames))
         dyn = false
         for frameid = length(frames):-1:cycleid
@@ -358,7 +361,22 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         caller.time_paused = UInt64(0)
         caller.time_caches = 0.0
     end
+    # Every recursion cycle shares its members' faults (compiler §2.7): a call that any member's optimized code leaves to
+    # dispatch is each member's, as the cycle's effects are merged before the passes. Nothing here reads the bit between
+    # the passes and the code's end (no member is in a fully typed mode), so the passes run as in Julia.
+    dyn = false
+    for frameid = cycleid:length(frames)
+        dyn |= !is_nodyncall((frames[frameid]::InferenceState).result.ipo_effects)
     end
+    if dyn
+        for frameid = cycleid:length(frames)
+            caller = frames[frameid]::InferenceState
+            caller.result.ipo_effects = Effects(caller.result.ipo_effects; nodyncall = false)
+        end
+    end
+    end
+    # (rule 11) the record's members share their answers as the code's do
+    record_share_cycle!(frames, cycleid)
     empty!(opt_cache)
     cycletop = frames[cycleid]::InferenceState
     time_start = cycletop.time_start
