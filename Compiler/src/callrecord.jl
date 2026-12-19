@@ -45,6 +45,8 @@ const CRF_CYCLE = 0x1000     # (rule 11) a call into a member of its frame's own
 const CRF_ASSERTED = 0x2000  # (open issue 287) an operation's split in a closed build with a branch whose member's method
                              # result the build cannot show within the declared result: asserted (`Core._declared_wider`)
 const CRF_DISJOINT = 0x4000  # (open issue 287) ... with a branch whose result is disjoint from it (`Core._declared_disjoint`)
+const CRF_UNDECIDED = 0x8000 # written while a target had no code yet: in a check, decided again where its inference is
+                             # finished (`record_decide_check!`), so the record does not depend on the entries' order
 
 # What lies below a row (`below`): the bits of the code it invokes (`nortsite`, `nodyncall`, compiler §1.3, §2.7)
 const CRB_RTSITE = 0x01
@@ -91,9 +93,13 @@ mutable struct CallRecord
     # (rule 11) what its recursion cycle shares (`CRB_RTSITE`, `CRB_DYNCALL`): every member's answer, written where the
     # cycle is finished (`record_share_cycle!`); none outside a cycle
     cycle::UInt8
+    # the bits of the frame's finished code (`CRB_RTSITE`, `CRB_DYNCALL`), written where it is finished: a constant's
+    # frame has no code instance that keeps them, and a call read at it has them below
+    bits::UInt8
 end
 CallRecord(mi::MethodInstance, @nospecialize(owner), facts::Bool, constframe::Bool, rows::Vector{CallRow},
-           result::Union{Nothing,Vector{Any}}) = CallRecord(mi, owner, facts, constframe, rows, result, 0x00)
+           result::Union{Nothing,Vector{Any}}) = CallRecord(mi, owner, facts, constframe, rows, result, 0x00, 0x00)
+effects_below(e::Effects) = (is_nortsite(e) ? 0x00 : CRB_RTSITE) | (is_nodyncall(e) ? 0x00 : CRB_DYNCALL)
 
 """
 A constant's frame inference made without a record (in a session, a callee in no fully typed mode: Base's `ntuple(f, 3)`),
@@ -127,7 +133,10 @@ function records_calls(interp::AbstractInterpreter, mi::MethodInstance)
     def = mi.def
     def isa Method || return false
     r === :every && return true
-    return method_fully_typed(def) != 0
+    method_fully_typed(def) != 0 && return true
+    # (a measurement: with `JULIA_RECORD_SESSION` a session records every frame, so that the shadow's reader 1 compares
+    # plain session code too, the optimizer's half of `nodyncall` included; off by default, read where it is asked)
+    return interp.mode.kind === :session && ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_RECORD_SESSION") != C_NULL
 end
 call_record_pending(interp::AbstractInterpreter, mi::MethodInstance, n::Int) =
     records_calls(interp, mi) ? fill!(Vector{Any}(undef, n), nothing) : nothing
@@ -598,11 +607,17 @@ function frame_settled(sb::SettledBelow, cfr::InferenceResult)
 end
 # whether an instance is settled below; `nothing` where it cannot be decided (no code yet: a recursion cycle's member)
 function instance_settled(sb::SettledBelow, @nospecialize(inst), @nospecialize(owner), facts::Bool)
+    a = instance_answer(sb, inst, owner, facts)
+    a == 0x00 && return nothing
+    return a == SB_SETTLED
+end
+# what lies below an instance: its record's answer, else its code's bits; 0x00 where it has no code yet
+function instance_answer(sb::SettledBelow, @nospecialize(inst), @nospecialize(owner), facts::Bool)
     r = target_record(inst, owner, facts)
-    r === nothing || return settled_below(sb, r) == SB_SETTLED
+    r === nothing || return settled_below(sb, r)
     e = target_effects(inst, owner, facts)
-    e === nothing && return nothing
-    return bits_settled(e)
+    e === nothing && return 0x00
+    return bits_settled(e) ? SB_SETTLED : SB_NOT
 end
 
 # what a call reaches through each match: its code instance where inference has one, else its instance where one exists,
@@ -652,7 +667,8 @@ function push_target!(rt::RowTargets, @nospecialize(t), @nospecialize(owner), fa
     if e === nothing
         t isa CallRecord && return nothing
         e = target_effects(t, owner, facts)
-        e === nothing && return nothing
+        # (a target with no code yet: its bits are not known here)
+        e === nothing && (rt.flags |= CRF_UNDECIDED; return nothing)
     end
     e = e::Effects
     is_nortsite(e) || (rt.below |= CRB_RTSITE)
@@ -701,8 +717,12 @@ function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nosp
                           records_calls(interp, cfr.linfo)
                 # (a member of the frame's own recursion cycle cannot be inlined there: read at its instance, §2.3)
                 if cfr !== nothing && inst !== nothing && record_inlinable(m) && !limited && !in_own_cycle(rt, inst)
-                    is = instance_settled(sb, inst, owner, facts)
-                    fs = frame_settled(sb, cfr)
+                    ia = instance_answer(sb, inst, owner, facts)
+                    fa = crec === nothing ? (bits_settled(cfr.ipo_effects) ? SB_SETTLED : SB_NOT) : settled_below(sb, crec)
+                    # (a part with no code yet: the reading is decided again where a check's inference is finished)
+                    (ia == 0x00 || ia == SB_UNKNOWN || fa == SB_UNKNOWN) && (rt.flags |= CRF_UNDECIDED)
+                    is = ia == 0x00 ? nothing : ia == SB_SETTLED
+                    fs = fa == SB_SETTLED
                     # the frame as the row's target: its record, else (a frame inferred without one: in a session, a
                     # callee in no fully typed mode) its code's bits
                     frame = crec === nothing ? FrameBits(cfr.linfo, cfr.ipo_effects) : crec
@@ -1129,6 +1149,127 @@ function record_share_cycle!(frames::Vector{AbsIntState}, cycleid::Int)
         end
     end
     return nothing
+end
+
+# whether a frame's record has a call into its own cycle (a frame finished alone: a call of itself)
+function record_calls_itself(res::InferenceResult)
+    rec = call_record(res)
+    rec === nothing && return false
+    for row in rec.rows
+        row.flags & CRF_CYCLE != 0 && return true
+    end
+    return false
+end
+
+# whether the callee of an instance can be inlined (`record_inlinable`, from the instance)
+function record_inlinable_mi(mi::MethodInstance)
+    meth = mi.def
+    meth isa Method || return false
+    isdefined(meth, :generator) && return false
+    has_typevar_param(mi.sparam_vals) && return false
+    src = meth.source
+    src === nothing && return true
+    return ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) != 0x02
+end
+
+"""
+    record_decide_check!(owner, codeinfos)
+
+Where a check's inference is finished (its last round), each row written while a target had no code yet
+(`CRF_UNDECIDED`: a match inference had not reached, which another entry or the build's queue infers) is decided again,
+over the finished records (compiler §3.4: "settled below" whatever the order of the questions): which of its calls into
+which constants propagated is read at its constant's frame, at both or at its instance (§2.3), and what lies below it.
+So a check's records do not depend on the order of its entries (the review of FT-A3 (b), F4). A call into a member of
+its own recursion cycle keeps its reading (rule 11).
+"""
+function record_decide_check!(@nospecialize(owner), codeinfos::Vector{Any})
+    work = Any[]
+    for x in codeinfos
+        x isa CodeInstance || continue
+        r = call_record(x)
+        r === nothing || push!(work, r)
+    end
+    seen = IdSet{Any}()
+    recs = Any[]
+    while !isempty(work)
+        r = pop!(work)::CallRecord
+        r in seen && continue
+        push!(seen, r)
+        push!(recs, r)
+        for row in r.rows
+            if row.frames !== nothing
+                for fr in row.frames::Vector{Any}
+                    fr in seen || push!(work, fr)
+                end
+            end
+            for t in row.targets
+                tr = target_record(t, r.owner, r.facts)
+                (tr === nothing || tr in seen) || push!(work, tr)
+            end
+        end
+    end
+    sb = SettledBelow()
+    for r in recs
+        r = r::CallRecord
+        rows = r.rows
+        for j = 1:length(rows)
+            row = rows[j]
+            (row.flags & CRF_UNDECIDED != 0 && row.flags & CRF_CYCLE == 0) || continue
+            rows[j] = record_decide_row(sb, r, row)
+        end
+    end
+    return nothing
+end
+function record_decide_row(sb::SettledBelow, r::CallRecord, row::CallRow)
+    owner, facts = r.owner, r.facts
+    frames = row.frames === nothing ? Any[] : row.frames::Vector{Any}
+    pair = IdSet{Any}()
+    for fr in frames
+        push!(pair, (fr::CallRecord).mi)
+    end
+    targets = Any[]
+    insts = IdDict{Any,Any}()
+    for t in row.targets
+        t isa CallRecord && any(x -> x === t, frames) && continue
+        mi = target_instance(t)
+        if mi !== nothing && mi in pair
+            insts[mi] = t
+            continue
+        end
+        push!(targets, t)
+    end
+    flags = row.flags & ~(CRF_INLINE | CRF_BOTH | CRF_UNDECIDED)
+    if row.flags & (CRF_INLINE | CRF_BOTH) != 0 || !isempty(insts)
+        for fr in frames
+            fr = fr::CallRecord
+            mi = fr.mi
+            inst = get(insts, mi, nothing)
+            inst === nothing && (inst = record_code_of(mi, owner, facts))
+            inst === nothing && (inst = mi)
+            if record_inlinable_mi(mi)
+                ia = instance_answer(sb, inst, owner, facts)
+                fs = settled_below(sb, fr) == SB_SETTLED
+                if ia != 0x00 && ia != SB_SETTLED
+                    push!(targets, fs ? fr : inst)
+                    fs || push!(targets, fr)
+                    flags |= fs ? CRF_INLINE : CRF_BOTH
+                    continue
+                end
+            end
+            push!(targets, inst)
+        end
+    end
+    below = 0x00
+    for t in targets
+        if t isa CallRecord
+            below |= t.bits
+        else
+            e = target_effects(t, owner, facts)
+            e === nothing ? (flags |= CRF_UNDECIDED) : (below |= effects_below(e))
+        end
+    end
+    return CallRow(row.pc, row.kind, below, flags, row.line, targets, row.callee, row.argtypes, row.origin, row.frames,
+                   row.lookup)
 end
 
 # (rule 11) the instances of the frame's own recursion cycle, itself among them: the frames from the cycle's top to the

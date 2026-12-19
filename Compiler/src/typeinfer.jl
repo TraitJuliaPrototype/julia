@@ -127,6 +127,10 @@ end
 function finish!(interp::AbstractInterpreter, caller::InferenceState, validation_world::UInt, time_before::UInt64;
                  in_cycle::Bool = false)
     result = caller.result
+    # (the record keeps the bits of the frame's finished code: a constant's frame has no code instance that keeps them)
+    let rec = call_record(result)
+        rec === nothing || (rec.bits = effects_below(result.ipo_effects))
+    end
     edges = result_edges(interp, caller)
     # a callee named by its instance alone names its code where it exists now (compiler §3.2)
     edges = name_callee_code(interp, result.linfo, edges, result.valid_worlds)
@@ -262,7 +266,7 @@ function finish_nocycle(::AbstractInterpreter, frame::InferenceState, time_befor
         optimize(frame.interp, opt, frame.result)
     end
     # (rule 11: a frame that calls itself is a cycle of one, its calls into itself have its own answer below)
-    call_record(frame.result) === nothing || record_share_cycle!(AbsIntState[frame], 1)
+    record_calls_itself(frame.result) && record_share_cycle!(AbsIntState[frame], 1)
     empty!(opt_cache)
     validation_world = get_world_counter()
     finish!(frame.interp, frame, validation_world, time_before)
@@ -2591,6 +2595,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             push!(members, Pair{Any,Vector{Any}}(X, mx))
         end
         keep === nothing || merge!(owner.counts, closed_tables().candidate_counts)
+        # the records written while a target had no code yet, decided again over the finished inference (compiler §3.4)
+        owner.mode.record === :none || record_decide_check!(owner, codeinfos)
         errors, parents = Core._call_in_world(owner.mode.verify_world, TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
         # the record in shadow (W-192 FT-A3 step (a)): the verifier's faults against the records the entries reach
         if record_shadow_path() !== nothing
