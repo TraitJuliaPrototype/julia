@@ -384,10 +384,12 @@ function record_code_at_policy(mi::MethodInstance, facts::Bool)
         ci = ci.next
     end
 end
-# An edge made for a result inference did not cache (`codeinst_as_edge`: a frame whose instance was cached already, a
-# volatile one) holds no code, no record and no bits: it names its instance, whose code is the cache's
+# A code instance that holds no code and no record names its instance, whose code is the cache's: an edge made for a
+# result inference did not cache (`codeinst_as_edge`: a frame whose instance was cached already, a volatile one), and the
+# code instance of a frame inference limited (its code discarded and its record never written; the code a caller
+# compiles invokes the instance, which the build's queue, or the session at the call, compiles)
 function is_edge_only(ci::CodeInstance)
-    getfield(ci, :analysis_results) === nothing || return false
+    call_record(ci) === nothing || return false
     isdefined(ci, :inferred) || return true
     return getfield(ci, :inferred, :monotonic) === nothing
 end
