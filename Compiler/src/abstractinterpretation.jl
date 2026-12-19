@@ -2133,9 +2133,10 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             if !fully_covering(state.matches) || any_ambig(state.matches)
                 # Account for the fact that we may encounter a MethodError with a non-covered or ambiguous signature.
                 # (compiler §2.7) An ambiguous lookup is left to dispatch; one that does not cover the call is left to
-                # dispatch for the rest unless every match is a case the inliner tests, whose rest only raises
-                # `MethodError` (`lookup_cases_settle`). A call that only raises leaves nothing to dispatch.
-                dyn = any_ambig(state.matches) || !lookup_cases_settle(state.matches.info)
+                # dispatch for the rest unless every match is a case this interpreter's inliner makes, whose rest only
+                # raises `MethodError` (`lookup_cases_settle`). A call that only raises leaves nothing to dispatch. (A
+                # covering lookup clears nothing here: where its call stays dynamic, the optimizer's half clears the bit.)
+                dyn = any_ambig(state.matches) || !lookup_cases_settle(retinfo, interp)
                 state.all_effects = Effects(state.all_effects; nothrow=false,
                     nodyncall = state.all_effects.nodyncall & (!dyn || state.rettype === Bottom))
                 state.exctype = state.exctype ⊔ₚ MethodError

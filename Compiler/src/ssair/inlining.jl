@@ -1620,40 +1620,88 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
     return cases, handled_all_cases, fully_covered, joint_effects
 end
 
-# The rule above on a lookup that does not cover its call, as inference and the record of each inferred call read it
-# before the optimizer (compiler §2.7; the record's rule 5): where every match of every split is a case, the cases are
-# tested by `isa` and the rest is Julia's `MethodError` (`Core.throw_methoderror`, `ir_inline_unionsplit!`'s
-# `!fully_covered`), so nothing is left to dispatch; a split with no match is part of that rest. Where a match is no
-# case (`handled_all_cases` false), the rest is the dynamic call. A match is a case where its static parameters are known
-# (`validate_sparams`), its signature lies within its method's, its method takes the call's arguments, and its signature
-# is one a split tests: a `DataType` of the call's length without a vararg tail (`analyze_method!` for a match that does
-# not cover, `handle_cases!` for each case of a split). A lookup flagged ambiguous has no case. The rest's edge is
-# inference's, at the signature the lookup does not cover (`_add_edges_impl`): a method defined later that meets it ends
-# the code.
-function lookup_match_case(m::MethodMatch, n::Int)
+# The rule above on a lookup, as inference and the record of each inferred call read it before the optimizer (compiler
+# §2.7; the record's rules 4 and 5). Every match of every split is a case, or the rest of the call is the dynamic call
+# (`handled_all_cases` false). A match is a case where
+# - its static parameters are known (`validate_sparams`), its signature lies within its method's, and its method takes
+#   the call's arguments;
+# - its signature is one a split tests, where the cases are tested by `isa` (a lookup that does not cover the call, or
+#   more than one match): a `DataType` of the call's length without a vararg tail (`analyze_method!` for a match that
+#   does not cover, `handle_cases!` for each case of a split);
+# - the code can run it without dispatch: the callee's constant put in the call's place (a concrete result, a constant
+#   propagated result or cached code with a constant result: `ConstantCase`), or an instance the code invokes
+#   (`compileable_specialization`). Outside a closed build that instance is the compileable signature of the match
+#   (`get_compileable_sig`), which a signature at an abstract type or a set has not (but at a `@nospecialize` argument):
+#   the session then keeps the dynamic call unless it inlines the callee, which only the optimizer decides, so such a
+#   match is no case here. A closed build invokes the instance at the call's own types (`closed_build`), as does an
+#   interpreter that does not ask for compileable signatures.
+# Where the lookup does not cover the call and every match is a case, the cases are tested and the rest is Julia's
+# `MethodError` (`Core.throw_methoderror`, `ir_inline_unionsplit!`'s `!fully_covered`): nothing is left to dispatch, and a
+# split with no match is part of that rest; the rest's edge is inference's, at the signature the lookup does not cover
+# (`_add_edges_impl`), so a method defined later that meets it ends the code. A lookup flagged ambiguous has no case. A
+# lookup at a vararg signature (a splat of unknown length) is never split.
+function lookup_match_case(m::MethodMatch, n::Int, split::Bool, @nospecialize(r), @nospecialize(e), invokes::Bool)
     validate_sparams(m.sparams) || return false
     m.spec_types <: m.method.sig || return false
     method = m.method
     na = Int(method.nargs)
     (na == n || (na > 0 && method.isva)) || return false
     st = m.spec_types
-    return st isa DataType && length(st.parameters) == n && !isvarargtype(st.parameters[end])
+    if split || !m.fully_covers
+        (st isa DataType && length(st.parameters) == n && !isvarargtype(st.parameters[end])) || return false
+    end
+    invokes && return true
+    # the callee's constant in the call's place (`concrete_result_item`, `get_local_result`, `get_cached_result`)
+    r isa ConcreteResult && return may_inline_concrete_result(r) || get_compileable_sig(method, st, m.sparams) !== nothing
+    if r isa ConstPropResult || r isa VolatileInferenceResult
+        res = r isa ConstPropResult ? r.result : r.inf_result
+        rt = res.result
+        (rt isa Const && is_inlineable_constant(rt.val) && is_foldable_nothrow(res.ipo_effects)) && return true
+    elseif r === nothing && e isa CodeInstance && use_const_api(e)
+        return true
+    end
+    # an instance the code invokes (`compileable_specialization`)
+    return get_compileable_sig(method, st, m.sparams) !== nothing
 end
-function lookup_cases_settle(info::MethodMatchInfo)
+function lookup_split_settle(info::MethodMatchInfo, @nospecialize(results), k::Int, split::Bool, invokes::Bool)
     info.results.ambig && return false
     at = info.atype
     at isa DataType || return false
     n = length(at.parameters)
-    for m in info.results.matches
-        lookup_match_case(m::MethodMatch, n) || return false
+    (n > 0 && isvarargtype(at.parameters[n])) && return false
+    for i = 1:length(info.results)
+        m = info.results[i]::MethodMatch
+        r = results === nothing ? nothing : (results::Vector{Union{Nothing,ConstResult}})[k + i]
+        e = i <= length(info.edges) ? info.edges[i] : nothing
+        lookup_match_case(m, n, split, r, e, invokes) || return false
     end
     return true
 end
-function lookup_cases_settle(info::UnionSplitInfo)
-    for x in info.split
-        lookup_cases_settle(x) || return false
+"""
+    lookup_cases_settle(info, interp) -> Bool
+
+Whether every match of the lookup `info` (a `MethodMatchInfo` or `UnionSplitInfo`, inside the call's `ConstCallInfo`
+where inference made constant results) is a case the inliner of `interp` makes: the rule above.
+"""
+function lookup_cases_settle(@nospecialize(info), interp::AbstractInterpreter)
+    results = nothing
+    if info isa ConstCallInfo
+        results = info.results
+        info = info.call
     end
-    return true
+    invokes = closed_build(interp) || !OptimizationParams(interp).compilesig_invokes
+    if info isa MethodMatchInfo
+        split = !info.fullmatch || length(info.results) > 1
+        return lookup_split_settle(info, results, 0, split, invokes)
+    elseif info isa UnionSplitInfo
+        k = 0
+        for x in info.split
+            lookup_split_settle(x, results, k, true, invokes) || return false
+            k += length(x.results)
+        end
+        return true
+    end
+    return false
 end
 
 function handle_call!(todo::Vector{Pair{Int,Any}},

@@ -263,8 +263,8 @@ end
 row_constant(meta::CallMeta) = (rt = meta.rt; rt isa Const && is_inlineable_constant(rt.val) &&
                                 is_effect_free(meta.effects) && is_nothrow(meta.effects))
 
-# rules 4 to 7: a lookup's cases (`compute_inlining_cases`)
-function lookup_kind(info::MethodMatchInfo)
+# rules 4 to 7: a lookup's cases (`compute_inlining_cases`), with the call's constant results where inference made them
+function lookup_kind(info::MethodMatchInfo, @nospecialize(cinfo), interp::AbstractInterpreter)
     r = info.results
     isempty(r.matches) && return CR_NOMETHOD
     # (rule 6) a lookup flagged ambiguous is left to dispatch: the inliner has no case for it
@@ -273,31 +273,33 @@ function lookup_kind(info::MethodMatchInfo)
     for m in r.matches
         has_typevar_param((m::MethodMatch).sparams) && return CR_DYNAMIC
     end
-    # (rule 4) a lookup that covers the call: its matches are the cases
-    info.fullmatch && return CR_FACT
-    # (rule 5) a lookup that does not cover the call: settled for its cases where every match is one, the rest only
-    # raising `MethodError`; else left to dispatch for the rest (`lookup_cases_settle`, with the inference of `nodyncall`)
-    return lookup_cases_settle(info) ? CR_FACT : CR_DYNAMIC
+    # (rules 4, 5) settled where every match is a case the inliner makes (`lookup_cases_settle`): a lookup that covers the
+    # call by its cases; one that does not by its cases and `MethodError` in the rest; else left to dispatch for the rest
+    return lookup_cases_settle(cinfo, interp) ? CR_FACT : CR_DYNAMIC
 end
-function lookup_kind(info::UnionSplitInfo)
+function lookup_kind(info::UnionSplitInfo, @nospecialize(cinfo), interp::AbstractInterpreter)
     nomethod = 0
-    covered = true
     for x in info.split
-        k = lookup_kind(x)
-        k === CR_DYNAMIC && return CR_DYNAMIC
-        k === CR_NOMETHOD && (nomethod += 1)
-        x.fullmatch || (covered = false)
+        r = x.results
+        if isempty(r.matches)
+            nomethod += 1
+            continue
+        end
+        r.ambig && return CR_DYNAMIC
+        for m in r.matches
+            has_typevar_param((m::MethodMatch).sparams) && return CR_DYNAMIC
+        end
     end
     (nomethod > 0 && nomethod == length(info.split)) && return CR_NOMETHOD
-    covered && return CR_FACT
     # (rule 5) a split that does not cover its part, or that no method takes (Base's `memoryref` at a union of a
     # `MemoryRef` and a `Vector`): the rest only raises where every match of every split is a case
-    return lookup_cases_settle(info) ? CR_FACT : CR_DYNAMIC
+    return lookup_cases_settle(cinfo, interp) ? CR_FACT : CR_DYNAMIC
 end
 
 const _RECORD_DYNAMIC_BUILTINS = (Core._apply_iterate, Core._call_latest, Core.invoke_in_world, Core.invoke)
-# what settled a call, from its result's `CallInfo`, its callee and the frame's policy
-function info_kind(@nospecialize(info), @nospecialize(f), meta::CallMeta, facts::Bool)
+# what settled a call, from its result's `CallInfo`, its callee, the frame's policy and its interpreter (whose inliner
+# makes a lookup's cases)
+function info_kind(@nospecialize(info), @nospecialize(f), meta::CallMeta, facts::Bool, interp::AbstractInterpreter)
     if info isa DeclaredResultInfo
         return info.declared ? CR_DECLARED : CR_OPERATION
     elseif info isa SplitCallInfo
@@ -305,17 +307,17 @@ function info_kind(@nospecialize(info), @nospecialize(f), meta::CallMeta, facts:
     elseif info isa CallableCallInfo
         return CR_CALLABLE
     elseif info isa ConstCallInfo
-        return lookup_kind(info.call)
+        return lookup_kind(info.call, info, interp)
     elseif info isa MethodMatchInfo || info isa UnionSplitInfo
-        return lookup_kind(info)
+        return lookup_kind(info, info, interp)
     elseif info isa InvokeCallInfo
         return has_typevar_param(info.match.sparams) ? CR_DYNAMIC : CR_FACT
     elseif info isa ApplyCallInfo
-        return info_kind(info.call, f, meta, facts)
+        return info_kind(info.call, f, meta, facts, interp)
     elseif info isa UnionSplitApplyCallInfo
         worst = CR_FACT
         for x in info.infos
-            k = info_kind(x, f, meta, facts)
+            k = info_kind(x, f, meta, facts, interp)
             (k === CR_DYNAMIC || k === CR_NOMETHOD || k === CR_RTSITE) && (worst = k; k === CR_DYNAMIC && break)
         end
         return worst
@@ -342,18 +344,18 @@ end
 splat_callee(argtypes::Vector{Any}) = length(argtypes) >= 3 ? singleton_type(argtypes[3]) : nothing
 
 # a row's kind (§2.1), from the call as met and its result
-function row_kind(c::PendingCall, meta::CallMeta, facts::Bool)
+function row_kind(c::PendingCall, meta::CallMeta, facts::Bool, interp::AbstractInterpreter)
     f = c.f
     if c.known
         special_builtin(f, c.argtypes, meta.rt) && return CR_BUILTIN
         if f === Core._apply_iterate && (meta.info isa ApplyCallInfo || meta.info isa UnionSplitApplyCallInfo)
             splat_settled(c.argtypes, meta.info) || return CR_DYNAMIC
             row_constant(meta) && return CR_CONSTANT
-            return info_kind(meta.info, splat_callee(c.argtypes), meta, facts)
+            return info_kind(meta.info, splat_callee(c.argtypes), meta, facts, interp)
         end
     end
     row_constant(meta) && return CR_CONSTANT
-    return info_kind(meta.info, f, meta, facts)
+    return info_kind(meta.info, f, meta, facts, interp)
 end
 
 # --- the targets, and constant frames (§2.3) -----------------------------------------------------------------------
@@ -976,7 +978,7 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
             c = s.calls[k]
             meta = c.meta
             meta isa CallMeta || continue
-            kind = row_kind(c, meta, facts)
+            kind = row_kind(c, meta, facts, interp)
             flags = UInt16(0)
             mask[pc] && (flags |= CRF_RETURNS)
             meta.rt === Union{} && (flags |= CRF_RAISES)
