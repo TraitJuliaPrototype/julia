@@ -374,6 +374,16 @@ function record_code_of(mi::MethodInstance, @nospecialize(owner), facts::Bool)
         ci = ci.next
     end
 end
+# The session's code of `mi` compiled at the policy `facts`, valid now, where it exists
+function record_code_at_policy(mi::MethodInstance, facts::Bool)
+    isdefined(mi, :cache) || return nothing
+    ci = mi.cache
+    while true
+        (ci.owner === nothing && ci.max_world == typemax(UInt) && ci_policy_facts(ci) == facts) && return ci
+        isdefined(ci, :next) || return nothing
+        ci = ci.next
+    end
+end
 # An edge made for a result inference did not cache (`codeinst_as_edge`: a frame whose instance was cached already, a
 # volatile one) holds no code, no record and no bits: it names its instance, whose code is the cache's
 function is_edge_only(ci::CodeInstance)
@@ -607,10 +617,10 @@ end
 
 # The callee code a statement's call reaches (§2.1, §2.2): what the build compiles through it
 function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nospecialize(owner), facts::Bool,
-                      sb::SettledBelow = SettledBelow(owner))
+                      sb::SettledBelow = SettledBelow(owner), @nospecialize(interp = nothing))
     if info isa UnionSplitApplyCallInfo
         for x in info.infos
-            row_targets!(rt, x.call, meta, owner, facts, sb)
+            row_targets!(rt, x.call, meta, owner, facts, sb, interp)
         end
         return rt
     end
@@ -639,12 +649,16 @@ function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nosp
                 inst = match_target(call, i)
                 r = info.results[i]
                 cfr = r isa ConstPropResult ? r.result : r isa VolatileInferenceResult ? r.inf_result : nothing
-                if cfr !== nothing && inst !== nothing && record_inlinable(m)
+                # (a frame the mode records but that has no record was limited: inference kept none, so it is read at
+                # its instance, as a frame whose callee cannot be inlined)
+                crec = cfr === nothing ? nothing : call_record(cfr)
+                limited = crec === nothing && cfr !== nothing && interp isa AbstractInterpreter &&
+                          records_calls(interp, cfr.linfo)
+                if cfr !== nothing && inst !== nothing && record_inlinable(m) && !limited
                     is = instance_settled(sb, inst, owner, facts)
                     fs = frame_settled(sb, cfr)
                     # the frame as the row's target: its record, else (a frame inferred without one: in a session, a
                     # callee in no fully typed mode) its code's bits
-                    crec = call_record(cfr)
                     frame = crec === nothing ? FrameBits(cfr.linfo, cfr.ipo_effects) : crec
                     if is === false && fs
                         # (§2.3) read at its constant's frame, settled below where the instance is not: inlined
@@ -771,7 +785,8 @@ function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int
             s = pending === nothing ? nothing : pending[x.id]
             c = (s === nothing || isempty((s::PendingStmt).calls)) ? nothing : (s::PendingStmt).calls[1]
             f = c === nothing ? nothing : c.f
-            if (f === getfield || f === getproperty) && length(st.args) >= 3
+            # (a field read: `getfield`, or Base's `getproperty` of `x.f`; the compiler's own `getproperty` is `getfield`)
+            if (f === getfield || f === Base.getproperty) && length(st.args) >= 3
                 if f === getfield && length(st.args) >= 3 && st.args[3] === 1
                     C = iterate_container(sv, st.args[2], 0)
                     C === nothing || return (:element, x.id, C)
@@ -949,7 +964,7 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
             if k == 1
                 # (§2.2) a splat left to dispatch, a call evaluated to a constant: the build compiles nothing through it
                 if kind !== CR_CONSTANT
-                    row_targets!(rt, info, meta, owner, facts, sb)
+                    row_targets!(rt, info, meta, owner, facts, sb, interp)
                 end
             else
                 flags |= CRF_NESTED
@@ -1030,7 +1045,8 @@ end
     call_record_on_demand(mi, world, facts) -> (record, how)
 
 An on-demand record (compiler §3.4; the design's §2.5): `mi` inferred again as a session infers it, at the policy
-`facts`, with the record on, into no cache. It is checked against the code instance it is for (the review's B10): `how`
+`facts`, with the record on, into no cache. It is checked against the code instance it is for, the session's code of
+the instance at that policy (the review's B10): `how`
 is `:same` where that code has the same result type and effects, `:differs` where not (then it is no source), `:no_code`
 where the session has no such code; `:no_record` where inference made none.
 """
@@ -1042,7 +1058,8 @@ function call_record_on_demand(mi::MethodInstance, world::UInt, facts::Bool)
     typeinf(interp, frame)
     rec = call_record(result)
     rec === nothing && return (nothing, :no_record)
-    ci = record_code_of(mi, nothing, facts)
+    # (the code it is for: of the policy it was inferred at, not the policy a caller reaches)
+    ci = record_code_at_policy(mi, facts)
     ci === nothing && return (rec, :no_code)
     rt = result.result
     rt isa LimitedAccuracy && (rt = rt.typ)
