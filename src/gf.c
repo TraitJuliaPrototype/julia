@@ -8659,6 +8659,30 @@ JL_DLLEXPORT void jl_set_method_deletion_hook(jl_value_t *hook)
     jl_method_deletion_hook = hook == jl_nothing ? NULL : hook;
 }
 
+// The hooks installed in this process (compiler §10.1), for a check: an svec of (name, hook or nothing) pairs, and the
+// settings the library turns on, as (name, Bool). A build's process has the library's hooks wherever it loads the
+// library (the library's module, below); this lets a gate see them.
+JL_DLLEXPORT jl_value_t *jl_library_hooks(void)
+{
+    jl_value_t *r = NULL;
+    JL_GC_PUSH1(&r);
+#define HOOK_OR_NOTHING(h) ((h) == NULL ? jl_nothing : (h))
+    r = (jl_value_t*)jl_svec(20,
+        (jl_value_t*)jl_symbol("member"), HOOK_OR_NOTHING(jl_member_hook),
+        (jl_value_t*)jl_symbol("fully_typed"), HOOK_OR_NOTHING(jl_fully_typed_hook),
+        (jl_value_t*)jl_symbol("method_definition"), HOOK_OR_NOTHING(jl_method_definition_hook),
+        (jl_value_t*)jl_symbol("method_expansion"), HOOK_OR_NOTHING(jl_method_expansion_hook),
+        (jl_value_t*)jl_symbol("module_end"), HOOK_OR_NOTHING(jl_module_end_hook),
+        (jl_value_t*)jl_symbol("image_methods"), HOOK_OR_NOTHING(jl_image_methods_hook),
+        (jl_value_t*)jl_symbol("method_deletion"), HOOK_OR_NOTHING(jl_method_deletion_hook),
+        (jl_value_t*)jl_symbol("check_ended"), HOOK_OR_NOTHING(jl_check_ended_hook),
+        (jl_value_t*)jl_symbol("check_endings"), check_endings_on ? jl_true : jl_false,
+        (jl_value_t*)jl_symbol("deep_endings"), deep_endings_on ? jl_true : jl_false);
+#undef HOOK_OR_NOTHING
+    JL_GC_POP();
+    return r;
+}
+
 static _Thread_local int library_hook_depth = 0;
 
 // args[0] is the hook; returns its result, or NULL where it does not run

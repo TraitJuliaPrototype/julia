@@ -209,6 +209,10 @@ JL_DLLEXPORT void jl_end_new_module(jl_module_t *newm) {
             jl_module_run_initializer(m);
         }
     }
+    else {
+        // the library's module (compiler §10.1), where the output defers its `__init__`: run at its definition's end too
+        jl_run_library_initializer(newm);
+    }
 
     JL_GC_POP();
 }

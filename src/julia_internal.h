@@ -479,6 +479,10 @@ extern jl_value_t *jl_module_end_hook JL_GLOBALLY_ROOTED;
 void jl_call_definition_hook(jl_method_t *m, int after);
 jl_array_t *jl_call_image_methods_hook(jl_array_t *ms, const char *pkgname);
 void jl_call_module_end_hook(jl_module_t *m);
+// The library's module (compiler §10.1), a bit of `jl_module_t.trait_options` that a submodule does not take: its
+// `__init__` runs where any process loads it, also one that writes an output that is not incremental
+#define JL_MODULE_LIBRARY 128
+void jl_run_library_initializer(jl_module_t *m);
 extern jl_array_t *jl_declared_memberships JL_GLOBALLY_ROOTED; // this session's, for images (datatype.c)
 extern jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED; // the sets' candidates (datatype.c)
 extern jl_genericmemory_t *jl_set_entries JL_GLOBALLY_ROOTED; // the entries at each set (datatype.c)

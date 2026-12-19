@@ -524,7 +524,7 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent)
     // a submodule takes its parent's policy and options (compiler §2.1)
     m->facts = parent != NULL && parent != m ? parent->facts : 0;
     jl_atomic_store_relaxed(&m->policy_read, 0);
-    m->trait_options = parent != NULL && parent != m ? parent->trait_options : 0;
+    m->trait_options = parent != NULL && parent != m ? parent->trait_options & ~JL_MODULE_LIBRARY : 0;
     m->file = jl_empty_sym;
     m->line = 0;
     m->hash = parent == NULL ? bitmix(name->hash, jl_module_type->hash) :
@@ -846,7 +846,26 @@ JL_DLLEXPORT void jl_set_module_trait_option(jl_module_t *self, int bit, int val
 }
 JL_DLLEXPORT int jl_get_module_trait_options(jl_module_t *m)
 {
-    return m->trait_options;
+    return m->trait_options & ~JL_MODULE_LIBRARY;
+}
+// The library's module (compiler §10.1): the module whose `__init__` installs the hooks the compiler calls declares
+// itself so in its definition. The mark travels with the module into its image. Where a process writes an output that
+// is not incremental (a trimmed build, a system image), Julia defers every module's `__init__` to the output's start;
+// the library's also runs where the process loads it, from its source or its image, as in a session, so that the code
+// the process loads and compiles after it has the library's hooks (jl_init_restored_module, jl_end_new_module).
+JL_DLLEXPORT void jl_set_library_module(jl_module_t *self)
+{
+    self->trait_options |= JL_MODULE_LIBRARY;
+}
+JL_DLLEXPORT int jl_is_library_module(jl_module_t *m)
+{
+    return (m->trait_options & JL_MODULE_LIBRARY) != 0;
+}
+// at the library's load in a process that writes an output that is not incremental (where a session would run it)
+void jl_run_library_initializer(jl_module_t *m)
+{
+    if ((m->trait_options & JL_MODULE_LIBRARY) && jl_generating_output() && !jl_options.incremental)
+        jl_module_run_initializer(m);
 }
 
 JL_DLLEXPORT void jl_set_module_max_methods(jl_module_t *self, int value)
@@ -2299,6 +2318,8 @@ JL_DLLEXPORT void jl_init_restored_module(jl_value_t *mod)
     }
     else {
         jl_add_to_module_init_list(mod);
+        // the library's module (above): also here, as a session runs it
+        jl_run_library_initializer((jl_module_t*)mod);
     }
 }
 
