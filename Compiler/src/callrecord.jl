@@ -47,7 +47,8 @@ const CRB_DYNCALL = 0x02
 
 """
 One call the code as written makes (compiler §3.4). `targets` are the callee code the build compiles through the call:
-code instances and instances among the code's edges, and the record of a constant's frame where the call is read there.
+code instances and instances among the code's edges, and a constant's frame where the call is read there (its record,
+or, for a frame inferred without one, its instance and its code's bits: `FrameBits`).
 `callee`, `argtypes` (as inference met them) and `origin` (each argument's reaching definition in the code as written)
 are kept for a call not settled, a call that only raises, a call of a callee that is no constant, and a call at an open
 value in a package's check; `nothing` otherwise. `frames` are the records of the constant's frames inference made for
@@ -69,7 +70,9 @@ end
 
 """
 The record of each inferred call of one frame (compiler §3.4): its instance, the owner and policy of the code it was
-inferred for, whether it is a constant's frame, and its rows in statement order.
+inferred for, whether it is a constant's frame, and its rows in statement order. It holds only what the code's inference
+states: whether it is settled below is decided where it is asked (`settled_below`), never kept in the record, so an
+image keeps none of it.
 """
 mutable struct CallRecord
     const mi::MethodInstance
@@ -77,7 +80,19 @@ mutable struct CallRecord
     const facts::Bool
     const constframe::Bool
     const rows::Vector{CallRow}
-    settled::Int8                       # "settled below" (§2.7), decided once: -1 not yet, 0 no, 1 yes, 2 while deciding
+    # each value the code returns whose type is not concrete, `(pc, type, origin)`: its reaching definition in the code
+    # as written, as an argument's (a caller's root cause through the call's result, traits §14); `nothing` where none
+    const result::Union{Nothing,Vector{Any}}
+end
+
+"""
+A constant's frame inference made without a record (in a session, a callee in no fully typed mode: Base's `ntuple(f, 3)`),
+as a row's target where the call is read at that frame: its instance and its code's bits (compiler §2.7, "for a callee
+compiled without a record its code's bits").
+"""
+struct FrameBits
+    mi::MethodInstance
+    effects::Effects
 end
 
 # The calls of one statement while its frame is inferred: each call as met, with its result once known
@@ -369,6 +384,7 @@ end
 # the record a target names: a constant's frame's, a code instance's, an instance's code's, a match's instance's code's
 function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
     t isa CallRecord && return t
+    t isa FrameBits && return nothing
     if t isa MethodMatch
         t = specialize_method(t; preexisting = true)
         t === nothing && return nothing
@@ -388,6 +404,7 @@ function target_record(@nospecialize(t), @nospecialize(owner), facts::Bool)
 end
 # the bits of the code a target names (`nortsite`, `nodyncall`), or `nothing` where it has no code yet
 function target_effects(@nospecialize(t), @nospecialize(owner), facts::Bool)
+    t isa FrameBits && return t.effects
     t isa MethodMatch && (t = specialize_method(t; preexisting = true))
     (t isa CodeInstance && is_edge_only(t)) && (t = get_ci_mi(t))
     t isa MethodInstance && (t = record_code_of(t, owner, facts))
@@ -396,49 +413,162 @@ function target_effects(@nospecialize(t), @nospecialize(owner), facts::Bool)
 end
 bits_settled(e::Effects) = is_nortsite(e) && is_nodyncall(e)
 
+# --- settled below (§2.7), per strongly connected component of records --------------------------------------------
+
+# What lies below a record, as far as code exists: settled; not known (a target with no code yet: a recursion cycle's
+# member inference has not finished, a match inference did not reach), which is not settled; not settled. Ordered so that
+# the answer of a reach is the greatest of its parts'.
+const SB_SETTLED = 0x01
+const SB_UNKNOWN = 0x02
+const SB_NOT = 0x03
+
 """
-Whether everything a record reaches is settled (§2.7, "settled below"): its rows', down the reach, and for a callee
-compiled without a record its code's bits. A record met again while deciding (a cycle) counts as settled.
+The answers of one process of questions "settled below", and the memo they may keep: `memo` holds every answer of the
+process; `keep` (a check's, `ClosedCheck.below`, emptied at each round of the check) only the answers no target without
+code took part in, which no later code changes within the round. Nothing of it is kept in a record.
 """
-function settled_below(rec::CallRecord)
-    rec.settled == 1 && return true
-    rec.settled == 0 && return false
-    rec.settled == 2 && return true
-    rec.settled = Int8(2)
-    ok = true
-    for row in rec.rows
+struct SettledBelow
+    memo::IdDict{Any,UInt8}
+    keep::Union{Nothing,IdDict{Any,UInt8}}
+end
+SettledBelow(@nospecialize(owner)) = SettledBelow(IdDict{Any,UInt8}(), owner isa ClosedCheck ? owner.below : nothing)
+SettledBelow() = SettledBelow(IdDict{Any,UInt8}(), nothing)
+
+function sb_known(sb::SettledBelow, r::CallRecord)
+    a = get(sb.memo, r, 0x00)
+    a == 0x00 || return a
+    k = sb.keep
+    k === nothing && return 0x00
+    return get(k, r, 0x00)
+end
+
+# a record's own part: its rows' kinds and the targets without a record (their code's bits, or not known); the records it
+# reaches are pushed to `succ`
+function sb_local!(succ::Vector{Any}, r::CallRecord)
+    a = SB_SETTLED
+    for row in r.rows
         row.flags & CRF_NESTED == 0 || continue
-        if !cr_settled(row.kind)
-            ok = false
-            break
-        end
+        cr_settled(row.kind) || return SB_NOT
         for t in row.targets
-            if !target_settled(t, rec.owner, rec.facts)
-                ok = false
-                break
+            tr = target_record(t, r.owner, r.facts)
+            if tr !== nothing
+                push!(succ, tr)
+                continue
+            end
+            e = target_effects(t, r.owner, r.facts)
+            if e === nothing
+                a = SB_UNKNOWN
+            elseif !bits_settled(e)
+                return SB_NOT
             end
         end
-        ok || break
     end
-    rec.settled = ok ? Int8(1) : Int8(0)
-    return ok
+    return a
 end
-function target_settled(@nospecialize(t), @nospecialize(owner), facts::Bool)
+
+# Tarjan's walk: each record's index, lowest index reached, own part; the stack of records; the walk's own stack of
+# (record, its successors, the next one's index)
+mutable struct SBWalk
+    index::IdDict{Any,Int}
+    low::IdDict{Any,Int}
+    acc::IdDict{Any,UInt8}
+    stack::Vector{Any}
+    onstack::IdSet{Any}
+    frames::Vector{Vector{Any}}
+    n::Int
+end
+SBWalk() = SBWalk(IdDict{Any,Int}(), IdDict{Any,Int}(), IdDict{Any,UInt8}(), Any[], IdSet{Any}(), Vector{Any}[], 0)
+function sb_visit!(w::SBWalk, r::CallRecord)
+    w.n += 1
+    w.index[r] = w.n
+    w.low[r] = w.n
+    push!(w.stack, r)
+    push!(w.onstack, r)
+    succ = Any[]
+    a = sb_local!(succ, r)
+    w.acc[r] = a
+    push!(w.frames, Any[r, a == SB_NOT ? Any[] : succ, 1])
+    return nothing
+end
+"""
+    settled_below(sb::SettledBelow, rec::CallRecord) -> UInt8
+
+Whether everything `rec` reaches is settled (§2.7, "settled below"): its own rows', down the targets' records, and for a
+callee compiled without a record its code's bits. The answer of a record is the greatest over its reach (a part not
+settled, else a target with no code yet, else settled), so it is decided per strongly connected component of the records
+(Tarjan's walk over the rows' targets): every member of a cycle of calls gets the same answer, whatever record the first
+question was about.
+"""
+function settled_below(sb::SettledBelow, rec::CallRecord)
+    a = sb_known(sb, rec)
+    a == 0x00 || return a
+    w = SBWalk()
+    sb_visit!(w, rec)
+    while !isempty(w.frames)
+        fr = w.frames[end]
+        r = fr[1]::CallRecord
+        succ = fr[2]::Vector{Any}
+        i = fr[3]::Int
+        if i <= length(succ) && w.acc[r] != SB_NOT
+            fr[3] = i + 1
+            x = succ[i]::CallRecord
+            known = sb_known(sb, x)
+            if known != 0x00
+                w.acc[r] = max(w.acc[r], known)
+            elseif !haskey(w.index, x)
+                sb_visit!(w, x)
+            elseif x in w.onstack
+                w.low[r] = min(w.low[r], w.index[x])
+            end
+            continue
+        end
+        # every successor read (or a part not settled found): the record is done
+        pop!(w.frames)
+        if w.low[r] == w.index[r]
+            # the root of a component: its members share one answer, the greatest of theirs
+            comp = Any[]
+            ans = SB_SETTLED
+            while true
+                x = pop!(w.stack)
+                delete!(w.onstack, x)
+                push!(comp, x)
+                ans = max(ans, w.acc[x])
+                x === r && break
+            end
+            k = sb.keep
+            for x in comp
+                sb.memo[x] = ans
+                (k === nothing || ans == SB_UNKNOWN) || (k[x] = ans)
+            end
+        end
+        if !isempty(w.frames)
+            p = w.frames[end][1]::CallRecord
+            w.low[p] = min(w.low[p], w.low[r])
+            # a successor in another component, decided now: its answer is a part of the caller's
+            r in w.onstack || (w.acc[p] = max(w.acc[p], sb.memo[r]))
+        end
+    end
+    return sb.memo[rec]
+end
+settled_below(rec::CallRecord) = settled_below(SettledBelow(), rec)
+# a target settled below: its record's answer, else its code's bits; a target with no code yet is not known, so not settled
+function target_settled(sb::SettledBelow, @nospecialize(t), @nospecialize(owner), facts::Bool)
     r = target_record(t, owner, facts)
-    r === nothing || return settled_below(r)
+    r === nothing || return settled_below(sb, r) == SB_SETTLED
     e = target_effects(t, owner, facts)
-    return e === nothing || bits_settled(e)
+    return e !== nothing && bits_settled(e)
 end
+target_settled(@nospecialize(t), @nospecialize(owner), facts::Bool) = target_settled(SettledBelow(), t, owner, facts)
 # whether a constant's frame is settled below: its record's, else its bits (a frame inferred without a record)
-function frame_settled(cfr::InferenceResult)
+function frame_settled(sb::SettledBelow, cfr::InferenceResult)
     r = call_record(cfr)
-    r === nothing || return settled_below(r)
+    r === nothing || return settled_below(sb, r) == SB_SETTLED
     return bits_settled(cfr.ipo_effects)
 end
 # whether an instance is settled below; `nothing` where it cannot be decided (no code yet: a recursion cycle's member)
-function instance_settled(@nospecialize(inst), @nospecialize(owner), facts::Bool)
+function instance_settled(sb::SettledBelow, @nospecialize(inst), @nospecialize(owner), facts::Bool)
     r = target_record(inst, owner, facts)
-    r === nothing || return settled_below(r)
+    r === nothing || return settled_below(sb, r) == SB_SETTLED
     e = target_effects(inst, owner, facts)
     e === nothing && return nothing
     return bits_settled(e)
@@ -476,10 +606,11 @@ function push_target!(rt::RowTargets, @nospecialize(t), @nospecialize(owner), fa
 end
 
 # The callee code a statement's call reaches (§2.1, §2.2): what the build compiles through it
-function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nospecialize(owner), facts::Bool)
+function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nospecialize(owner), facts::Bool,
+                      sb::SettledBelow = SettledBelow(owner))
     if info isa UnionSplitApplyCallInfo
         for x in info.infos
-            row_targets!(rt, x.call, meta, owner, facts)
+            row_targets!(rt, x.call, meta, owner, facts, sb)
         end
         return rt
     end
@@ -509,18 +640,21 @@ function row_targets!(rt::RowTargets, @nospecialize(info), meta::CallMeta, @nosp
                 r = info.results[i]
                 cfr = r isa ConstPropResult ? r.result : r isa VolatileInferenceResult ? r.inf_result : nothing
                 if cfr !== nothing && inst !== nothing && record_inlinable(m)
-                    is = instance_settled(inst, owner, facts)
-                    fs = frame_settled(cfr)
+                    is = instance_settled(sb, inst, owner, facts)
+                    fs = frame_settled(sb, cfr)
+                    # the frame as the row's target: its record, else (a frame inferred without one: in a session, a
+                    # callee in no fully typed mode) its code's bits
                     crec = call_record(cfr)
-                    if is === false && fs && crec !== nothing
+                    frame = crec === nothing ? FrameBits(cfr.linfo, cfr.ipo_effects) : crec
+                    if is === false && fs
                         # (§2.3) read at its constant's frame, settled below where the instance is not: inlined
-                        push_target!(rt, crec, owner, facts, cfr.ipo_effects)
+                        push_target!(rt, frame, owner, facts, cfr.ipo_effects)
                         rt.flags |= CRF_INLINE
                         continue
-                    elseif is === false && !fs && crec !== nothing
+                    elseif is === false && !fs
                         # (§2.3) neither settled: the build may inline the frame or invoke the instance; both read
                         push_target!(rt, inst, owner, facts)
-                        push_target!(rt, crec, owner, facts, cfr.ipo_effects)
+                        push_target!(rt, frame, owner, facts, cfr.ipo_effects)
                         rt.flags |= CRF_BOTH
                         continue
                     end
@@ -607,11 +741,13 @@ function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int
             end
         end
         n = 0; first_i = 0; T1 = nothing; joined = false
+        Ts = Any[]
         for i = 1:length(src.code)
             st = src.code[i]
             if isexpr(st, :(=)) && st.args[1] == x
                 n += 1
                 t = widenconst(src.ssavaluetypes[i])
+                any(u -> u === t, Ts) || push!(Ts, t)
                 if first_i == 0
                     first_i = i; T1 = t
                 elseif t !== T1
@@ -620,7 +756,8 @@ function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int
             end
         end
         n == 0 && return x.id <= nargs ? (:argument, x.id) : (:value,)
-        joined && return (:phi, x.id)
+        # (a variable joined from paths of different types: the types it is assigned)
+        joined && return (:phi, x.id, Ts)
         return record_origin(sv, _assign_rhs(src.code[first_i], first_i), first_i, depth + 1)
     elseif x isa Argument
         return (:argument, x.n)
@@ -648,9 +785,10 @@ function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int
             end
             meta = c === nothing ? nothing : c.meta
             info = meta isa CallMeta ? meta.info : nothing
-            (info isa DeclaredResultInfo || info isa SplitCallInfo) && return (:row, x.id, :operation)
-            info isa NoCallInfo && return (:row, x.id, :dispatched)
-            return (:row, x.id, :returns)
+            # (a value a call made: the call's function, whose result the value is)
+            (info isa DeclaredResultInfo || info isa SplitCallInfo) && return (:row, x.id, :operation, f)
+            info isa NoCallInfo && return (:row, x.id, :dispatched, f)
+            return (:row, x.id, :returns, f)
         elseif isexpr(st, :new)
             return (:new, x.id)
         elseif st isa SlotNumber || st isa SSAValue || st isa GlobalRef || st isa Argument
@@ -772,6 +910,7 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
     code = src.code
     mask = returning_mask(sv)
     rows = CallRow[]
+    sb = SettledBelow(owner)
     for pc = 1:length(pending)
         s = pending[pc]
         s === nothing && continue
@@ -810,7 +949,7 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
             if k == 1
                 # (§2.2) a splat left to dispatch, a call evaluated to a constant: the build compiles nothing through it
                 if kind !== CR_CONSTANT
-                    row_targets!(rt, info, meta, owner, facts)
+                    row_targets!(rt, info, meta, owner, facts, sb)
                 end
             else
                 flags |= CRF_NESTED
@@ -829,10 +968,36 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
                                 (keep && lk !== nothing) ? record_argtypes(lk::Vector{Any}) : nothing))
         end
     end
+    result = record_result_origins(sv)          # (before the pending calls go: a value a call made is named by them)
     sv.callrec = nothing
-    rec = CallRecord(sv.linfo, owner, facts, is_constproped(sv), rows, Int8(-1))
+    rec = CallRecord(sv.linfo, owner, facts, is_constproped(sv), rows, result)
     stack_analysis_result!(sv.result, rec)
     return nothing
+end
+
+# the type of a value of the code as written, as inference annotated it
+function record_value_type(sv::InferenceState, @nospecialize(x))
+    src = sv.src
+    x isa SSAValue && return widenconst(src.ssavaluetypes[x.id])
+    x isa SlotNumber && return isassigned(sv.slottypes, x.id) ? widenconst(sv.slottypes[x.id]) : Any
+    x isa Argument && return isassigned(sv.slottypes, x.n) ? widenconst(sv.slottypes[x.n]) : Any
+    x isa GlobalRef && return Any
+    x isa QuoteNode && return Core.Typeof(x.value)
+    return Core.Typeof(x)
+end
+# (the result's origins) each value a returning statement returns whose type is not concrete
+function record_result_origins(sv::InferenceState)
+    code = sv.src.code
+    out = nothing
+    for pc = 1:length(code)
+        st = code[pc]
+        (st isa ReturnNode && isdefined(st, :val)) || continue
+        T = record_value_type(sv, st.val)
+        (T === Union{} || isconcretetype(T)) && continue
+        out === nothing && (out = Any[])
+        push!(out, (pc, T, record_origin(sv, st.val, pc)))
+    end
+    return out
 end
 
 # --- the shadow log's switch ------------------------------------------------------------------------------------

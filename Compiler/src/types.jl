@@ -517,13 +517,16 @@ mutable struct ClosedCheck
     # the calls the check settled at a declaration, `(caller instance, the call's types, the method that covers them)`:
     # the library carries a checked package's residuals up to the caller's check (traits §14.3)
     settled::Vector{Any}
+    # "settled below" of the records this round of the check's inference wrote (§2.7; `settled_below`): the answers no
+    # target without code took part in, so the same in whatever order they are asked; emptied at each round
+    below::IdDict{Any,UInt8}
     # the members by use, the flows and the rounds' notes of the check's inference (§7.6)
     tables::ClosedTables
     # the mode the check was made in; its `program` is set at each call, from the call's entries
     mode::CompileMode
     function ClosedCheck(unopt::Bool)
         return new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
-                   unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], ClosedTables())
+                   unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
     end
 end
 """

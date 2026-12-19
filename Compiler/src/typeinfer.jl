@@ -2527,6 +2527,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         rounds = 0
         while true
             empty!(closed_tables().candidate_counts)
+            # (a round infers again the code that read the members: what its records reach is decided again)
+            empty!(owner.below)
             # a kept check's first round compares the members with those its splits were inferred with
             keep === nothing || rounds > 0 || merge!(closed_tables().candidate_counts, owner.counts)
             codeinfos = []
@@ -2585,6 +2587,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
         # after it holds none of it (traits §14.1)
         keep === nothing && closed_drop!(owner, world)
+        empty!(owner.below)
         empty!(closed_tables().operation_instances)
         closed_used_reset!()
         empty!(closed_tables().candidate_counts)
