@@ -9202,8 +9202,10 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         if (!jl_is_concrete_type(a) || !chain_has_memberships(a))
             continue;
         jl_value_t *X = ((jl_datatype_t*)p)->name->wrapper;
-        jl_value_t *nT = jl_nothing, *nX = jl_nothing, *cmp = NULL, *t0, *x0;
+        jl_value_t *nT = jl_nothing, *nX = jl_nothing, *t0, *x0;
         int decide = 0;
+        args[2] = NULL;
+        args[3] = args[4] = jl_nothing;
         JL_LOCK(&jl_member_state_lock);
         jl_value_t *st = member_state_get(a, X);
         if (st == jl_false) {
@@ -9213,8 +9215,16 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         }
         else if (st == NULL && more_complex != NULL && !member_chain_get(a, X, &t0, &x0) &&
                  member_check_innermost(ct, &nT, &nX)) {
-            // a member no note has queued yet, noted inside a check: queued within the bound
-            cmp = member_note_comparison(a, X, nT, nX);
+            // a member no note has queued yet, noted inside a check: queued within the bound. The noter's type and set are
+            // this task's own entry of jl_member_check_tasks (rooted by both collectors), which only this task removes,
+            // at its check's end; the type compared with is that entry's or one jl_member_chain holds, whose entries are
+            // never removed. All three are rooted in this frame before the lock's release, a safepoint, and what follows
+            // reads them there
+            JL_GC_PROMISE_ROOTED(nT);
+            JL_GC_PROMISE_ROOTED(nX);
+            args[2] = member_note_comparison(a, X, nT, nX);
+            args[3] = nT;
+            args[4] = nX;
             decide = 1;
         }
         else if (st != jl_true) {
@@ -9229,12 +9239,10 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
             member_trace(a, X, jl_nothing, jl_nothing, NULL, "queued");
         if (decide != 1)
             continue;
-        if (cmp != NULL) {
+        if (args[2] != NULL) {
+            // more_complex(t, the type compared with, the noter's type): args[0..3]; args[4] the noter's set
             args[0] = more_complex;
             args[1] = a;
-            args[2] = cmp;
-            args[3] = nT;
-            args[4] = nX;
             volatile int more = 0;
             JL_TRY {
                 more = jl_apply(args, 4) == jl_true;
@@ -9242,21 +9250,19 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
             JL_CATCH {
                 more = 0; // (the measure raised: queued, as without a bound)
             }
-            nT = args[3];
-            nX = args[4];
             if (more) {
                 // past the bound: not queued; the call is left to dispatch
                 left = 1;
                 jl_atomic_fetch_add_relaxed(&mc_left, 1);
-                member_trace(a, X, nT, nX, cmp, "left");
+                member_trace(a, X, args[3], args[4], args[2], "left");
                 continue;
             }
         }
         JL_LOCK(&jl_member_state_lock);
-        member_chain_put(a, X, nT, nX);
+        member_chain_put(a, X, args[3], args[4]);
         member_triple_push(&jl_member_pending, a, X, caller);
         JL_UNLOCK(&jl_member_state_lock);
-        member_trace(a, X, nT, nX, cmp, "queued");
+        member_trace(a, X, args[3], args[4], args[2], "queued");
     }
     JL_GC_POP();
     // the method cache's entry that the matching made for this call: lowered, so the call left to dispatch misses and
