@@ -375,8 +375,13 @@ function adjust_boundscheck!(inline_compact::IncrementalCompact, idx′::Int, st
     return nothing
 end
 
+# `join_rt`: the type of the value that joins the inlined body's returns, where the body has more than one. A plain
+# call's type is inferred from the callee, so it bounds every return: `nothing`, the call's type. A call whose type is
+# a declared result (an operation's split, a `Callable`'s in a closed build, compiler §7.2, §7.6) is a promise about
+# the call, checked after it, not a bound on the body: its caller passes the join of the body's returns
 function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector{Any},
-                         item::InliningTodo, boundscheck::Symbol, todo_bbs::Vector{Tuple{Int, Int}})
+                         item::InliningTodo, boundscheck::Symbol, todo_bbs::Vector{Tuple{Int, Int}},
+                         @nospecialize(join_rt = nothing))
     # Ok, do the inlining here
     inlined_at = compact.result[idx][:line]
     ssa_substitute = ir_prepare_inlining!(InsertHere(compact), compact, item.ir, item.spec_info, item.di, item.mi, inlined_at, argexprs)
@@ -461,7 +466,8 @@ function ir_inline_item!(compact::IncrementalCompact, idx::Int, argexprs::Vector
             return_value = pn.values[1]
         else
             return_value = insert_node_here!(compact,
-                NewInstruction(pn, argextype(SSAValue(idx), compact), compact.result[idx][:line]))
+                NewInstruction(pn, join_rt === nothing ? argextype(SSAValue(idx), compact) : join_rt,
+                               compact.result[idx][:line]))
         end
     end
     return_value
@@ -664,7 +670,10 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             end
         end
         if isa(case, InliningTodo)
-            val = ir_inline_item!(compact, idx, argexprs′, case, boundscheck, todo_bbs)
+            # (at a declared result the inlined body's value is typed by its own returns, so the tests below check it as
+            # a case not inlined: the instance's code, a constant's frame, the semi-concrete code alike, C-192, C-193)
+            val = ir_inline_item!(compact, idx, argexprs′, case, boundscheck, todo_bbs,
+                                  fallback_rt === nothing ? nothing : ir_result_type(case.ir))
         elseif isa(case, InvokeCase) && (bfp = split_branch_pointer(table, atype, mtype)) !== nothing
             # a split's branch not inlined: through the candidate's `:caller_world` pointer, with no edge
             p = insert_node_here!(compact, NewInstruction(bfp, Ptr{Cvoid}, line))
