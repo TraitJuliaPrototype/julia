@@ -741,38 +741,65 @@ function iterate_container(sv::InferenceState, @nospecialize(x), depth::Int)
     return nothing
 end
 
+# The assignments of slot `x` that reach statement `at` in the code as written (reaching definitions over the frame's
+# blocks), and whether a path from the method's start reaches it with none
+function slot_reaching_defs(sv::InferenceState, x::SlotNumber, at::Int)
+    src = sv.src
+    code = src.code
+    blocks = sv.cfg.blocks
+    assigns(i) = (st = code[i]; isexpr(st, :(=)) && st.args[1] == x)
+    defs = Int[]
+    at > 0 || return defs, true
+    b0 = block_for_inst(sv.cfg, at)
+    for i = (at - 1):-1:first(blocks[b0].stmts)
+        assigns(i) && (push!(defs, i); return defs, false)
+    end
+    fromstart = b0 == 1
+    seen = falses(length(blocks))
+    work = Int[p for p in blocks[b0].preds if p >= 1]
+    while !isempty(work)
+        b = pop!(work)
+        seen[b] && continue
+        seen[b] = true
+        found = false
+        for i = last(blocks[b].stmts):-1:first(blocks[b].stmts)
+            if assigns(i)
+                i in defs || push!(defs, i)
+                found = true
+                break
+            end
+        end
+        found && continue
+        b == 1 && (fromstart = true)
+        for p in blocks[b].preds
+            p >= 1 && !seen[p] && push!(work, p)
+        end
+    end
+    sort!(defs)
+    return defs, fromstart
+end
+
 function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int = 0)
     depth > 6 && return (:value,)
     src = sv.src
     def = sv.linfo.def
     nargs = def isa Method ? Int(def.nargs) : 0
     if x isa SlotNumber
-        if at > 0
-            b = block_for_inst(sv.cfg, at)
-            for i = (at - 1):-1:first(sv.cfg.blocks[b].stmts)
-                st = src.code[i]
-                (isexpr(st, :(=)) && st.args[1] == x) && return record_origin(sv, _assign_rhs(st, i), i, depth + 1)
-            end
-        end
-        n = 0; first_i = 0; T1 = nothing; joined = false
+        # the assignments of the variable that reach the statement: the last one before it in its block, else the last
+        # one of each block a path from the method's start reaches it through with no other assignment on the way (an
+        # argument where a path from the start has none)
+        defs, fromstart = slot_reaching_defs(sv, x, at)
+        isempty(defs) && return (fromstart && x.id <= nargs) ? (:argument, x.id) : (:value,)
         Ts = Any[]
-        for i = 1:length(src.code)
-            st = src.code[i]
-            if isexpr(st, :(=)) && st.args[1] == x
-                n += 1
-                t = widenconst(src.ssavaluetypes[i])
-                any(u -> u === t, Ts) || push!(Ts, t)
-                if first_i == 0
-                    first_i = i; T1 = t
-                elseif t !== T1
-                    joined = true
-                end
-            end
+        for i in defs
+            t = widenconst(src.ssavaluetypes[i])
+            any(u -> u === t, Ts) || push!(Ts, t)
         end
-        n == 0 && return x.id <= nargs ? (:argument, x.id) : (:value,)
+        (fromstart && x.id <= nargs) && (t = widenconst(sv.slottypes[x.id]); any(u -> u === t, Ts) || push!(Ts, t))
         # (a variable joined from paths of different types: the types it is assigned)
-        joined && return (:phi, x.id, Ts)
-        return record_origin(sv, _assign_rhs(src.code[first_i], first_i), first_i, depth + 1)
+        length(Ts) > 1 && return (:phi, x.id, Ts)
+        i = first(defs)
+        return record_origin(sv, _assign_rhs(src.code[i], i), i, depth + 1)
     elseif x isa Argument
         return (:argument, x.n)
     elseif x isa GlobalRef
