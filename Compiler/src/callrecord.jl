@@ -814,13 +814,14 @@ function record_origin(sv::InferenceState, @nospecialize(x), at::Int, depth::Int
             s = pending === nothing ? nothing : pending[x.id]
             c = (s === nothing || isempty((s::PendingStmt).calls)) ? nothing : (s::PendingStmt).calls[1]
             f = c === nothing ? nothing : c.f
-            # (a field read: `getfield`, or Base's `getproperty` of `x.f`; the compiler's own `getproperty` is `getfield`)
-            if (f === getfield || f === Base.getproperty) && length(st.args) >= 3
+            # (a field read: `getfield`, or Base's `getproperty` of `x.f`; the compiler's own `getproperty` is `getfield`.
+            # A module's property is a binding, no field: its value is the call's result)
+            O = c === nothing || length(c.argtypes) < 2 ? Any : widenconst(c.argtypes[2])
+            if (f === getfield || f === Base.getproperty) && length(st.args) >= 3 && !(O <: Module)
                 if f === getfield && length(st.args) >= 3 && st.args[3] === 1
                     C = iterate_container(sv, st.args[2], 0)
                     C === nothing || return (:element, x.id, C)
                 end
-                O = c === nothing || length(c.argtypes) < 2 ? Any : widenconst(c.argtypes[2])
                 nm = c === nothing || length(c.argtypes) < 3 ? nothing : c.argtypes[3]
                 return (:field, x.id, O, nm isa Const ? nm.val : nothing)
             elseif f === getindex && c !== nothing && length(c.argtypes) >= 2 &&
