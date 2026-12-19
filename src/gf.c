@@ -8515,9 +8515,24 @@ void call_cache_stats()
 // The member hook (compiler §10.4): hook(T, X) checks the member T of a pattern's membership in
 // the set X at its first use. The library sets it; it is rooted for the collectors.
 jl_value_t *jl_member_hook JL_GLOBALLY_ROOTED = NULL;
+// The member checks' report (`JULIA_MEMBER_CHECKS_REPORT=1`): at exit, on stderr, the checks the hook ran in this process
+// (by the compile queue, at a first use by dispatch), their answers, and the uses the queue left past its bound (§10.4)
+static _Atomic(size_t) mc_by_queue = 0, mc_at_dispatch = 0, mc_passed = 0, mc_failed = 0, mc_left = 0;
+static void jl_member_checks_report(void)
+{
+    jl_safe_printf("member checks: by the queue %zu, at dispatch %zu; passed %zu, failed %zu; uses left past the bound %zu\n",
+                   jl_atomic_load_relaxed(&mc_by_queue), jl_atomic_load_relaxed(&mc_at_dispatch),
+                   jl_atomic_load_relaxed(&mc_passed), jl_atomic_load_relaxed(&mc_failed),
+                   jl_atomic_load_relaxed(&mc_left));
+}
 JL_DLLEXPORT void jl_set_member_hook(jl_value_t *hook)
 {
     jl_member_hook = hook == jl_nothing ? NULL : hook;
+    static _Atomic(int) mc_report_registered = 0;
+    int expected = 0;
+    if (jl_member_hook != NULL && getenv("JULIA_MEMBER_CHECKS_REPORT") != NULL &&
+        jl_atomic_cmpswap(&mc_report_registered, &expected, 1))
+        atexit(jl_member_checks_report);
 }
 
 // Fully typed mode (compiler §2.7): the compiler puts a call of `jl_not_fully_typed` at the start of
@@ -9268,7 +9283,9 @@ JL_DLLEXPORT int jl_member_queue_drain(void)
         int ok = 1;
         member_check_enter();
         roots[5] = NULL;
+        jl_atomic_fetch_add_relaxed(&mc_by_queue, 1);
         ok = member_hook_apply_(&roots[1], 0, &roots[5]);
+        jl_atomic_fetch_add_relaxed(ok ? &mc_passed : &mc_failed, 1);
         ct->world_age = last_age;
         ran = 1;
         // the check ends only once its answer and the code it ends are in place (compiler §10.4): a task waiting for it
@@ -9500,10 +9517,15 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
                 member_state_put(roots[2], roots[3], jl_nothing);
             JL_UNLOCK(&jl_member_state_lock);
             member_check_enter();
+            int first = st == NULL || st == jl_false; // no answer kept, or a failure asked again: a check at a first use
+            if (first)
+                jl_atomic_fetch_add_relaxed(&mc_at_dispatch, 1);
             JL_TRY {
                 member_hook_apply_(&roots[1], 1, NULL);
             }
             JL_CATCH {
+                if (first)
+                    jl_atomic_fetch_add_relaxed(&mc_failed, 1);
                 if (st != jl_nothing)
                     member_state_fail(roots[2], roots[3], jl_current_exception(ct));
                 member_hook_uncache(tt);
@@ -9515,6 +9537,7 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
             }
             ct->world_age = last_age;
             if (st == NULL || st == jl_false) {
+                jl_atomic_fetch_add_relaxed(&mc_passed, 1);
                 member_state_set(roots[2], roots[3], jl_true);
                 if (st == jl_false)
                     member_passed_after_failure(roots[2], roots[3]);
