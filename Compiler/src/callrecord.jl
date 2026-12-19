@@ -1294,10 +1294,11 @@ callable_split(c::PendingCall) = !isempty(c.argtypes) && callable_set_type(widen
 # (open issue 287) An operation's split in a closed build: where a branch's result is not within the operation's declared
 # result, the build's inliner asserts it (`Core._declared_wider`, a warning every build names) or, where it is disjoint
 # from it, refuses the branch (`Core._declared_disjoint`, refused where the program asks), case by case
-# (`ir_inline_unionsplit!`, compiler §7.6). A case's result is the constant the inliner puts in place, else the result of
-# the code it runs: the instance's where it is invoked (`Any` where the instance has no code), the constant's frame's
-# where it is inlined. Whether a branch is inlined is the optimizer's, so both are read (the safe direction: a flag the
-# build's code may not need).
+# (`ir_inline_unionsplit!`, compiler §7.6). A case's result is the constant the inliner puts in place (a concrete result it
+# inlines, `may_inline_concrete_result`), else the result of the code it runs: the instance's where it is invoked (`Any`
+# where the instance has no code; a concrete result it does not inline is invoked at its edge), the constant's frame's or
+# the semi-concrete code's where it is inlined (`semiconcrete_result_item`). Whether a branch is inlined is the
+# optimizer's, so both are read (the safe direction: a flag the build's code may not need).
 function split_result_flags(info::SplitCallInfo, @nospecialize(owner), facts::Bool)
     drt = info.rt
     flags = UInt16(0)
@@ -1311,17 +1312,33 @@ function split_result_flags(info::SplitCallInfo, @nospecialize(owner), facts::Bo
         for i = 1:length(x.results)
             k += 1
             r = (cinfo === nothing || k > length(cinfo.results)) ? nothing : cinfo.results[k]
-            if r isa ConcreteResult && isdefined(r, :result)
-                flags |= split_case_flags(Core.Typeof(r.result), drt)
+            if r isa ConcreteResult
+                if may_inline_concrete_result(r)
+                    flags |= split_case_flags(Core.Typeof(r.result), drt)
+                else
+                    flags |= split_case_flags(r.edge.rettype, drt)
+                end
                 continue
             end
             t = match_target(x, i)
             ci = t isa CodeInstance ? t : t isa MethodInstance ? record_code_of(t, owner, facts) : nothing
             flags |= split_case_flags(ci isa CodeInstance ? ci.rettype : Any, drt)
             r isa ConstPropResult && (flags |= split_case_flags(widenconst(ignorelimited(r.result.result)), drt))
+            r isa SemiConcreteResult && (flags |= split_case_flags(ir_result_type(r.ir), drt))
         end
     end
     return flags
+end
+# the result of inlined code: the join of what its returns return (the type of the value the inlined body leaves)
+function ir_result_type(ir::IRCode)
+    T = Union{}
+    for i = 1:length(ir.stmts)
+        st = ir.stmts[i][:stmt]
+        (st isa ReturnNode && isdefined(st, :val)) || continue
+        t = widenconst(argextype(st.val, ir))
+        T = T === Union{} ? t : Union{T, t}
+    end
+    return T
 end
 split_case_flags(@nospecialize(T), @nospecialize(drt)) =
     declared_disjoint(T, drt) ? CRF_DISJOINT : T <: drt ? UInt16(0) : CRF_ASSERTED
