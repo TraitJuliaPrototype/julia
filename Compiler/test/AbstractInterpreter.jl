@@ -571,3 +571,58 @@ let interp = InvokeInterp()
     @test isa(result, String)
     @test contains(result, "[1] error(::Char, ::Char, ::Char, ::Char)")
 end
+
+# `conditional_change(interp, 𝕃ᵢ, currstate, condt, then_or_else)`: a branch's refinement of its slot is a transfer
+# function an external interpreter overloads for its own type
+# ================================================================================================================
+
+# reached at both branches: an interpreter that drops every refinement
+@newinterp DropRefinementInterp
+Compiler.conditional_change(::DropRefinementInterp, 𝕃ᵢ::Compiler.AbstractLattice, currstate::Compiler.VarTable,
+                            condt::Compiler.Conditional, then_or_else::Bool) = nothing
+refine_then(x::Union{Int,Nothing}) = x isa Int ? x : 0
+refine_else(x::Union{Int,Nothing}) = x isa Nothing ? 0 : x
+@test Base.infer_return_type(refine_then, (Union{Int,Nothing},)) === Int
+@test Base.infer_return_type(refine_else, (Union{Int,Nothing},)) === Int
+@test Base.infer_return_type(refine_then, (Union{Int,Nothing},); interp=DropRefinementInterp()) === Union{Int,Nothing}
+@test Base.infer_return_type(refine_else, (Union{Int,Nothing},); interp=DropRefinementInterp()) === Union{Int,Nothing}
+
+# an interpreter that keeps a refinement the default drops: its `isa` at a placeholder value (a concrete type that
+# stands for any type) narrows the slot to the tested type, which is not below the placeholder in the lattice
+struct RefinementPlaceholder end
+function placeholder_isa(@nospecialize(f), arginfo::Compiler.ArgInfo, sv::Compiler.AbsIntState)
+    (; fargs, argtypes) = arginfo
+    (f === isa && length(argtypes) == 3 && fargs !== nothing &&
+     Compiler.widenconst(argtypes[2]) === RefinementPlaceholder && argtypes[3] isa Compiler.Const) || return nothing
+    slot = Compiler.ssa_def_slot(fargs[2], sv)
+    slot isa Core.SlotNumber || return Bool
+    return Compiler.Conditional(slot, argtypes[3].val, RefinementPlaceholder)
+end
+@newinterp DropsPlaceholderRefinementInterp
+@newinterp KeepsPlaceholderRefinementInterp
+for Interp in (DropsPlaceholderRefinementInterp, KeepsPlaceholderRefinementInterp)
+    @eval function Compiler.abstract_call_builtin(interp::$Interp, f::Core.Builtin, arginfo::Compiler.ArgInfo,
+                                                  sv::Compiler.AbsIntState)
+        c = placeholder_isa(f, arginfo, sv)
+        c === nothing || return c
+        return @invoke Compiler.abstract_call_builtin(interp::Compiler.AbstractInterpreter, f::Core.Builtin,
+                                                      arginfo::Compiler.ArgInfo, sv::Compiler.AbsIntState)
+    end
+end
+function Compiler.conditional_change(interp::KeepsPlaceholderRefinementInterp, 𝕃ᵢ::Compiler.AbstractLattice,
+                                     currstate::Compiler.VarTable, condt::Compiler.Conditional, then_or_else::Bool)
+    change = @invoke Compiler.conditional_change(interp::Compiler.AbstractInterpreter, 𝕃ᵢ::Compiler.AbstractLattice,
+                                                 currstate::Compiler.VarTable, condt::Compiler.Conditional, then_or_else::Bool)
+    change === nothing || return change
+    newtyp = then_or_else ? condt.thentype : condt.elsetype
+    return Compiler.StateUpdate(Core.SlotNumber(condt.slot), Compiler.VarState(newtyp, currstate[condt.slot].undef), true)
+end
+refine_placeholder(x) = x isa Int ? x : 0
+# the default drops the refinement: the branch reads the placeholder
+@test Base.infer_return_type(refine_placeholder, (RefinementPlaceholder,);
+                             interp=DropsPlaceholderRefinementInterp()) === Union{Int,RefinementPlaceholder}
+# the interpreter's own rule keeps it
+@test Base.infer_return_type(refine_placeholder, (RefinementPlaceholder,);
+                             interp=KeepsPlaceholderRefinementInterp()) === Int
+# the native interpreter folds the test at the placeholder's own type
+@test Base.infer_return_type(refine_placeholder, (RefinementPlaceholder,)) === Int
