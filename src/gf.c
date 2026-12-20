@@ -9308,17 +9308,6 @@ static int box_member_arg(jl_value_t *a, jl_value_t *S)
 // a set's member is noted only where the type is in the set. A member of the Union that holds a type variable of the
 // signature cannot be asked alone; there the match itself is asked whether it holds with no membership at all (C-197).
 // Each (member type, the set's wrapper) is pushed once to the vector `*out`, made at its first pair (the caller roots it).
-static void member_pairs_push(jl_value_t **out, jl_value_t *a, jl_value_t *X)
-{
-    if (*out == NULL)
-        *out = (jl_value_t*)jl_alloc_vec_any(0);
-    jl_array_t *l = (jl_array_t*)*out;
-    for (size_t i = 0; i + 1 < jl_array_nrows(l); i += 2)
-        if (jl_array_ptr_ref(l, i) == a && jl_array_ptr_ref(l, i + 1) == X)
-            return;
-    jl_array_ptr_1d_push(l, a);
-    jl_array_ptr_1d_push(l, X);
-}
 // the walk's state: the members to concrete types (inference) or any type (dispatch); the pairs; the call's types and the
 // method's signature, whole, for the one question asked of the match itself (below), whose answer is kept once asked
 struct member_pairs_env {
@@ -9328,6 +9317,18 @@ struct member_pairs_env {
     jl_value_t *msig;
     int declared; // -1 not asked yet; else whether the match holds with no membership (jl_subtype_declared)
 };
+static void member_pairs_push(struct member_pairs_env *env, jl_value_t *a, jl_value_t *X)
+{
+    if (*env->out == NULL)
+        *env->out = (jl_value_t*)jl_alloc_vec_any(0);
+    jl_array_t *l = (jl_array_t*)*env->out;
+    JL_GC_PROMISE_ROOTED(l); // a slot of the caller's GC frame, which env->out points to
+    for (size_t i = 0; i + 1 < jl_array_nrows(l); i += 2)
+        if (jl_array_ptr_ref(l, i) == a && jl_array_ptr_ref(l, i + 1) == X)
+            return;
+    jl_array_ptr_1d_push(l, a);
+    jl_array_ptr_1d_push(l, X);
+}
 static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, struct member_pairs_env *env);
 // the parameters of the tuple `a` from `first` against the tuple `p`, a vararg's element at each place past its own
 static void member_pairs_tuple(jl_value_t *a, jl_value_t *p, size_t first, int chosen, struct member_pairs_env *env)
@@ -9395,7 +9396,7 @@ static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, struct mem
     if (pd->name->open_set) {
         jl_value_t *X = pd->name->wrapper;
         if ((!env->concrete || jl_is_concrete_type(a)) && chain_has_memberships(a) && (!chosen || jl_subtype(a, X)))
-            member_pairs_push(env->out, a, X);
+            member_pairs_push(env, a, X);
         return;
     }
     if (jl_is_all_type(p)) {
