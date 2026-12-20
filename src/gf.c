@@ -9617,8 +9617,13 @@ static int member_cache_allowed(jl_tupletype_t *tt, jl_method_t *m, jl_svec_t *s
     if (boxS != NULL && box_member_arg(jl_tparam(tt, 1), boxS)) {
         jl_value_t *sets[8];
         size_t k = box_sets(boxS, sets, 8);
-        for (size_t i = 0; i < k; i++)
-            member_pairs_push(&env, jl_tparam(tt, 1), sets[i]);
+        jl_value_t *a = jl_tparam(tt, 1);
+        JL_GC_PROMISE_ROOTED(a); // a parameter of `tt`, which the caller roots
+        for (size_t i = 0; i < k; i++) {
+            jl_value_t *X = sets[i];
+            JL_GC_PROMISE_ROOTED(X); // a set's wrapper, rooted by its type name
+            member_pairs_push(&env, a, X);
+        }
     }
     int ok = 1;
     if (roots[0] != NULL) {
