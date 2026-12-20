@@ -9379,12 +9379,18 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
             continue;
         member_note_pair(a, ((jl_datatype_t*)p)->name->wrapper, caller, caller_mi, more_complex, args, &failed, &left);
     }
-    if (boxS != NULL && box_member_arg(jl_tparam(spec, 1), boxS)) {
-        jl_value_t *sets[8];
-        size_t k = box_sets(boxS, sets, 8);
-        // (the sets' wrappers are rooted by their type names; the member by `spec`)
-        for (size_t i = 0; i < k; i++)
-            member_note_pair(jl_tparam(spec, 1), sets[i], caller, caller_mi, more_complex, args, &failed, &left);
+    if (boxS != NULL) {
+        JL_GC_PROMISE_ROOTED(boxS); // a parameter of the call's types, which the caller roots
+        jl_value_t *a = jl_tparam(spec, 1);
+        if (box_member_arg(a, boxS)) {
+            jl_value_t *sets[8];
+            size_t k = box_sets(boxS, sets, 8);
+            for (size_t i = 0; i < k; i++) {
+                jl_value_t *X = sets[i];
+                JL_GC_PROMISE_ROOTED(X); // a set's wrapper, rooted by its type name
+                member_note_pair(a, X, caller, caller_mi, more_complex, args, &failed, &left);
+            }
+        }
     }
     JL_GC_POP();
     // the method cache's entry that the matching made for this call: lowered, so the call left to dispatch misses and
@@ -9877,6 +9883,9 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
     // the box's constructor at a member (traits §5.10, §7.7): making the box uses the member's membership in its sets,
     // checked here at its first use as at a method at the set
     jl_value_t *boxS = box_constructor_set((jl_value_t*)tt);
+    if (boxS != NULL) {
+        JL_GC_PROMISE_ROOTED(boxS); // a parameter of `tt`, which the caller roots
+    }
     if (boxS != NULL && box_member_arg(jl_tparam(tt, 1), boxS)) {
         jl_value_t *sets[8];
         size_t k = box_sets(boxS, sets, 8);
