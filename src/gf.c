@@ -520,6 +520,8 @@ static int member_in_check(void);
 static int member_check_innermost(jl_task_t *ct, jl_value_t **T, jl_value_t **X) JL_NOTSAFEPOINT;
 static int member_wait_queue(void);
 static int member_code_ended(jl_code_instance_t *ci);
+// whether a member's failed check has ended code in every world (compiler §10.4); set under world_counter_lock
+static _Atomic(int) member_ended_any = 0;
 static void member_end_resting_code(jl_code_instance_t *ci);
 static void member_ended_at_fill(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
@@ -658,10 +660,24 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
         jl_atomic_fetch_add(&member_inferring, -1);
         again |= member_wait_queue(); // checks in progress on another thread: looked up again once they end
     }
-    // code that rests on code a failed check ended (compiler §10.4) is ended too before it is looked up again: inferred
-    // while the check ran, it took the ended code's answer, and a cache that still holds it would return it
-    if (again && ci != NULL && member_code_ended(ci))
+    // the compile hands out no code that rests on code a failed check ended (compiler §10.4), whichever drain failed
+    // it, this one or an earlier one: inferred before the failure (the drain follows inference), the code took the
+    // ended code's answer, and inference emitted it with its callees to the JIT (add_codeinsts_to_jit!). It is ended
+    // in every world, and the compile infers again; a cache that still held it would return it.
+    // Top-level code keeps no edges (Julia stores none for a block), so what it folded is not recorded: it is ended
+    // wherever its compile's queue failed a use or waited for another task's checks. It is inferred once, from a
+    // source its inference consumes, so its ended code is returned, and the block is inferred again from a copy of
+    // its source (jl_toplevel_eval_flex).
+    int toplevel = !jl_is_method(mi->def.method);
+    if (ci != NULL && ((toplevel && again) ||
+                       ((again || jl_atomic_load_relaxed(&member_ended_any)) && member_code_ended(ci)))) {
         member_end_resting_code(ci);
+        // inferred again only where the ending took: the next inference then finds no code to return
+        if (jl_atomic_load_relaxed(&ci->max_world) < jl_atomic_load_relaxed(&ci->min_world))
+            again = 1;
+    }
+    if (toplevel)
+        again = 0;
     JL_GC_POP();
     JL_GC_POP();
     if (again)
@@ -1906,6 +1922,55 @@ static inline jl_typemap_entry_t *lookup_leafcache(jl_genericmemory_t *leafcache
 }
 static jl_value_t *box_constructor_set(jl_value_t *tt);
 static int member_cache_allowed(jl_tupletype_t *tt, jl_method_t *m, jl_svec_t *sparams);
+// The entry of a call `tt` at a method whose signature `sig` names a set (compiler §10.4): the call's own types at each
+// position whose declared type names a set, Julia's compileable types (`wide`) at the others. NULL where that is the
+// call's own types throughout, or where `wide` folds into a vararg a tail whose declared type names a set.
+static jl_value_t *member_cache_sig(jl_tupletype_t *tt, jl_tupletype_t *wide, jl_value_t *sig)
+{
+    jl_value_t *sigu = jl_unwrap_unionall(sig);
+    if (!jl_is_datatype(sigu))
+        return NULL;
+    size_t nd = jl_nparams(sigu), nt = jl_nparams(tt), nw = jl_nparams(wide);
+    int sigva = nd > 0 && jl_is_vararg(jl_tparam(sigu, nd - 1));
+    jl_svec_t *p = NULL;
+    jl_value_t *res = NULL;
+    JL_GC_PUSH2(&p, &res);
+    int changed = 0, wider = 0, ok = 1;
+    for (size_t i = 0; i < nw && ok; i++) {
+        jl_value_t *w = jl_tparam(wide, i);
+        jl_value_t *d = sigva && i + 1 >= nd ? jl_tparam(sigu, nd - 1) : i < nd ? jl_tparam(sigu, i) : NULL;
+        if (d == NULL) {
+            ok = 0;
+            break;
+        }
+        int atset = jl_has_open_set_in(d);
+        if (jl_is_vararg(w)) {          // a tail folded into a vararg: wider only where no set types it
+            ok = !atset;
+            wider = 1;
+            continue;
+        }
+        jl_value_t *t = i < nt ? jl_tparam(tt, i) : NULL;
+        if (t == NULL || jl_is_vararg(t)) {
+            ok = 0;
+            break;
+        }
+        if (jl_egal(t, w))
+            continue;
+        if (atset) {
+            if (p == NULL)
+                p = jl_svec_copy(wide->parameters);
+            jl_svecset(p, i, t);
+            changed = 1;
+        }
+        else {
+            wider = 1;
+        }
+    }
+    if (ok && wider)
+        res = changed ? jl_apply_tuple_type(p, 1) : (jl_value_t*)wide;
+    JL_GC_POP();
+    return res;
+}
 jl_method_instance_t *cache_method(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_tupletype_t *tt, // the original tupletype of the signature
@@ -1960,7 +2025,8 @@ jl_method_instance_t *cache_method(
     jl_value_t *temp2 = NULL;
     jl_value_t *temp3 = NULL;
     jl_svec_t *newparams = NULL;
-    JL_GC_PUSH5(&temp, &temp2, &temp3, &newmeth, &newparams);
+    jl_value_t *cachesig = NULL;
+    JL_GC_PUSH6(&temp, &temp2, &temp3, &newmeth, &newparams, &cachesig);
 
     // Consider if we can cache with the preferred compile signature
     // so that we can minimize the number of required cache entries.
@@ -1997,15 +2063,22 @@ jl_method_instance_t *cache_method(
         cache_with_orig = 1;
     if (jl_member_hook != NULL && (jl_has_open_set_in(definition->sig) || box_constructor_set((jl_value_t*)tt) != NULL)) {
         // the cache invariant (compiler §10.4; member_cache_allowed): no entry is made for a call whose match rests on a
-        // member whose check has not passed, and an entry of a method at a set (or of the box's constructor) is the
-        // call's own types, never wider: a member's first use is served by no other member's entry. The instance is the
-        // compileable signature's all the same.
+        // member whose check has not passed, and an entry of a method at a set is the call's own types at each of the
+        // set's positions (the box's constructor: at every position): a member's first use is served by no other
+        // member's entry. A position whose declared type names no set is as wide as Julia makes it, with Julia's
+        // guards; the match's static parameters are the call's (jl_compilation_sig's condition), so the entry serves
+        // only calls whose pairs are this call's. The instance is the compileable signature's all the same.
         if (!member_cache_allowed(tt, definition, sparams)) {
             JL_GC_POP();
             if (mc) JL_UNLOCK(&mc->writelock);
             return newmeth;
         }
-        cache_with_orig = 1;
+        if (!cache_with_orig && box_constructor_set((jl_value_t*)tt) == NULL)
+            cachesig = member_cache_sig(tt, compilationsig, definition->sig);
+        if (cachesig == NULL)
+            cache_with_orig = 1;
+        else
+            compilationsig = (jl_tupletype_t*)cachesig;
     }
 
     // Capture world counter at start to detect races
@@ -2202,8 +2275,6 @@ jl_method_instance_t *cache_method(
     return newmeth;
 }
 
-// whether a member's failed check has ended code in every world (compiler §10.4); set under world_counter_lock
-static _Atomic(int) member_ended_any = 0;
 JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, size_t validated_world)
 {
     size_t current_world = jl_atomic_load_relaxed(&jl_world_counter);
@@ -9830,8 +9901,12 @@ static void member_end_resting_code(jl_code_instance_t *ci)
     jl_atomic_fetch_or(&ci->flags, JL_CI_FLAGS_MEMBER_ENDED);
     jl_fence();
     size_t mn = jl_atomic_load_relaxed(&ci->min_world);
-    if (jl_atomic_load_relaxed(&ci->max_world) >= mn)
-        invalidate_code_instance(ci, mn - 1, 1);
+    if (mn > 0 && jl_atomic_load_relaxed(&ci->max_world) >= mn) {
+        if (jl_is_method(jl_get_ci_mi(ci)->def.method))
+            invalidate_code_instance(ci, mn - 1, 1);
+        else    // top-level code (a block compiled as a thunk): no method and no backedges, so its own range ends here
+            jl_atomic_store_release(&ci->max_world, mn - 1);
+    }
     JL_UNLOCK(&world_counter_lock);
 }
 

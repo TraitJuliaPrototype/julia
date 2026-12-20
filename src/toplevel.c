@@ -744,7 +744,23 @@ JL_DLLEXPORT jl_value_t *jl_toplevel_eval_flex(jl_module_t *JL_NONNULL m, jl_val
         size_t world = jl_atomic_load_acquire(&jl_world_counter);
         ct->world_age = world;
         if (!has_defs && jl_get_module_infer(m) != 0) {
-            (void)jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
+            // the compile hands out no code that rests on code a member's failed check ended (compiler §10.4): the
+            // block's inference drains the queue, and a failure there ends the block's code, which inference consumed
+            // its source to make. While the member hook is installed a copy of the source is kept, and the block is
+            // inferred again from it until its code stands; plain code infers the block once, as before
+            jl_code_info_t *thk0 = NULL;
+            JL_GC_PUSH1(&thk0);
+            if (jl_member_hook != NULL)
+                thk0 = (jl_code_info_t*)jl_copy_ast((jl_value_t*)thk);
+            jl_code_instance_t *ci = jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
+            while (thk0 != NULL && ci != NULL &&
+                   jl_atomic_load_relaxed(&ci->max_world) < jl_atomic_load_relaxed(&ci->min_world)) {
+                thk = thk0;
+                thk0 = (jl_code_info_t*)jl_copy_ast((jl_value_t*)thk);
+                mfunc = jl_method_instance_for_thunk(thk, m);
+                ci = jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
+            }
+            JL_GC_POP();
         }
         result = jl_invoke(/*func*/NULL, /*args*/NULL, /*nargs*/0, mfunc);
         ct->world_age = last_age;
