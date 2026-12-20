@@ -9305,8 +9305,9 @@ static int box_member_arg(jl_value_t *a, jl_value_t *S)
 // vararg's element, a component of an intersection. The member is the call's type at that place: a concrete type (any
 // type where `concrete` is 0: a type value at dispatch) with membership entries on its chain. Below a Union the match
 // chooses: where the call's type falls under a member of the Union that holds no set, the match uses no membership, and
-// a set's member is noted only where the type is in the set. Each (member type, the set's wrapper) is pushed once to
-// the vector `*out`, made at its first pair (the caller roots it).
+// a set's member is noted only where the type is in the set. A member of the Union that holds a type variable of the
+// signature cannot be asked alone; there the match itself is asked whether it holds with no membership at all (C-197).
+// Each (member type, the set's wrapper) is pushed once to the vector `*out`, made at its first pair (the caller roots it).
 static void member_pairs_push(jl_value_t **out, jl_value_t *a, jl_value_t *X)
 {
     if (*out == NULL)
@@ -9318,9 +9319,18 @@ static void member_pairs_push(jl_value_t **out, jl_value_t *a, jl_value_t *X)
     jl_array_ptr_1d_push(l, a);
     jl_array_ptr_1d_push(l, X);
 }
-static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, int concrete, jl_value_t **out);
+// the walk's state: the members to concrete types (inference) or any type (dispatch); the pairs; the call's types and the
+// method's signature, whole, for the one question asked of the match itself (below), whose answer is kept once asked
+struct member_pairs_env {
+    int concrete;
+    jl_value_t **out;
+    jl_value_t *call;
+    jl_value_t *msig;
+    int declared; // -1 not asked yet; else whether the match holds with no membership (jl_subtype_declared)
+};
+static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, struct member_pairs_env *env);
 // the parameters of the tuple `a` from `first` against the tuple `p`, a vararg's element at each place past its own
-static void member_pairs_tuple(jl_value_t *a, jl_value_t *p, size_t first, int chosen, int concrete, jl_value_t **out)
+static void member_pairs_tuple(jl_value_t *a, jl_value_t *p, size_t first, int chosen, struct member_pairs_env *env)
 {
     size_t n = jl_nparams(a), np = jl_nparams(p);
     for (size_t i = first; i < n && np > 0; i++) {
@@ -9334,10 +9344,10 @@ static void member_pairs_tuple(jl_value_t *a, jl_value_t *p, size_t first, int c
         if (jl_is_vararg(ai))
             ai = jl_unwrap_vararg(ai); // (an inferred call's tail of unknown length)
         if (q != NULL && ai != NULL)
-            member_pairs_at(ai, q, chosen, concrete, out);
+            member_pairs_at(ai, q, chosen, env);
     }
 }
-static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, int concrete, jl_value_t **out)
+static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, struct member_pairs_env *env)
 {
     while (jl_is_typevar(p) || jl_is_unionall(p))
         p = jl_is_typevar(p) ? ((jl_tvar_t*)p)->ub : ((jl_unionall_t*)p)->body;
@@ -9347,8 +9357,8 @@ static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, int concre
         a = ((jl_unionall_t*)a)->body;
     if (jl_is_uniontype(a)) {
         // (an inferred type not split: each of its members is matched)
-        member_pairs_at(((jl_uniontype_t*)a)->a, p, chosen, concrete, out);
-        member_pairs_at(((jl_uniontype_t*)a)->b, p, chosen, concrete, out);
+        member_pairs_at(((jl_uniontype_t*)a)->a, p, chosen, env);
+        member_pairs_at(((jl_uniontype_t*)a)->b, p, chosen, env);
         return;
     }
     if (!jl_is_datatype(a))
@@ -9357,13 +9367,25 @@ static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, int concre
         int k, nu = jl_count_union_components(p);
         for (k = 0; k < nu; k++) {
             jl_value_t *c = jl_nth_union_component(p, k);
-            if (!jl_has_open_set_in(c) && !jl_has_free_typevars(c) && !jl_has_free_typevars(a) && jl_subtype(a, c))
-                return; // the match uses no membership here
+            if (jl_has_open_set_in(c))
+                continue;
+            if (!jl_has_free_typevars(c) && !jl_has_free_typevars(a)) {
+                if (jl_subtype(a, c))
+                    return; // the match uses no membership here
+            }
+            else {
+                // a member of the Union with a type variable of the signature: subtyping at a free variable does not
+                // answer, so the match itself is asked once whether it holds with no membership at all (C-197)
+                if (env->declared < 0)
+                    env->declared = jl_subtype_declared(env->call, env->msig);
+                if (env->declared)
+                    return;
+            }
         }
         for (k = 0; k < nu; k++) {
             jl_value_t *c = jl_nth_union_component(p, k);
             if (jl_has_open_set_in(c))
-                member_pairs_at(a, c, 1, concrete, out);
+                member_pairs_at(a, c, 1, env);
         }
         return;
     }
@@ -9372,14 +9394,14 @@ static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, int concre
     jl_datatype_t *pd = (jl_datatype_t*)p;
     if (pd->name->open_set) {
         jl_value_t *X = pd->name->wrapper;
-        if ((!concrete || jl_is_concrete_type(a)) && chain_has_memberships(a) && (!chosen || jl_subtype(a, X)))
-            member_pairs_push(out, a, X);
+        if ((!env->concrete || jl_is_concrete_type(a)) && chain_has_memberships(a) && (!chosen || jl_subtype(a, X)))
+            member_pairs_push(env->out, a, X);
         return;
     }
     if (jl_is_all_type(p)) {
         jl_value_t *tup = jl_tparam0(p);
         for (size_t i = 0; jl_is_tuple_type(tup) && i < jl_nparams(tup); i++)
-            member_pairs_at(a, jl_tparam(tup, i), chosen, concrete, out);
+            member_pairs_at(a, jl_tparam(tup, i), chosen, env);
         return;
     }
     jl_datatype_t *ad = (jl_datatype_t*)a;
@@ -9388,12 +9410,12 @@ static void member_pairs_at(jl_value_t *a, jl_value_t *p, int chosen, int concre
     if (ad == NULL || ad->name != pd->name)
         return;
     if (jl_is_tuple_type(pd)) {
-        member_pairs_tuple((jl_value_t*)ad, p, 0, chosen, concrete, out);
+        member_pairs_tuple((jl_value_t*)ad, p, 0, chosen, env);
         return;
     }
     size_t n = jl_nparams(ad) < jl_nparams(pd) ? jl_nparams(ad) : jl_nparams(pd);
     for (size_t i = 0; i < n; i++)
-        member_pairs_at(jl_tparam(ad, i), jl_tparam(pd, i), chosen, concrete, out);
+        member_pairs_at(jl_tparam(ad, i), jl_tparam(pd, i), chosen, env);
 }
 
 // Inference, at a call it resolves to the method `m` at the signature `spec`, from the code of `caller`: 1 where a
@@ -9481,6 +9503,7 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
     // the user is the code being inferred (a CodeInstance, cached or not), or its MethodInstance; the failed users are
     // kept by their MethodInstance, whose code is compiled again once the check passes
     jl_value_t *caller_mi = jl_is_code_instance(caller) ? (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)caller) : caller;
+    jl_value_t *spec0 = spec;
     spec = jl_unwrap_unionall(spec);
     jl_value_t *sig = jl_unwrap_unionall((jl_value_t*)m->sig);
     if (!jl_is_datatype(spec) || !jl_is_datatype(sig))
@@ -9491,8 +9514,10 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
     jl_value_t **args;
     // the measure's call (the measure, the member, the type compared with, the noter's type), the noter's set; the pairs
     JL_GC_PUSHARGS(args, 6);
-    if (boxS == NULL)
-        member_pairs_tuple(spec, sig, 1, 0, 1, &args[5]);
+    if (boxS == NULL) {
+        struct member_pairs_env env = {1, &args[5], spec0, m->sig, -1};
+        member_pairs_tuple(spec, sig, 1, 0, &env);
+    }
     for (size_t i = 0; args[5] != NULL && i + 1 < jl_array_nrows((jl_array_t*)args[5]); i += 2) {
         jl_value_t *a = jl_array_ptr_ref((jl_array_t*)args[5], i), *X = jl_array_ptr_ref((jl_array_t*)args[5], i + 1);
         JL_GC_PROMISE_ROOTED(a); // held by the pairs, rooted in args[5], which only grows
@@ -10001,7 +10026,8 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
     jl_value_t *sig = jl_unwrap_unionall((jl_value_t*)method->sig);
     if (jl_has_open_set_in(sig) && jl_is_datatype(sig) && jl_nparams(sig) > 0) {
         // each (member type, set) the match rests on, at any depth of the method's signature (member_pairs_at)
-        member_pairs_tuple((jl_value_t*)tt, sig, 1, 0, 0, &roots[4]);
+        struct member_pairs_env env = {0, &roots[4], (jl_value_t*)tt, method->sig, -1};
+        member_pairs_tuple((jl_value_t*)tt, sig, 1, 0, &env);
         for (size_t i = 0; roots[4] != NULL && i + 1 < jl_array_nrows((jl_array_t*)roots[4]); i += 2) {
             roots[2] = jl_array_ptr_ref((jl_array_t*)roots[4], i);
             roots[3] = jl_array_ptr_ref((jl_array_t*)roots[4], i + 1);
