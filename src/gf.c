@@ -9207,14 +9207,145 @@ static jl_value_t *member_note_comparison(jl_value_t *t, jl_value_t *X, jl_value
     return NULL;
 }
 
+// The box's constructor (traits §5.10, §7.7): making `Dynamic{S}(x)` is a use of `x`'s membership in each set of `S`,
+// as a call that a method at the set serves is. The set instance or intersection `S` of a call `Tuple{Type{Dynamic{S}},
+// T}`, or NULL where the call is no box's constructor at a set. The box's type is Core's `Dynamic`, known by its name.
+static jl_sym_t *box_sym_dynamic = NULL, *box_sym_compiled = NULL;
+static int box_kept_name(jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    return tn->module == jl_core_module && box_sym_dynamic != NULL &&
+           (tn->name == box_sym_dynamic || tn->name == box_sym_compiled);
+}
+static jl_value_t *box_constructor_set(jl_value_t *tt)
+{
+    if (box_sym_dynamic == NULL) {
+        box_sym_compiled = jl_symbol("Compiled");
+        box_sym_dynamic = jl_symbol("Dynamic");
+    }
+    tt = jl_unwrap_unionall(tt);
+    if (!jl_is_datatype(tt) || jl_nparams(tt) != 2)
+        return NULL;
+    jl_value_t *f = jl_tparam0(tt);
+    if (!jl_is_type_type(f))
+        return NULL;
+    jl_value_t *D = jl_tparam0(f);
+    if (!jl_is_datatype(D) || jl_nparams(D) != 1 || ((jl_datatype_t*)D)->name->name != box_sym_dynamic ||
+            ((jl_datatype_t*)D)->name->module != jl_core_module)
+        return NULL;
+    jl_value_t *S = jl_tparam0(D);
+    if (!jl_is_datatype(S) || !((jl_datatype_t*)S)->has_open_set)
+        return NULL;
+    return S;
+}
+// The sets whose memberships a box of `S` uses (each component of an intersection), as the sets' wrappers, which key a
+// member's answer: at most `max`. A kept form's object was boxed where it was made: a box given a box or a wrapper uses
+// no membership of its own.
+static size_t box_sets(jl_value_t *S, jl_value_t **out, size_t max) JL_NOTSAFEPOINT
+{
+    size_t n = 0;
+    if (jl_is_all_type(S)) {
+        jl_value_t *tup = jl_tparam0(S);
+        for (size_t i = 0; jl_is_tuple_type(tup) && i < jl_nparams(tup) && n < max; i++) {
+            jl_value_t *c = jl_unwrap_unionall(jl_tparam(tup, i));
+            if (jl_is_datatype(c) && ((jl_datatype_t*)c)->name->open_set)
+                out[n++] = ((jl_datatype_t*)c)->name->wrapper;
+        }
+    }
+    else if (((jl_datatype_t*)S)->name->open_set && max > 0) {
+        out[n++] = ((jl_datatype_t*)S)->name->wrapper;
+    }
+    return n;
+}
+// whether the box's argument `a` is a member to note at a box of `S`: a concrete type through a membership, not a kept
+// form, and a member of `S` (else the box raises its `TypeError`, and no membership is used)
+static int box_member_arg(jl_value_t *a, jl_value_t *S)
+{
+    if (!jl_is_concrete_type(a) || !chain_has_memberships(a) || box_kept_name(((jl_datatype_t*)a)->name))
+        return 0;
+    return jl_subtype(a, S);
+}
+
 // Inference, at a call it resolves to the method `m` at the signature `spec`, from the code of `caller`: 1 where a
 // member's check has failed, so the call is left to dispatch, which raises the failure. A member with no answer yet is
 // noted for the compile queue, which asks the hook before the code runs; 2 where such a member, noted inside a check,
 // stands past the queue's bound (`member_note_comparison`, `more_complex` the compiler's measure): it is not queued,
 // and the call is left to dispatch, which asks the hook at the member's first use (compiler §10.4).
+// One (member type `a`, set `X`) of the call (jl_member_note_use, below): its answer read, or the member noted for the
+// queue; `*failed` or `*left` set as the call's answer. `args` the five roots of the caller's frame.
+static void member_note_pair(jl_value_t *a, jl_value_t *X, jl_value_t *caller, jl_value_t *caller_mi,
+                             jl_value_t *more_complex, jl_value_t **args, int *failed, int *left)
+{
+    jl_task_t *ct = jl_current_task;
+    jl_value_t *nT = jl_nothing, *nX = jl_nothing, *t0, *x0;
+    int decide = 0;
+    args[2] = NULL;
+    args[3] = args[4] = jl_nothing;
+    JL_LOCK(&jl_member_state_lock);
+    jl_value_t *st = member_state_get(a, X);
+    if (st == jl_false) {
+        *failed = 1;
+        if (jl_is_method_instance(caller_mi))
+            member_triple_push(&jl_member_failed_users, a, X, caller_mi);
+    }
+    else if (st == NULL && more_complex != NULL && !member_chain_get(a, X, &t0, &x0) &&
+             member_check_innermost(ct, &nT, &nX)) {
+        // a member no note has queued yet, noted inside a check: queued within the bound. The noter's type and set are
+        // this task's own entry of jl_member_check_tasks (rooted by both collectors), which only this task removes,
+        // at its check's end; the type compared with is that entry's or one jl_member_chain holds, whose entries are
+        // never removed. All three are rooted in this frame before the lock's release, a safepoint, and what follows
+        // reads them there
+        JL_GC_PROMISE_ROOTED(nT);
+        JL_GC_PROMISE_ROOTED(nX);
+        args[2] = member_note_comparison(a, X, nT, nX);
+        args[3] = nT;
+        args[4] = nX;
+        decide = 1;
+    }
+    else if (st != jl_true) {
+        if (st == NULL && !member_chain_get(a, X, &t0, &x0)) {
+            member_chain_put(a, X, jl_nothing, jl_nothing); // a root: noted inside no check
+            decide = -1;
+        }
+        member_triple_push(&jl_member_pending, a, X, caller);
+    }
+    JL_UNLOCK(&jl_member_state_lock);
+    if (decide == -1)
+        member_trace(a, X, jl_nothing, jl_nothing, NULL, "queued");
+    if (decide != 1)
+        return;
+    if (args[2] != NULL) {
+        // more_complex(t, the type compared with, the noter's type): args[0..3]; args[4] the noter's set
+        args[0] = more_complex;
+        args[1] = a;
+        volatile int more = 0;
+        JL_TRY {
+            more = jl_apply(args, 4) == jl_true;
+        }
+        JL_CATCH {
+            more = 0; // (the measure raised: queued, as without a bound)
+        }
+        if (more) {
+            // past the bound: not queued; the call is left to dispatch
+            *left = 1;
+            jl_atomic_fetch_add_relaxed(&mc_left, 1);
+            member_trace(a, X, args[3], args[4], args[2], "left");
+            return;
+        }
+    }
+    JL_LOCK(&jl_member_state_lock);
+    member_chain_put(a, X, args[3], args[4]);
+    member_triple_push(&jl_member_pending, a, X, caller);
+    JL_UNLOCK(&jl_member_state_lock);
+    member_trace(a, X, args[3], args[4], args[2], "queued");
+}
+
 JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t *caller, jl_value_t *more_complex)
 {
-    if (jl_member_hook == NULL || !jl_has_open_set_in(m->sig))
+    if (jl_member_hook == NULL)
+        return 0;
+    // the box's constructor at a member (traits §5.10, §7.7): the box uses the member's membership in its sets
+    jl_value_t *boxS = box_constructor_set(spec);
+    if (boxS == NULL && !jl_has_open_set_in(m->sig))
         return 0;
     // the user is the code being inferred (a CodeInstance, cached or not), or its MethodInstance; the failed users are
     // kept by their MethodInstance, whose code is compiled again once the check passes
@@ -9227,10 +9358,9 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         more_complex = NULL;
     size_t n = jl_nparams(spec), ns = jl_nparams(sig);
     int failed = 0, left = 0;
-    jl_task_t *ct = jl_current_task;
     jl_value_t **args;
     JL_GC_PUSHARGS(args, 5); // the measure's call (the measure, the member, the type compared with, the noter's type), the noter's set
-    for (size_t i = 1; i < n && ns > 0; i++) {
+    for (size_t i = 1; boxS == NULL && i < n && ns > 0; i++) {
         size_t j = i < ns ? i : ns - 1;
         jl_value_t *p = jl_tparam(sig, j);
         if (jl_is_vararg(p))
@@ -9247,73 +9377,21 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         jl_value_t *a = jl_tparam(spec, i);
         if (!jl_is_concrete_type(a) || !chain_has_memberships(a))
             continue;
-        jl_value_t *X = ((jl_datatype_t*)p)->name->wrapper;
-        jl_value_t *nT = jl_nothing, *nX = jl_nothing, *t0, *x0;
-        int decide = 0;
-        args[2] = NULL;
-        args[3] = args[4] = jl_nothing;
-        JL_LOCK(&jl_member_state_lock);
-        jl_value_t *st = member_state_get(a, X);
-        if (st == jl_false) {
-            failed = 1;
-            if (jl_is_method_instance(caller_mi))
-                member_triple_push(&jl_member_failed_users, a, X, caller_mi);
-        }
-        else if (st == NULL && more_complex != NULL && !member_chain_get(a, X, &t0, &x0) &&
-                 member_check_innermost(ct, &nT, &nX)) {
-            // a member no note has queued yet, noted inside a check: queued within the bound. The noter's type and set are
-            // this task's own entry of jl_member_check_tasks (rooted by both collectors), which only this task removes,
-            // at its check's end; the type compared with is that entry's or one jl_member_chain holds, whose entries are
-            // never removed. All three are rooted in this frame before the lock's release, a safepoint, and what follows
-            // reads them there
-            JL_GC_PROMISE_ROOTED(nT);
-            JL_GC_PROMISE_ROOTED(nX);
-            args[2] = member_note_comparison(a, X, nT, nX);
-            args[3] = nT;
-            args[4] = nX;
-            decide = 1;
-        }
-        else if (st != jl_true) {
-            if (st == NULL && !member_chain_get(a, X, &t0, &x0)) {
-                member_chain_put(a, X, jl_nothing, jl_nothing); // a root: noted inside no check
-                decide = -1;
-            }
-            member_triple_push(&jl_member_pending, a, X, caller);
-        }
-        JL_UNLOCK(&jl_member_state_lock);
-        if (decide == -1)
-            member_trace(a, X, jl_nothing, jl_nothing, NULL, "queued");
-        if (decide != 1)
-            continue;
-        if (args[2] != NULL) {
-            // more_complex(t, the type compared with, the noter's type): args[0..3]; args[4] the noter's set
-            args[0] = more_complex;
-            args[1] = a;
-            volatile int more = 0;
-            JL_TRY {
-                more = jl_apply(args, 4) == jl_true;
-            }
-            JL_CATCH {
-                more = 0; // (the measure raised: queued, as without a bound)
-            }
-            if (more) {
-                // past the bound: not queued; the call is left to dispatch
-                left = 1;
-                jl_atomic_fetch_add_relaxed(&mc_left, 1);
-                member_trace(a, X, args[3], args[4], args[2], "left");
-                continue;
-            }
-        }
-        JL_LOCK(&jl_member_state_lock);
-        member_chain_put(a, X, args[3], args[4]);
-        member_triple_push(&jl_member_pending, a, X, caller);
-        JL_UNLOCK(&jl_member_state_lock);
-        member_trace(a, X, args[3], args[4], args[2], "queued");
+        member_note_pair(a, ((jl_datatype_t*)p)->name->wrapper, caller, caller_mi, more_complex, args, &failed, &left);
+    }
+    if (boxS != NULL && box_member_arg(jl_tparam(spec, 1), boxS)) {
+        jl_value_t *sets[8];
+        size_t k = box_sets(boxS, sets, 8);
+        // (the sets' wrappers are rooted by their type names; the member by `spec`)
+        for (size_t i = 0; i < k; i++)
+            member_note_pair(jl_tparam(spec, 1), sets[i], caller, caller_mi, more_complex, args, &failed, &left);
     }
     JL_GC_POP();
     // the method cache's entry that the matching made for this call: lowered, so the call left to dispatch misses and
-    // asks the hook, which raises the failure, or checks the member past the bound at its first use
-    if ((failed || left) && jl_is_concrete_type(spec))
+    // asks the hook, which raises the failure, or checks the member past the bound at its first use. A call's types are
+    // a dispatch tuple, not a concrete type, where an argument is a type (`Type{T}`: a constructor's call, the box's
+    // among them): its entry is lowered all the same
+    if ((failed || left) && jl_is_dispatch_tupletype(spec))
         member_hook_uncache((jl_tupletype_t*)spec);
     return failed ? 1 : left ? 2 : 0;
 }
@@ -9684,6 +9762,86 @@ static void member_hook_at_dispatch(jl_tupletype_t *tt, size_t world)
     JL_GC_POP();
 }
 
+// the member hook for one (member type, set) of the call `tt`: `roots[2]`, `roots[3]` (`roots[0]` the method, `roots[1]`
+// set here): its check at the member's first use, raising its failure
+static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
+{
+    roots[1] = jl_member_hook;
+    jl_task_t *ct = jl_current_task;
+    if (ct->ptls->locks.len != 0) {
+        // the task holds a runtime lock (inside inference: a generated function's expansion, a constant's
+        // evaluation): the hook does not run here (compiler §10.4). Dispatch treats the member as inference does: a
+        // kept answer is read, a failure raised; a member with no answer is noted for the queue with the code that
+        // rests on it, the instance whose expansion runs (none for a constant: the frame that evaluates it noted
+        // the use). The outermost inference drains the queue outside its lock, before the code runs.
+        jl_value_t *st, *exc = NULL;
+        // the expansion's MethodInstance is rooted by the expansion's caller (jl_code_for_staged)
+        jl_value_t *user = ct->member_expansion ? (jl_value_t*)ct->member_expansion : jl_nothing;
+        JL_GC_PROMISE_ROOTED(user);
+        JL_LOCK(&jl_member_state_lock);
+        st = member_state_get(roots[2], roots[3]);
+        if (st == jl_false)
+            exc = member_failure_get(roots[2], roots[3]);
+        else if (st != jl_true) {
+            // (the call runs: its member is queued whatever the bound, noted by the check this task is in)
+            if (st == NULL) {
+                jl_value_t *nT = jl_nothing, *nX = jl_nothing;
+                member_check_innermost(ct, &nT, &nX);
+                member_chain_put(roots[2], roots[3], nT, nX);
+            }
+            member_triple_push(&jl_member_pending, roots[2], roots[3], user);
+        }
+        JL_UNLOCK(&jl_member_state_lock);
+        if (st == jl_false) {
+            if (exc != NULL) {
+                // held by jl_member_failures, which is rooted; nothing allocates between its read and the throw
+                JL_GC_PROMISE_ROOTED(exc);
+                jl_throw(exc);
+            }
+            jl_error("a member's check failed");
+        }
+        return;
+    }
+    size_t last_age = ct->world_age;
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    // the check's state (above): a member that passed is asked again and stays; a check
+    // reached again while it runs leaves the state to the one that runs
+    JL_LOCK(&jl_member_state_lock);
+    jl_value_t *st = member_state_get(roots[2], roots[3]);
+    if (st == NULL || st == jl_false)
+        member_state_put(roots[2], roots[3], jl_nothing);
+    JL_UNLOCK(&jl_member_state_lock);
+    member_check_enter(roots[2], roots[3]);
+    int first = st == NULL || st == jl_false; // no answer kept, or a failure asked again: a check at a first use
+    if (first)
+        jl_atomic_fetch_add_relaxed(&mc_at_dispatch, 1);
+    JL_TRY {
+        member_hook_apply_(&roots[1], 1, NULL);
+    }
+    JL_CATCH {
+        if (first)
+            jl_atomic_fetch_add_relaxed(&mc_failed, 1);
+        if (st != jl_nothing)
+            member_state_fail(roots[2], roots[3], jl_current_exception(ct));
+        member_hook_uncache(tt);
+        member_hook_uncache_member(roots[2]);
+        member_check_leave(); // (once the failure is in place: see jl_member_queue_drain)
+        ct->world_age = last_age;
+        jl_member_queue_drain();
+        jl_rethrow();
+    }
+    ct->world_age = last_age;
+    if (st == NULL || st == jl_false) {
+        jl_atomic_fetch_add_relaxed(&mc_passed, 1);
+        member_state_set(roots[2], roots[3], jl_true);
+        if (st == jl_false)
+            member_passed_after_failure(roots[2], roots[3]);
+    }
+    member_check_leave(); // (once the answer is in place: see jl_member_queue_drain)
+    if (st == NULL || st == jl_false)
+        jl_member_queue_drain();
+}
+
 // the member hook for the call `tt` at `method`, the method dispatch selected or the one `invoke` names
 static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
 {
@@ -9711,82 +9869,22 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method)
             jl_value_t *a = jl_tparam(tt, i);
             if (!chain_has_memberships(a))
                 continue; // no member at all
-            roots[1] = jl_member_hook;
             roots[2] = a;
             roots[3] = ((jl_datatype_t*)p)->name->wrapper;
-            jl_task_t *ct = jl_current_task;
-            if (ct->ptls->locks.len != 0) {
-                // the task holds a runtime lock (inside inference: a generated function's expansion, a constant's
-                // evaluation): the hook does not run here (compiler §10.4). Dispatch treats the member as inference does: a
-                // kept answer is read, a failure raised; a member with no answer is noted for the queue with the code that
-                // rests on it, the instance whose expansion runs (none for a constant: the frame that evaluates it noted
-                // the use). The outermost inference drains the queue outside its lock, before the code runs.
-                jl_value_t *st, *exc = NULL;
-                // the expansion's MethodInstance is rooted by the expansion's caller (jl_code_for_staged)
-                jl_value_t *user = ct->member_expansion ? (jl_value_t*)ct->member_expansion : jl_nothing;
-                JL_GC_PROMISE_ROOTED(user);
-                JL_LOCK(&jl_member_state_lock);
-                st = member_state_get(roots[2], roots[3]);
-                if (st == jl_false)
-                    exc = member_failure_get(roots[2], roots[3]);
-                else if (st != jl_true) {
-                    // (the call runs: its member is queued whatever the bound, noted by the check this task is in)
-                    if (st == NULL) {
-                        jl_value_t *nT = jl_nothing, *nX = jl_nothing;
-                        member_check_innermost(ct, &nT, &nX);
-                        member_chain_put(roots[2], roots[3], nT, nX);
-                    }
-                    member_triple_push(&jl_member_pending, roots[2], roots[3], user);
-                }
-                JL_UNLOCK(&jl_member_state_lock);
-                if (st == jl_false) {
-                    if (exc != NULL) {
-                        // held by jl_member_failures, which is rooted; nothing allocates between its read and the throw
-                        JL_GC_PROMISE_ROOTED(exc);
-                        jl_throw(exc);
-                    }
-                    jl_error("a member's check failed");
-                }
-                continue;
-            }
-            size_t last_age = ct->world_age;
-            ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-            // the check's state (above): a member that passed is asked again and stays; a check
-            // reached again while it runs leaves the state to the one that runs
-            JL_LOCK(&jl_member_state_lock);
-            jl_value_t *st = member_state_get(roots[2], roots[3]);
-            if (st == NULL || st == jl_false)
-                member_state_put(roots[2], roots[3], jl_nothing);
-            JL_UNLOCK(&jl_member_state_lock);
-            member_check_enter(roots[2], roots[3]);
-            int first = st == NULL || st == jl_false; // no answer kept, or a failure asked again: a check at a first use
-            if (first)
-                jl_atomic_fetch_add_relaxed(&mc_at_dispatch, 1);
-            JL_TRY {
-                member_hook_apply_(&roots[1], 1, NULL);
-            }
-            JL_CATCH {
-                if (first)
-                    jl_atomic_fetch_add_relaxed(&mc_failed, 1);
-                if (st != jl_nothing)
-                    member_state_fail(roots[2], roots[3], jl_current_exception(ct));
-                member_hook_uncache(tt);
-                member_hook_uncache_member(roots[2]);
-                member_check_leave(); // (once the failure is in place: see jl_member_queue_drain)
-                ct->world_age = last_age;
-                jl_member_queue_drain();
-                jl_rethrow();
-            }
-            ct->world_age = last_age;
-            if (st == NULL || st == jl_false) {
-                jl_atomic_fetch_add_relaxed(&mc_passed, 1);
-                member_state_set(roots[2], roots[3], jl_true);
-                if (st == jl_false)
-                    member_passed_after_failure(roots[2], roots[3]);
-            }
-            member_check_leave(); // (once the answer is in place: see jl_member_queue_drain)
-            if (st == NULL || st == jl_false)
-                jl_member_queue_drain();
+            member_hook_at_pair(tt, roots);
+        }
+    }
+    // the box's constructor at a member (traits §5.10, §7.7): making the box uses the member's membership in its sets,
+    // checked here at its first use as at a method at the set
+    jl_value_t *boxS = box_constructor_set((jl_value_t*)tt);
+    if (boxS != NULL && box_member_arg(jl_tparam(tt, 1), boxS)) {
+        jl_value_t *sets[8];
+        size_t k = box_sets(boxS, sets, 8);
+        // (the sets' wrappers are rooted by their type names, the member and `boxS` by `tt`)
+        for (size_t i = 0; i < k; i++) {
+            roots[2] = jl_tparam(tt, 1);
+            roots[3] = sets[i];
+            member_hook_at_pair(tt, roots);
         }
     }
     JL_GC_POP();
@@ -10154,7 +10252,7 @@ jl_value_t *jl_gf_invoke_by_method_reach(jl_method_t *method, jl_value_t *gf, jl
         }
         else {
             tt = arg_type_tuple(gf, args, nargs);
-            if (jl_member_hook != NULL && jl_has_open_set_in(method->sig)) {
+            if (jl_member_hook != NULL && (jl_has_open_set_in(method->sig) || box_constructor_set((jl_value_t*)tt) != NULL)) {
                 // the member hook (compiler §10.4) at `invoke`'s miss, as at dispatch's: no lock held while it runs
                 JL_UNLOCK(&method->writelock);
                 member_hook_at_method(tt, method);

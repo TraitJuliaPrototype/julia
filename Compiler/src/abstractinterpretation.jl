@@ -2063,6 +2063,14 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     this_const_conditional = ignorelimited(const_call_result.rt)
                     this_const_rt = widenwrappedconditional(const_call_result.rt)
                     const_edge = nothing
+                    # A const result whose type is not within the call's is not taken, for its effects or its
+                    # exception type either (compiler §7.1): a declared result makes inference at a wider
+                    # argument (an operation's result through the set, asserted) and at a narrower one (the
+                    # member's own method, reached by constant propagation through a box or a value read from
+                    # a place typed by the set) non-monotone. The call's code is then the code inferred at its
+                    # types, which asserts the declared result: the member's result is asserted, never joined
+                    # into the call's type, and compiled code never returns a type its call's type excludes
+                    # (open issues 171, 316)
                     if this_const_rt ⊑ₚ this_rt
                         # As long as the const-prop result we have is not *worse* than
                         # what we found out on types, we'd like to use it. Even if the
@@ -2074,27 +2082,15 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                         this_conditional = this_const_conditional
                         this_rt = this_const_rt
                         (; effects, const_result, const_edge) = const_call_result
-                    elseif is_better_effects(const_call_result.effects, effects)
-                        (; effects, const_result, const_edge) = const_call_result
+                        # Treat the exception type separately. Currently, constprop often cannot determine the exception type
+                        # because consistent-cy does not apply to exceptions.
+                        if const_call_result.exct ⋤ this_exct
+                            this_exct = const_call_result.exct
+                        else
+                            add_remark!(interp, sv, "[constprop] Discarded exception type because result was wider than inference")
+                        end
                     else
                         add_remark!(interp, sv, "[constprop] Discarded because the result was wider than inference")
-                    end
-                    # Treat the exception type separately. Currently, constprop often cannot determine the exception type
-                    # because consistent-cy does not apply to exceptions.
-                    if const_call_result.exct ⋤ this_exct
-                        this_exct = const_call_result.exct
-                        (; const_result, const_edge) = const_call_result
-                    else
-                        add_remark!(interp, sv, "[constprop] Discarded exception type because result was wider than inference")
-                    end
-                    # The const result's code runs at this call where it was taken for its effects or its
-                    # exception type, so its type joins the call's: a declared result makes inference at
-                    # a wider argument (an operation's result through the set) and at a narrower one (the
-                    # member's own method, known by constant propagation) non-monotone, and code must
-                    # never return a type its call's type excludes (open issue 171)
-                    if const_result !== volatile_inf_result && !(this_const_rt ⊑ₚ this_rt)
-                        this_rt = this_rt ⊔ₚ this_const_rt
-                        this_conditional = this_rt
                     end
                     if const_edge !== nothing
                         edge = const_edge
@@ -4507,11 +4503,13 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         const_result = volatile_inf_result
         if const_call_result !== nothing
             const_edge = nothing
+            # (a const result whose type is not within the call's is not taken, for its exception type either: its
+            # code would return a type the call's type excludes, compiler §7.1, as at a call)
             if const_call_result.rt ⊑ rt
                 (; rt, effects, const_result, const_edge) = const_call_result
-            end
-            if const_call_result.exct ⋤ exct
-                (; exct, const_result, const_edge) = const_call_result
+                if const_call_result.exct ⋤ exct
+                    exct = const_call_result.exct
+                end
             end
             if const_edge !== nothing
                 edge = const_edge
@@ -5057,11 +5055,12 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter,
                 #=f=#nothing, arginfo, si, match, sv)
             if const_call_result !== nothing
                 const_edge = nothing
+                # (a const result outside the call's type is not taken, as at a call: compiler §7.1)
                 if const_call_result.rt ⊑ rt
                     (; rt, effects, const_result, const_edge) = const_call_result
-                end
-                if const_call_result.exct ⋤ exct
-                    (; exct, const_result, const_edge) = const_call_result
+                    if const_call_result.exct ⋤ exct
+                        exct = const_call_result.exct
+                    end
                 end
                 if const_edge !== nothing
                     edge = const_edge
