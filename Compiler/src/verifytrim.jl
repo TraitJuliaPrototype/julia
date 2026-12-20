@@ -37,14 +37,27 @@ struct CallMissing <: Exception
 end
 
 # A call left to dispatch at a member whose check failed (compiler §7.6, §10.4): a closed build refuses the call, and
-# names the member, its set and its check's failure with it (traits §16: a member's fault is refused or reported)
+# names the member, its set and its check's failure with it (traits §16: a member's fault is refused or reported). The
+# member is an argument's type or a type inside it at any depth (a `Union`'s member, a parameter of a `Tuple` or of
+# another type), as a call's match uses a member at any depth of its method's signature
+function verify_type_holds(@nospecialize(t), @nospecialize(m))
+    t === m && return true
+    t = unwrap_unionall(t)
+    t isa Union && return verify_type_holds(t.a, m) || verify_type_holds(t.b, m)
+    t isa Core.TypeofVararg && return isdefined(t, :T) && verify_type_holds(t.T, m)
+    t isa DataType || return false
+    for p in t.parameters
+        verify_type_holds(p, m) && return true
+    end
+    return false
+end
 function verify_failed_member_note(@nospecialize(stmt), codeinfo::CodeInfo, sptypes::Vector{VarState})
     fails = ccall(:jl_member_failed_checks, Any, ())::Vector{Any}
     Base.isempty(fails) && return ""
     for a in (stmt::Expr).args
         t = widenconst(argextype(a, codeinfo, sptypes))
         for i in Base.StepRange(1, 3, Base.length(fails))
-            t === fails[i] || continue
+            verify_type_holds(t, fails[i]) || continue
             msg = try
                 Base.sprint(Base.showerror, fails[i+2])
             catch
