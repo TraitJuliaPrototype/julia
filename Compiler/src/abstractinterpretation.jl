@@ -6672,7 +6672,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         # We continue with the true branch, but process the false
                         # branch here.
                         if isa(condt, Conditional)
-                            else_change = conditional_change(𝕃ᵢ, currstate, condt, #=then_or_else=#false)
+                            else_change = conditional_change(interp, 𝕃ᵢ, currstate, condt, #=then_or_else=#false)
                             if else_change !== nothing
                                 elsestate = copy(currstate)
                                 stoverwrite1!(elsestate, else_change)
@@ -6685,7 +6685,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                                 stoverwrite1!(elsestate, condition_object_change(currstate, condt, condslot, #=then_or_else=#false))
                             end
                             else_changed = update_bbstate!(𝕃ᵢ, frame, falsebb, elsestate, currsaw_latestworld)
-                            then_change = conditional_change(𝕃ᵢ, currstate, condt, #=then_or_else=#true)
+                            then_change = conditional_change(interp, 𝕃ᵢ, currstate, condt, #=then_or_else=#true)
                             thenstate = currstate
                             if then_change !== nothing
                                 stoverwrite1!(thenstate, then_change)
@@ -6824,6 +6824,21 @@ function apply_refinement!(𝕃ᵢ::AbstractLattice, slot::SlotNumber, @nospecia
         stoverwrite1!(currstate, stmtupdate)
     end
 end
+
+"""
+    conditional_change(interp::AbstractInterpreter, 𝕃ᵢ::AbstractLattice, currstate::VarTable,
+                       condt::Conditional, then_or_else::Bool) -> Union{Nothing,StateUpdate,StateRefinement}
+
+The change that the branch of a `GotoIfNot` on `condt` makes to the state of the slot `condt.slot`:
+the `then` branch where `then_or_else` is `true`, the `else` branch otherwise; `nothing` where the
+branch refines nothing.
+
+An external `AbstractInterpreter` may overload it to keep a refinement that the default rule drops
+(the default keeps a branch's type only where it is below the slot's type in `𝕃ᵢ`).
+The default is `conditional_change(𝕃ᵢ, currstate, condt, then_or_else)`.
+"""
+conditional_change(::AbstractInterpreter, 𝕃ᵢ::AbstractLattice, currstate::VarTable, condt::Conditional, then_or_else::Bool) =
+    conditional_change(𝕃ᵢ, currstate, condt, then_or_else)
 
 function conditional_change(𝕃ᵢ::AbstractLattice, currstate::VarTable, condt::Conditional, then_or_else::Bool)
     vtype = currstate[condt.slot]
