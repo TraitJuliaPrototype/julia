@@ -519,6 +519,7 @@ static _Atomic(int) member_checks_running = 0;
 static _Atomic(int) member_asks = 0;               // the hook's calls under way: the entries of jl_member_check_tasks
 static _Atomic(int) member_inferring = 0;          // the tasks between their outermost inference and its drain
 static _Atomic(size_t) member_failed_notes = 0;    // the noted uses failed so far, by whichever task's drain
+static _Atomic(size_t) member_declarations = 0;    // the memberships come into force so far (jl_member_states_reopen)
 static void member_check_enter(jl_value_t *T, jl_value_t *X);
 static void member_check_leave(jl_value_t *T, jl_value_t *X);
 static int member_in_check(void);
@@ -9180,12 +9181,15 @@ static jl_value_t *member_failure_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPO
     return NULL;
 }
 // a check's failure: its state and its exception
-static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc)
+// `asked`: `member_declarations` as the check began. A membership that has come into force since may be the member's: the
+// failure is raised, not kept, and the next use asks again
+static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc, size_t asked)
 {
     JL_GC_PUSH1(&exc);
     JL_LOCK(&jl_member_state_lock);
-    member_state_put(T, X, jl_false);
-    if (exc != NULL)
+    int keep = asked == jl_atomic_load_relaxed(&member_declarations);
+    member_state_put(T, X, keep ? jl_false : NULL);
+    if (exc != NULL && keep)
         member_failure_put(T, X, exc);
     JL_UNLOCK(&jl_member_state_lock);
     JL_GC_POP();
@@ -9763,7 +9767,7 @@ static void member_note_pair(jl_value_t *a, jl_value_t *X, jl_value_t *caller, j
     if (st == jl_false) {
         *failed = 1;
         if (jl_is_method_instance(caller_mi))
-            member_triple_push(&jl_member_failed_users, a, X, caller_mi);
+            member_triple_push(&jl_member_failed_users, a, X, caller);
     }
     else if (st == NULL && more_complex != NULL && !member_chain_get(a, X, &t0, &x0) &&
              member_check_innermost(ct, &nT, &nX)) {
@@ -9984,8 +9988,8 @@ static void member_failed_user(jl_value_t *T, jl_value_t *X, jl_value_t *user)
     jl_atomic_fetch_add(&member_failed_notes, 1); // (once the code is ended: jl_type_infer_policy)
 }
 
-// A check that failed has passed: the code compiled with its use left to dispatch is invalidated, so
-// that it is compiled again with the use resolved.
+// A check that failed has passed, or its member is unanswered again: the code compiled with its use left to dispatch is
+// invalidated, so that it is compiled again with the use resolved.
 static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
 {
     jl_array_t *l = jl_member_failed_users, *users = NULL;
@@ -10009,8 +10013,41 @@ static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
     if (k < n)
         jl_array_del_end(l, n - k);
     JL_UNLOCK(&jl_member_state_lock);
-    for (size_t i = 0; i < jl_array_nrows(users); i++)
-        member_invalidate_user(jl_array_ptr_ref(users, i));
+    for (size_t i = 0; i < jl_array_nrows(users); i++) {
+        jl_value_t *user = jl_array_ptr_ref(users, i);
+        if (jl_is_code_instance(user)) { // (by itself too: another task's inference may not have cached it yet)
+            member_end_resting_code((jl_code_instance_t*)user);
+            user = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)user);
+        }
+        member_invalidate_user(user);
+    }
+    JL_GC_POP();
+}
+
+// A membership comes into force (compiler §10.4): each member it declares whose check has failed is unanswered again, as
+// one never used, and the code compiled with its use left to dispatch is ended. The next use checks it; its check would
+// otherwise read that code, find a result left open, and fail for good. Under world_counter_lock, before the counter
+// advances to the entry's world, so that no check runs in that world before.
+void jl_member_states_reopen(jl_value_t *member)
+{
+    jl_array_t *l = NULL, *pairs = NULL;
+    JL_GC_PUSH2(&l, &pairs);
+    JL_LOCK(&jl_member_state_lock);
+    jl_atomic_fetch_add(&member_declarations, 1);
+    l = jl_member_failures;
+    for (size_t i = 0; l != NULL && i + 2 < jl_array_nrows(l); i += 3) {
+        jl_value_t *T = jl_array_ptr_ref(l, i), *X = jl_array_ptr_ref(l, i + 1);
+        if (member_state_get(T, X) != jl_false || !jl_is_type(T) || !jl_subtype(T, member))
+            continue;
+        if (pairs == NULL)
+            pairs = jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push(pairs, T);
+        jl_array_ptr_1d_push(pairs, X);
+        member_state_put(T, X, NULL);
+    }
+    JL_UNLOCK(&jl_member_state_lock);
+    for (size_t i = 0; pairs != NULL && i + 1 < jl_array_nrows(pairs); i += 2)
+        member_passed_after_failure(jl_array_ptr_ref(pairs, i), jl_array_ptr_ref(pairs, i + 1));
     JL_GC_POP();
 }
 
@@ -10091,7 +10128,7 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
     }
     int nfail = 0;
     volatile int counted = held, asking = 0;
-    volatile size_t i = 0;
+    volatile size_t i = 0, asked = 0;
     size_t last_age = ct->world_age;
     jl_value_t **roots; // the list; the hook's call (the hook, the member type, the set); the note's user; the exception
     JL_GC_PUSHARGS(roots, 6);
@@ -10117,6 +10154,7 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
                 }
                 else if (st == NULL && roots[1] != NULL) {
                     asking = 1;
+                    asked = jl_atomic_load_relaxed(&member_declarations);
                     member_state_put(T, X, jl_nothing);
                 }
                 JL_UNLOCK(&jl_member_state_lock);
@@ -10140,7 +10178,7 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
                     member_state_set(T, X, jl_true);
                 }
                 else {
-                    member_state_fail(T, X, roots[5]);
+                    member_state_fail(T, X, roots[5], asked);
                     member_hook_uncache_member(T); // the entries the check's own matching made
                     member_failed_user(T, X, roots[4]);
                     nfail++;
@@ -10153,7 +10191,7 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
     JL_CATCH {
         ct->world_age = last_age;
         if (asking) {
-            member_state_fail(roots[2], roots[3], jl_current_exception(ct));
+            member_state_fail(roots[2], roots[3], jl_current_exception(ct), asked);
             member_check_leave(roots[2], roots[3]);
         }
         jl_array_t *list = (jl_array_t*)roots[0];
@@ -10408,8 +10446,10 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
     // (member_state_get). A check reached again while it runs leaves the state to the one that runs.
     jl_value_t *volatile st = jl_nothing;
     volatile int counted = 0;
+    volatile size_t asked = 0;
     JL_TRY {
         JL_LOCK(&jl_member_state_lock);
+        asked = jl_atomic_load_relaxed(&member_declarations);
         st = member_state_get(roots[2], roots[3]);
         if (st == NULL) {
             jl_atomic_fetch_add(&member_checks_running, 1);
@@ -10433,7 +10473,7 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
         if (st == NULL || st == jl_false)
             jl_atomic_fetch_add_relaxed(&mc_failed, 1);
         if (st != jl_nothing)
-            member_state_fail(roots[2], roots[3], jl_current_exception(ct));
+            member_state_fail(roots[2], roots[3], jl_current_exception(ct), asked);
         if (st != jl_false) { // (a member that has failed has no entry: the cache invariant, member_cache_allowed)
             member_hook_uncache(tt);
             member_hook_uncache_member(roots[2]);
