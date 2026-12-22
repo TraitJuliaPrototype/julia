@@ -1549,8 +1549,9 @@ static __thread jl_array_t **noted_bounds = NULL;
 static int bound_holds(jl_value_t *a, jl_value_t *b)
 {
     int holds = jl_subtype(a, b);
-    if (noted_bounds != NULL && a != jl_bottom_type && b != (jl_value_t*)jl_any_type &&
-        (jl_has_open_set_in(a) || jl_has_open_set_in(b))) {
+    // (the type's bits first: at plain bounds the thread's variable is not read)
+    if (a != jl_bottom_type && b != (jl_value_t*)jl_any_type && (jl_has_open_set_in(a) || jl_has_open_set_in(b)) &&
+        noted_bounds != NULL) {
         if (*noted_bounds == NULL)
             *noted_bounds = jl_alloc_vec_any(0);
         jl_array_ptr_1d_push(*noted_bounds, a);
