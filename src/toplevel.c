@@ -749,12 +749,17 @@ JL_DLLEXPORT jl_value_t *jl_toplevel_eval_flex(jl_module_t *JL_NONNULL m, jl_val
             // its source to make. While the member hook is installed a copy of the source is kept, and the block is
             // inferred again from it until its code stands; plain code infers the block once, as before
             jl_code_info_t *thk0 = NULL;
-            JL_GC_PUSH1(&thk0);
+            jl_code_instance_t *ci = NULL;
+            JL_GC_PUSH2(&thk0, &ci);
             if (jl_member_hook != NULL)
                 thk0 = (jl_code_info_t*)jl_copy_ast((jl_value_t*)thk);
-            jl_code_instance_t *ci = jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
+            ci = jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
             while (thk0 != NULL && ci != NULL &&
                    jl_atomic_load_relaxed(&ci->max_world) < jl_atomic_load_relaxed(&ci->min_world)) {
+                // inference has emitted the ended block, and the JIT keeps emitted code by the address of its CodeInstance,
+                // unrooted, until it is compiled. The block is compiled, never run, so that the JIT is done with it as with
+                // a block that ran: once collected, its address may be another CodeInstance's
+                jl_compile_codeinst(ci);
                 thk = thk0;
                 thk0 = (jl_code_info_t*)jl_copy_ast((jl_value_t*)thk);
                 mfunc = jl_method_instance_for_thunk(thk, m);
