@@ -1128,7 +1128,7 @@ function return_cached_result(interp::AbstractInterpreter, method::Method, codei
     rt = cached_return_type(codeinst)
     exct = codeinst.exctype
     effects = ipo_effects(codeinst)
-    update_valid_age!(caller, WorldRange(min_world(codeinst), max_world(codeinst)))
+    update_valid_age!(caller, codeinst)
     caller.time_caches += reinterpret(Float16, codeinst.time_infer_total)
     caller.time_caches += reinterpret(Float16, codeinst.time_infer_cache_saved)
     return Future(MethodCallResult(interp, caller, method, rt, exct, effects, codeinst, edgecycle, edgelimited))
@@ -1192,6 +1192,10 @@ function codeinst_as_edge(interp::AbstractInterpreter, sv::InferenceState, @nosp
         # TODO: this should probably come after we decide this edge is even useful
         store_backedges(ci, edges)
     end
+    # This code is never cached, so no promotion looks at its edges: one that a member's failed check has ended ends it
+    # here (compiler §10.4), and with it the caller that names it. An ending after this reaches it by the backedges.
+    # (world 0 is never current: nothing is promoted)
+    ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, 0)
     return ci
 end
 

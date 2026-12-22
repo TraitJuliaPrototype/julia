@@ -2094,7 +2094,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     end
                     if const_edge !== nothing
                         edge = const_edge
-                        update_valid_age!(sv, world_range(const_edge))
+                        update_valid_age!(sv, const_edge)
                     end
                 end
 
@@ -4513,7 +4513,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             end
             if const_edge !== nothing
                 edge = const_edge
-                update_valid_age!(sv, world_range(const_edge))
+                update_valid_age!(sv, const_edge)
             end
         end
         rt = from_interprocedural!(interp, rt, sv, arginfo′, sig)
@@ -5064,7 +5064,7 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter,
                 end
                 if const_edge !== nothing
                     edge = const_edge
-                    update_valid_age!(sv, world_range(const_edge))
+                    update_valid_age!(sv, const_edge)
                 end
             end
         end
