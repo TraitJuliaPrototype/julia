@@ -2591,6 +2591,21 @@ static void jl_prune_idset(_Atomic(jl_svec_t*) *pkeys, _Atomic(jl_genericmemory_
     jl_gc_wb(parent, jl_atomic_load_relaxed(&keyset2));
 }
 
+// `new_obj` takes the place of `old_obj` in the queue of what the image holds
+static void jl_replace_in_serialization_queue(void *old_obj, void *new_obj) JL_GC_DISABLED
+{
+    void *idx = ptrhash_get(&serialization_order, old_obj);
+    assert(idx != HT_NOTFOUND && idx != (void*)(uintptr_t)-1 && idx != (void*)(uintptr_t)-2);
+    assert(serialization_queue.items[from_seroder_entry(idx)] == old_obj);
+    ptrhash_put(&serialization_order, new_obj, idx);
+    serialization_queue.items[from_seroder_entry(idx)] = new_obj;
+}
+
+// Leave out the instances that are not in the image. A method's list of instances is no plain idset: insertion
+// (gf.c, jl_specializations_get_linfo_) relies on its layout, which is kept here. The instances whose type has a hash
+// are at the front and in the index; those with none (a `Union` among the arguments: jltypes.c, typekey_hash) are at
+// the back and not in the index, found by a scan from the back to the first empty place; at least one empty place is
+// between them.
 static void jl_prune_method_specializations(jl_method_t *m) JL_GC_DISABLED
 {
     jl_value_t *specializations_ = jl_atomic_load_relaxed(&m->specializations);
@@ -2599,7 +2614,46 @@ static void jl_prune_method_specializations(jl_method_t *m) JL_GC_DISABLED
             record_field_change((jl_value_t **)&m->specializations, (jl_value_t*)jl_emptysvec);
         return;
     }
-    jl_prune_idset((_Atomic(jl_svec_t*)*)&m->specializations, &m->speckeyset, speccache_hash, (jl_value_t*)m);
+    jl_svec_t *specs = (jl_svec_t*)specializations_;
+    size_t i, l = jl_svec_len(specs), nkept = 0;
+    if (l == 0)
+        return;
+    for (i = 0; i < l; i++) {
+        jl_value_t *mi = jl_svecref(specs, i);
+        if (mi != jl_nothing && ptrhash_get(&serialization_order, mi) != HT_NOTFOUND)
+            nkept++;
+    }
+    // never the shared empty svec: that object is not this list's to replace
+    jl_svec_t *specs2 = jl_svec_fill(nkept + 1, jl_nothing);
+    size_t front = 0, back = nkept + 1;
+    for (i = 0; i < l; i++) {
+        jl_value_t *mi = jl_svecref(specs, i);
+        if (mi == jl_nothing || ptrhash_get(&serialization_order, mi) == HT_NOTFOUND)
+            continue;
+        if (speccache_hash(i, (jl_value_t*)specs))
+            jl_svecset(specs2, front++, mi);
+        else
+            jl_svecset(specs2, --back, mi);
+    }
+    assert(back == front + 1);
+    jl_genericmemory_t *keyset = jl_atomic_load_relaxed(&m->speckeyset);
+    if (keyset != (jl_genericmemory_t*)jl_an_empty_memory_any) {
+        _Atomic(jl_genericmemory_t*) keyset2;
+        jl_atomic_store_relaxed(&keyset2, (jl_genericmemory_t*)jl_an_empty_memory_any);
+        for (i = 0; i < front; i++)
+            jl_smallintset_insert(&keyset2, (jl_value_t*)m, speccache_hash, i, (jl_value_t*)specs2);
+        if (front == 0) // an index of its own with no entry: the shared empty memory is not this list's to replace
+            jl_atomic_store_relaxed(&keyset2, smallintset_rehash((jl_genericmemory_t*)jl_an_empty_memory_any, speccache_hash, (jl_value_t*)specs2, 1, 0));
+        jl_replace_in_serialization_queue(keyset, jl_atomic_load_relaxed(&keyset2));
+        jl_atomic_store_relaxed(&m->speckeyset, jl_atomic_load_relaxed(&keyset2));
+        jl_gc_wb(m, jl_atomic_load_relaxed(&keyset2));
+    }
+    else {
+        assert(front == 0); // the shared empty memory is the index of a list with no hashed instance
+    }
+    jl_replace_in_serialization_queue(specs, specs2);
+    jl_atomic_store_relaxed(&m->specializations, (jl_value_t*)specs2);
+    jl_gc_wb(m, specs2);
 }
 
 static void jl_prune_module_bindings(jl_module_t *m) JL_GC_DISABLED
