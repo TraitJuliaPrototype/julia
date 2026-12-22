@@ -1541,6 +1541,25 @@ int jl_type_equality_is_identity(jl_value_t *t1, jl_value_t *t2) JL_NOTSAFEPOINT
 
 // type instantiation
 
+// The questions about open sets that the bounds of an application ask while inference folds it, as
+// [a, b, whether a <: b, ...], in the caller's rooted slot, made at the first one; NULL where none is noted
+// (compiler §4.8; `jl_apply_type_noted`). An application does not yield, so the thread's variable is the call's.
+static __thread jl_array_t **noted_bounds = NULL;
+
+static int bound_holds(jl_value_t *a, jl_value_t *b)
+{
+    int holds = jl_subtype(a, b);
+    if (noted_bounds != NULL && a != jl_bottom_type && b != (jl_value_t*)jl_any_type &&
+        (jl_has_open_set_in(a) || jl_has_open_set_in(b))) {
+        if (*noted_bounds == NULL)
+            *noted_bounds = jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push(*noted_bounds, a);
+        jl_array_ptr_1d_push(*noted_bounds, b);
+        jl_array_ptr_1d_push(*noted_bounds, holds ? jl_true : jl_false);
+    }
+    return holds;
+}
+
 static int within_typevar(jl_value_t *t, jl_value_t *vlb, jl_value_t *vub)
 {
     jl_value_t *lb = t, *ub = t;
@@ -1554,8 +1573,8 @@ static int within_typevar(jl_value_t *t, jl_value_t *vlb, jl_value_t *vub)
     else if (!jl_is_type(t)) {
         return vlb == jl_bottom_type && vub == (jl_value_t*)jl_any_type;
     }
-    return ((jl_has_free_typevars(vlb) || jl_subtype(vlb, lb)) &&
-            (jl_has_free_typevars(vub) || jl_subtype(ub, vub)));
+    return ((jl_has_free_typevars(vlb) || bound_holds(vlb, lb)) &&
+            (jl_has_free_typevars(vub) || bound_holds(ub, vub)));
 }
 
 struct _jl_typestack_t;
@@ -2114,6 +2133,137 @@ static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, siz
     }
     JL_GC_POP();
     return 0;
+}
+
+// Applications whose bounds ask an open set (compiler §4.8) ----------------------------------------
+// The type cache holds a type from the first application on, but the answer to `Foo{S}` is the world's: a bound
+// at a set is asked by each application, whether or not the type exists, and inference notes what was asked.
+
+// whether an application inside `t` can ask an open set: a flagged type, or a variable's own bound
+static int applies_open_bounds(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    while (jl_is_unionall(t)) {
+        jl_tvar_t *v = ((jl_unionall_t*)t)->var;
+        // a lower bound asks whether it is under the parameter, which may be a set
+        if (v->lb != jl_bottom_type || jl_has_open_set_in(v->ub) || applies_open_bounds(v->ub))
+            return 1;
+        t = ((jl_unionall_t*)t)->body;
+    }
+    if (jl_is_uniontype(t))
+        return applies_open_bounds(((jl_uniontype_t*)t)->a) || applies_open_bounds(((jl_uniontype_t*)t)->b);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T != NULL && applies_open_bounds(((jl_vararg_t*)t)->T);
+    if (!jl_is_datatype(t))
+        return 0;
+    if (((jl_datatype_t*)t)->name->open_bounds)
+        return 1;
+    for (size_t i = 0; i < jl_nparams(t); i++)
+        if (applies_open_bounds(jl_tparam(t, i)))
+            return 1;
+    return 0;
+}
+
+JL_DLLEXPORT int jl_applies_open_bounds(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    return applies_open_bounds(t);
+}
+
+// the type's bit, once its supertype is known (`_typebody!`)
+void jl_compute_open_bounds(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    dt->name->open_bounds = applies_open_bounds(dt->name->wrapper) ||
+                            (dt->super != NULL && applies_open_bounds((jl_value_t*)dt->super));
+}
+
+// ask the bounds of the applications in `t` again, those of its supertypes with them; throws as the application does.
+// What `seen` holds is not asked: the parameters applied, types that exist in their own right, among it
+static void ask_open_bounds(jl_value_t *t, arraylist_t *seen)
+{
+    for (size_t i = 0; i < seen->len; i++)
+        if (seen->items[i] == (void*)t)
+            return;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        ask_open_bounds(((jl_unionall_t*)t)->var->lb, seen);
+        ask_open_bounds(((jl_unionall_t*)t)->var->ub, seen);
+    }
+    if (jl_is_uniontype(t)) {
+        ask_open_bounds(((jl_uniontype_t*)t)->a, seen);
+        ask_open_bounds(((jl_uniontype_t*)t)->b, seen);
+        return;
+    }
+    if (jl_is_vararg(t)) {
+        if (((jl_vararg_t*)t)->T != NULL)
+            ask_open_bounds(((jl_vararg_t*)t)->T, seen);
+        return;
+    }
+    if (!jl_is_datatype(t) || !applies_open_bounds(t))
+        return;
+    arraylist_push(seen, t);
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    for (size_t i = 0; i < jl_nparams(dt); i++)
+        ask_open_bounds(jl_tparam(dt, i), seen);
+    if (!dt->name->open_bounds)
+        return;
+    if (jl_nparams(dt) > 0)
+        check_datatype_parameters(dt->name, jl_svec_data(dt->parameters), jl_nparams(dt), 0);
+    if (dt->super != NULL)
+        ask_open_bounds((jl_value_t*)dt->super, seen);
+}
+
+// `Core.apply_type` at a UnionAll. Applied to a type's wrapper, only that type's bit is read: its parameters
+// were applied by calls of their own.
+jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
+{
+    jl_value_t *t = jl_apply_type(tc, params, n);
+    jl_value_t *u = jl_unwrap_unionall(t);
+    if (jl_is_datatype(u) && ((jl_datatype_t*)u)->name->wrapper == tc ? !((jl_datatype_t*)u)->name->open_bounds
+                                                                      : !applies_open_bounds(t))
+        return t;
+    JL_GC_PUSH1(&t);
+    arraylist_t seen;
+    arraylist_new(&seen, 0);
+    for (size_t i = 0; i < n; i++)
+        arraylist_push(&seen, params[i]);
+    JL_TRY {
+        ask_open_bounds(t, &seen);
+    }
+    JL_CATCH {
+        arraylist_free(&seen);
+        jl_rethrow();
+    }
+    arraylist_free(&seen);
+    JL_GC_POP();
+    return t;
+}
+
+// The answer of `Core.apply_type(args...)` for inference: the type, `nothing` where it throws, and where a bound
+// asked an open set an svec of that answer and the questions, (a, b, whether a <: b) each. An interrupt goes through.
+JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_array_t *args)
+{
+    jl_value_t *t = NULL;
+    jl_array_t *noted = NULL, **last = noted_bounds;
+    JL_GC_PUSH3(&t, &noted, &args);
+    JL_TRY {
+        noted_bounds = &noted;
+        t = jl_f_apply_type(NULL, jl_array_ptr_data(args), jl_array_nrows(args));
+        noted_bounds = last;
+    }
+    JL_CATCH {
+        noted_bounds = last;
+        if (jl_current_exception(jl_current_task) == jl_interrupt_exception)
+            jl_rethrow();
+        t = jl_nothing;
+    }
+    if (noted != NULL) {
+        size_t n = jl_array_nrows(noted);
+        jl_svec_t *r = jl_alloc_svec(n + 1);
+        jl_svecset(r, 0, t);
+        for (size_t i = 0; i < n; i++)
+            jl_svecset(r, i + 1, jl_array_ptr_ref(noted, i));
+        t = (jl_value_t*)r;
+    }
+    JL_GC_POP();
+    return t;
 }
 
 static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT JL_GLOBALLY_ROOTED
@@ -2688,6 +2838,10 @@ static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *s
     size_t lp = jl_svec_len(p);
     jl_svec_t *np = jl_alloc_svec(lp);
     jl_value_t *pi = NULL;
+    // a field's bound that fails makes the field `Union{}` and the application no error: it is no question of the
+    // application's (compiler §4.8)
+    jl_array_t **last = noted_bounds;
+    noted_bounds = NULL;
     JL_GC_PUSH2(&np, &pi);
     for (i = 0; i < lp; i++) {
         pi = jl_svecref(p, i);
@@ -2703,6 +2857,7 @@ static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *s
         jl_value_t *globalpi = jl_as_global_root(pi, cacheable);
         jl_svecset(np, i, globalpi ? globalpi : pi);
     }
+    noted_bounds = last;
     JL_GC_POP();
     return np;
 }

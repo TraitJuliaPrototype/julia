@@ -3010,14 +3010,15 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
     return :none
 end
 
-# Whether an argument after the function is a constant type in which an open set occurs (compiler §4.8).
+# Whether an argument after the function is a constant type in which an open set occurs, or whose application can ask
+# one (compiler §4.8).
 function names_open_set_const(argtypes::Vector{Any})
     for i = 2:length(argtypes)
         a = argtypes[i]
         isvarargtype(a) && continue
         a = widenslotwrapper(a)
-        isa(a, Const) && isa(a.val, Type) && ccall(:jl_has_open_set, Cint, (Any,), a.val) != 0 && return true
-        isType(a) && (p = a.parameters[1]; isa(p, Type) && ccall(:jl_has_open_set, Cint, (Any,), p) != 0) && return true
+        v = isa(a, Const) ? a.val : isType(a) ? a.parameters[1] : nothing
+        isa(v, Type) && (ccall(:jl_has_open_set, Cint, (Any,), v) != 0 || application_asks(v)) && return true
     end
     return false
 end

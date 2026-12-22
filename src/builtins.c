@@ -1843,7 +1843,7 @@ JL_CALLABLE(jl_f_apply_type)
                                  pi);
             }
         }
-        return jl_apply_type(args[0], &args[1], nargs-1);
+        return jl_apply_type_asking(args[0], &args[1], nargs-1);
     }
     jl_type_error("Type{...} expression", (jl_value_t*)jl_unionall_type, args[0]);
 }
@@ -2576,6 +2576,7 @@ JL_CALLABLE(jl_f__typebody)
             dt->name->mayinlinealloc = mayinlinealloc;
         }
     }
+    jl_compute_open_bounds(dt);
     {
         JL_TRY {
             jl_reinstantiate_inner_types(dt);
