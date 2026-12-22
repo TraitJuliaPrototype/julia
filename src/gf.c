@@ -11693,7 +11693,11 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
         if (((jl_datatype_t*)unw)->isdispatchtuple) {
             jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
             jl_typemap_entry_t *entry = lookup_leafcache(leafcache, (jl_value_t*)type, world);
-            if (entry) {
+            // the bounds, read once: a member's failed check may end the entry in every world at any moment, on another
+            // task (compiler §10.4). Its range then says nothing of the match, which the full lookup below bounds
+            size_t min_world = entry ? jl_atomic_load_relaxed(&entry->min_world) : 1;
+            size_t max_world = entry ? jl_atomic_load_relaxed(&entry->max_world) : 0;
+            if (min_world <= world && world <= max_world) {
                 // leafcache found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds
                 jl_method_instance_t *mi = entry->func.linfo;
@@ -11714,8 +11718,6 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
                     env.match.env, meth, FULLY_COVERS);
                 env.t = (jl_value_t*)jl_alloc_vec_any(1);
                 jl_array_ptr_set(env.t, 0, env.matc);
-                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
-                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
                 if (*min_valid < min_world)
                     *min_valid = min_world;
                 if (*max_valid > max_world)
@@ -11734,9 +11736,9 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
                 jl_method_instance_t *mi = entry->func.linfo;
                 jl_method_t *meth = mi->def.method;
                 size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
+                size_t max_world = jl_atomic_load_relaxed(&entry->max_world); // (an ended entry: as above)
                 // only return this if it appears min_would is fully computed, otherwise do the full lookup to compute min_world exactly
-                if (min_world == jl_atomic_load_relaxed(&meth->primary_world)) {
-                    size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
+                if (min_world == jl_atomic_load_relaxed(&meth->primary_world) && world <= max_world) {
                     if (!jl_is_unionall(meth->sig) && ((jl_datatype_t*)unw)->isdispatchtuple) {
                         env.match.env = jl_emptysvec;
                         env.match.ti = unw;
