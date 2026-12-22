@@ -2236,16 +2236,21 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
     return t;
 }
 
-// The answer of `Core.apply_type(args...)` for inference: the type, `nothing` where it throws, and where a bound
+// The answer of `Core.apply_type(head, params...)` for inference: the type, `nothing` where it throws, and where a bound
 // asked an open set an svec of that answer and the questions, (a, b, whether a <: b) each. An interrupt goes through.
-JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_array_t *args)
+JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_value_t *head, jl_array_t *params)
 {
-    jl_value_t *t = NULL;
+    size_t np = jl_array_nrows(params);
+    jl_value_t *t = NULL, **args;
     jl_array_t *noted = NULL, **last = noted_bounds;
-    JL_GC_PUSH3(&t, &noted, &args);
+    JL_GC_PUSH2(&t, &noted);
+    JL_GC_PUSHARGS(args, np + 1);
+    args[0] = head;
+    for (size_t i = 0; i < np; i++)
+        args[i + 1] = jl_array_ptr_ref(params, i);
     JL_TRY {
         noted_bounds = &noted;
-        t = jl_f_apply_type(NULL, jl_array_ptr_data(args), jl_array_nrows(args));
+        t = jl_f_apply_type(NULL, args, np + 1);
         noted_bounds = last;
     }
     JL_CATCH {
@@ -2254,6 +2259,7 @@ JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_array_t *args)
             jl_rethrow();
         t = jl_nothing;
     }
+    JL_GC_POP();
     if (noted != NULL) {
         size_t n = jl_array_nrows(noted);
         jl_svec_t *r = jl_alloc_svec(n + 1);

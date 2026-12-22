@@ -3011,9 +3011,23 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
 end
 
 # An `invoke` whose arguments are outside the signature asked: it raises. About a set the raise is recorded with the
-# pair's absence, or left to the run (compiler §4.8).
+# pair's absence, or left to the run (compiler §4.8); one argument outside its place is enough. In a closed program the
+# memberships are final (§7.6).
 function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @nospecialize(sig), sv::AbsIntState)
-    negative_fold_blocked(argtype, sig, sv) && return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+    a, s = unwrap_unionall(argtype), unwrap_unionall(sig)
+    relied = false
+    if a isa DataType && s isa DataType && isknownlength(a) && isknownlength(s) && length(a.parameters) == length(s.parameters)
+        for i = 1:length(a.parameters)
+            ai, si = rewrap_unionall(a.parameters[i], argtype), rewrap_unionall(s.parameters[i], sig)
+            if !isvarargtype(ai) && !isvarargtype(si) && !hasintersect(ai, si) && !negative_fold_blocked(ai, si, sv)
+                relied = true
+                break
+            end
+        end
+    end
+    if !relied && negative_fold_blocked(argtype, sig, sv) && !closed_program(interp)
+        return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+    end
     return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
 end
 
