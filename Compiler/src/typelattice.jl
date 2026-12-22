@@ -617,6 +617,8 @@ end
         if ti === widev
             return v
         end
+        # an empty meet about a set is left to the entry-aware arm below (compiler §4.8)
+        ti === Bottom && negative_fold_blocked(widev, t) && return tmeet(widenlattice(lattice), widev, t)
         valid_as_lattice(ti, true) || return Bottom
         if widev <: Tuple
             new_fields = Vector{Any}(undef, length(v.fields))
@@ -641,6 +643,7 @@ end
             return v
         end
         ti = typeintersect(widev, t)
+        ti === Bottom && negative_fold_blocked(widev, t) && return tmeet(widenlattice(lattice), widev, t)
         valid_as_lattice(ti, true) || return Bottom
         return PartialOpaque(ti, v.env, v.parent, v.source)
     end

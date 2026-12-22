@@ -3010,15 +3010,41 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
     return :none
 end
 
-# Whether an argument after the function is a constant type in which an open set occurs, or whose application can ask
-# one (compiler §4.8).
+# An `invoke` whose arguments are outside the signature asked: it raises. About a set the raise is recorded with the
+# pair's absence, or left to the run (compiler §4.8).
+function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @nospecialize(sig), sv::AbsIntState)
+    negative_fold_blocked(argtype, sig, sv) && return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+    return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
+end
+
+# Whether a constant is, or holds in its immutable fields, a type in which an open set occurs or whose application can
+# ask one: code evaluated with it can ask the set, and nothing records what it asks (compiler §4.8).
+function const_names_open_set(@nospecialize(v), depth::Int=0)
+    isa(v, Type) && return ccall(:jl_has_open_set, Cint, (Any,), v) != 0 || application_asks(v)
+    T = typeof(v)
+    (isbitstype(T) || depth > 4) && return false
+    if isa(v, SimpleVector)
+        for i = 1:length(v)
+            isassigned(v, i) && const_names_open_set(v[i], depth + 1) && return true
+        end
+    elseif !ismutabletype(T)
+        for i = 1:nfields(v)
+            isdefined(v, i) && const_names_open_set(getfield(v, i), depth + 1) && return true
+        end
+    end
+    return false
+end
+
+# Whether an argument is such a constant, or the function, which can be a closure that holds one (a type called is no
+# question about it: its constructor's own code asks).
 function names_open_set_const(argtypes::Vector{Any})
-    for i = 2:length(argtypes)
+    for i = 1:length(argtypes)
         a = argtypes[i]
         isvarargtype(a) && continue
         a = widenslotwrapper(a)
         v = isa(a, Const) ? a.val : isType(a) ? a.parameters[1] : nothing
-        isa(v, Type) && (ccall(:jl_has_open_set, Cint, (Any,), v) != 0 || application_asks(v)) && return true
+        i == 1 && isa(v, Type) && continue
+        const_names_open_set(v) && return true
     end
     return false
 end
@@ -4436,7 +4462,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             lookupsig = method.sig # edge kind
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             nargtype = typeintersect(lookupsig, argtype)
-            nargtype === Bottom && return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
+            nargtype === Bottom && return invoke_disjoint(interp, argtype, lookupsig, sv)
             nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
             # Fall through to generic invoke handling
         end
@@ -4451,7 +4477,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         end
         argtype = argtypes_to_type(argtype_tail(argtypes, 4))
         nargtype = typeintersect(types, argtype)
-        nargtype === Bottom && return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
+        nargtype === Bottom && return invoke_disjoint(interp, argtype, types, sv)
         nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
         isdispatchelem(ft) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
         ft = ft::DataType
