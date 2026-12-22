@@ -512,13 +512,17 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
 
 jl_mutex_t jl_typeinf_lock;
 JL_DLLEXPORT int jl_member_queue_drain(void);
-// the answers under way (compiler §10.4): the checks in progress, each counted from before its state is "in progress"
-// until the notes that waited for it are drained, and the drains that hold notes, each from before it takes them until
-// the code they end is ended. A member with a kept answer that is asked again is no check in progress: its answer stands.
+// No code that rests on an unanswered member runs (compiler §10.4). Inference notes each such use in jl_member_pending
+// before the code that rests on it is published. From then until it is answered (the member passed, or the code is
+// ended) a note is in the list, or its answer is under way, counted here: a drain that holds it, from before it takes it
+// from the list until it is answered; or a check in progress at a first use, from before its state is "in progress" until
+// it has drained the notes that waited for it. So the list read empty and then the count read zero say that every note
+// made before is answered, whoever made it: a compile, an ask of the hook, reflection. Each task that is about to run
+// code, outside inference and a check, waits for that, and drains the list itself where no answer is under way
+// (member_wait_queue). A member with a kept answer that is asked again counts nothing: its answer stands.
 static _Atomic(int) member_checks_running = 0;
 static _Atomic(int) member_asks = 0;               // the hook's calls under way: the entries of jl_member_check_tasks
-static _Atomic(int) member_inferring = 0;          // the tasks between their outermost inference and its drain
-static _Atomic(size_t) member_failed_notes = 0;    // the noted uses failed so far, by whichever task's drain
+static _Atomic(size_t) member_failed_notes = 0;    // the noted uses failed so far, and the ended code inference took
 static _Atomic(size_t) member_declarations = 0;    // the memberships come into force so far (jl_member_states_reopen)
 static void member_check_enter(jl_value_t *T, jl_value_t *X);
 static void member_check_leave(jl_value_t *T, jl_value_t *X);
@@ -531,19 +535,23 @@ static _Atomic(int) member_ended_any = 0;
 static void member_end_resting_code(jl_code_instance_t *ci);
 static void member_ended_at_fill(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
-// whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
-// is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
-// drain follows (the library's own `infer_return_type`) waits for the next drain and makes no one wait.
-// The list is read before the count: a drain raises the count and then takes the list, so a reader that finds the list
-// taken finds the drain counted.
+// whether code may rest on a member that has no answer (above). The list is read before the count: a drain raises the
+// count and then takes the notes, so a reader that finds them taken finds the drain counted.
 STATIC_INLINE int member_queue_active(void)
 {
-    if (jl_atomic_load_acquire(&member_inferring) > 0) {
-        jl_array_t *l = jl_atomic_load_acquire((_Atomic(jl_array_t*)*)&jl_member_pending);
-        if (l != NULL && jl_array_nrows(l) > 0)
-            return 1;
-    }
-    return jl_atomic_load_acquire(&member_checks_running) > 0;
+    jl_array_t *l = jl_atomic_load_acquire((_Atomic(jl_array_t*)*)&jl_member_pending);
+    return (l != NULL && jl_array_nrows(l) > 0) || jl_atomic_load_acquire(&member_checks_running) > 0;
+}
+
+// whether the code a call has found must not run (compiler §10.4): once every note made before is answered, code a failed
+// check has ended is dispatched again. Without a wait the test is of the code's own worlds: its note may have been
+// answered between the call's lookup and here, and the reads above then see the ending too.
+STATIC_INLINE int member_code_dropped(jl_code_instance_t *m)
+{
+    if (__unlikely(member_queue_active()) && member_wait_queue())
+        return jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m);
+    return __unlikely(jl_atomic_load_relaxed(&member_ended_any)) &&
+           jl_atomic_load_relaxed(&m->max_world) < jl_atomic_load_relaxed(&m->min_world);
 }
 
 // run type inference on lambda "mi" for given argument types.
@@ -615,8 +623,6 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // increase that limit, we'll need to
     // allocate another bit for the counter.
     int outermost = (ct->reentrant_timing & 0b1110) == 0;
-    if (outermost)
-        jl_atomic_fetch_add(&member_inferring, 1);
     size_t failed_notes = jl_atomic_load_acquire(&member_failed_notes);
     ct->reentrant_timing += 0b10;
     JL_LOCK(&jl_typeinf_lock);
@@ -668,11 +674,8 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     int again = 0;
     if (outermost) {
         again = jl_member_queue_drain() > 0;
-        jl_atomic_fetch_add(&member_inferring, -1);
-        if (member_wait_queue()) { // checks in progress on another thread: looked up again once they end
+        if (member_wait_queue()) // answers under way on another task, or notes left: looked up again once each is answered
             again = 1;
-            jl_member_queue_drain(); // (a check that ended in a finalizer drained nothing)
-        }
     }
     // the compile hands out no code that rests on code a failed check ended (compiler §10.4), whichever drain failed
     // it, this one or an earlier one: inferred before the failure (the drain follows inference), the code took the
@@ -680,10 +683,11 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // in every world, and the compile infers again; a cache that still held it would return it.
     // Top-level code keeps no edges (Julia stores none for a block), so what it folded is not recorded: it is ended
     // where any noted use failed since its inference began, whichever task's drain failed it. Every note its code rests
-    // on was made before the drain above took the list, so that drain answered it, or a drain or a check counted in
-    // member_checks_running did, which counted the failure in member_failed_notes before it left the count; the wait
-    // above read the count at zero after it. A block is inferred once, from a source its inference consumes, so its
-    // ended code is returned, and the block is inferred again from a copy of its source (jl_toplevel_eval_flex).
+    // on was made before the wait above found the list empty and the count at zero, so each is answered, and a failure was
+    // counted in member_failed_notes before its drain left the count; a note failed before the block's inference began
+    // is counted where that inference takes the code it ended (jl_member_ended_code_taken). A block is inferred once,
+    // from a source its inference consumes, so its ended code is returned, and the block is inferred again from a copy
+    // of its source (jl_toplevel_eval_flex).
     int toplevel = !jl_is_method(mi->def.method);
     if (toplevel)
         again = jl_atomic_load_acquire(&member_failed_notes) != failed_notes;
@@ -7776,8 +7780,7 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
 {
     // code inferred with a member's check pending or in progress (compiler §10.4): its constant is the answer only
     // once the check has passed; code the check ended meanwhile is dispatched again
-    if (__unlikely(member_queue_active()) && member_wait_queue() &&
-        (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
+    if (member_code_dropped(m)) {
         if (member_code_ended(m))
             member_end_resting_code(m);    // (ended, so that the call compiles again rather than finding it)
         return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
@@ -7808,7 +7811,7 @@ jl_value_t *jl_fptr_wait_for_compiled(jl_value_t *f, jl_value_t **args, uint32_t
         // the first run of code emitted lazily: code inferred on another thread with a member's check pending or in
         // progress runs only once the check has ended, and code the check ended meanwhile is dispatched again
         // (compiler §10.4)
-        if (member_wait_queue() && (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
+        if (member_code_dropped(m)) {
             if (member_code_ended(m))
                 member_end_resting_code(m);
             return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
@@ -9086,6 +9089,13 @@ static int member_asked_here(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOINT
     return 0;
 }
 
+// Inference took code that a failed check had ended (Compiler, update_valid_age!): the failure may be older than that
+// inference, and a block, which keeps no edges, is ended where the count has moved since its own began (jl_type_infer_policy)
+JL_DLLEXPORT void jl_member_ended_code_taken(void)
+{
+    jl_atomic_fetch_add(&member_failed_notes, 1);
+}
+
 // The answer kept, with the lock held. A failed member that is asked again keeps its failure meanwhile, for every task
 // but the one that asks: there it is in progress, since the library may check it again (a declaration made after the
 // failure), and the check's own code uses its member as a first check's does.
@@ -9198,8 +9208,8 @@ static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc, siz
 // with the lock held
 static void member_triple_push(jl_array_t **list, jl_value_t *T, jl_value_t *X, jl_value_t *mi)
 {
-    if (*list == NULL)
-        *list = jl_alloc_vec_any(0);
+    if (*list == NULL) // (a reader without the lock reads the queue's list: member_queue_active)
+        jl_atomic_store_release((_Atomic(jl_array_t*)*)list, jl_alloc_vec_any(0));
     jl_array_t *l = *list;
     for (size_t i = 0; i + 2 < jl_array_nrows(l); i += 3)
         if (jl_array_ptr_ref(l, i) == T && jl_array_ptr_ref(l, i + 1) == X && jl_array_ptr_ref(l, i + 2) == mi)
@@ -10026,8 +10036,9 @@ static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
 
 // A membership comes into force (compiler §10.4): each member it declares whose check has failed is unanswered again, as
 // one never used, and the code compiled with its use left to dispatch is ended. The next use checks it; its check would
-// otherwise read that code, find a result left open, and fail for good. Under world_counter_lock, before the counter
-// advances to the entry's world, so that no check runs in that world before.
+// otherwise read that code, find a result left open, and fail for good. Under world_counter_lock, twice: before the
+// counter advances to the entry's world, so that no check in that world reads the failure or the code, and right after,
+// since a check begun between the two ran in the world before and would keep its failure.
 void jl_member_states_reopen(jl_value_t *member)
 {
     jl_array_t *l = NULL, *pairs = NULL;
@@ -10077,24 +10088,30 @@ static int member_hook_apply_(jl_value_t **args, int rethrow, jl_value_t **exc)
     return ok;
 }
 
-// The notes taken from the queue, with the lock held: every one, or those at the pair (T, X) where `T` is given. The count
-// is raised first where `*counted` says it is not: a reader without the lock reads the list, then the count
-// (member_queue_active).
-static jl_array_t *member_notes_take(jl_value_t *T, jl_value_t *X, volatile int *counted)
+// The notes taken from the queue, with the lock held: every one but those at a member whose check is in progress, which
+// stay in the list until it ends. The count is raised first where `*counted` says it is not: a reader without the lock
+// reads the list, then the count (member_queue_active).
+static jl_array_t *member_notes_take(volatile int *counted)
 {
     jl_array_t *l = jl_member_pending, *take = NULL, *rest = NULL;
-    size_t n = l == NULL ? 0 : jl_array_nrows(l), k = 0;
-    while (T != NULL && k + 2 < n && !(jl_array_ptr_ref(l, k) == T && jl_array_ptr_ref(l, k + 1) == X))
-        k += 3;
-    if (k + 2 >= n)
+    size_t n = l == NULL ? 0 : jl_array_nrows(l), waiting = 0;
+    for (size_t i = 0; i + 2 < n; i += 3)
+        waiting += member_state_get(jl_array_ptr_ref(l, i), jl_array_ptr_ref(l, i + 1)) == jl_nothing;
+    if (waiting * 3 >= n)
         return NULL;
     JL_GC_PUSH3(&l, &take, &rest);
     take = l;
-    if (T != NULL) {
+    if (waiting > 0) {
         take = jl_alloc_vec_any(0);
-        for (size_t i = 0; i + 2 < n; i += 3)
-            member_triple_push(jl_array_ptr_ref(l, i) == T && jl_array_ptr_ref(l, i + 1) == X ? &take : &rest,
-                               jl_array_ptr_ref(l, i), jl_array_ptr_ref(l, i + 1), jl_array_ptr_ref(l, i + 2));
+        for (size_t i = 0; i + 2 < n; i += 3) {
+            jl_value_t *T = jl_array_ptr_ref(l, i), *X = jl_array_ptr_ref(l, i + 1);
+            jl_array_t **to = member_state_get(T, X) == jl_nothing ? &rest : &take;
+            if (*to == NULL)
+                *to = jl_alloc_vec_any(0);
+            jl_array_ptr_1d_push(*to, T);
+            jl_array_ptr_1d_push(*to, X);
+            jl_array_ptr_1d_push(*to, jl_array_ptr_ref(l, i + 2));
+        }
     }
     if (!*counted)
         jl_atomic_fetch_add(&member_checks_running, 1);
@@ -10108,13 +10125,14 @@ static jl_array_t *member_notes_take(jl_value_t *T, jl_value_t *X, volatile int 
 // runs, the hook is asked for each member noted. It runs in the latest world with no lock held. A
 // failure is kept; the code that noted the pair is invalidated, and its next inference leaves the
 // use to dispatch. A pair whose check is in progress waits for it. Returns the number of uses that
-// failed. A check at dispatch drains the notes at its own pair (T, X), those that waited for it: another task's
-// inference may be under way, whose notes are answered once it ends.
+// failed. It answers every note, whoever made it: another task's inference may be under way, whose code is ended before
+// it is filled (member_ended_at_fill).
 // The drain is counted in member_checks_running from before it takes the notes until it is done with them, so no task
 // finds the queue at rest while a note is in a drain's hands. With `held` the caller has raised the count, for a check
-// of its own whose waiting notes this drain answers. The count is left on every way out: a throw outside the hook (an
-// interrupt) keeps the check it cut short as failed, which dispatch asks again, and puts back the notes not answered.
-static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
+// of its own whose waiting notes this drain answers. A throw outside the hook (an interrupt) keeps the check it cut short
+// as failed, which dispatch asks again, puts back the notes not answered, and leaves the count; a second interrupt,
+// thrown at a lock's release inside that handler, does not (finding 437).
+static int member_queue_drain(int held)
 {
     // the hook runs Julia code: not in a finalizer, and not where the task holds a runtime lock (inside inference: a
     // generated function's expansion, a constant's evaluation), where the queue keeps its notes for the next drain, the
@@ -10138,7 +10156,7 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
             ran = 0;
             i = 0;
             JL_LOCK(&jl_member_state_lock);
-            jl_array_t *list = member_notes_take(onlyT, onlyX, &counted);
+            jl_array_t *list = member_notes_take(&counted);
             roots[0] = (jl_value_t*)list;
             JL_UNLOCK(&jl_member_state_lock);
             for (; list != NULL && i + 2 < jl_array_nrows(list); i += 3) {
@@ -10149,7 +10167,7 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
                 roots[4] = jl_array_ptr_ref(list, i + 2);
                 JL_LOCK(&jl_member_state_lock);
                 jl_value_t *st = member_state_get(T, X);
-                if (st == jl_nothing) {
+                if (st == jl_nothing) { // (begun at dispatch since: that check drains once it ends, before it leaves the count)
                     member_triple_push(&jl_member_pending, T, X, roots[4]);
                 }
                 else if (st == NULL && roots[1] != NULL) {
@@ -10210,14 +10228,9 @@ static int member_queue_drain(int held, jl_value_t *onlyT, jl_value_t *onlyX)
 }
 JL_DLLEXPORT int jl_member_queue_drain(void)
 {
-    return jl_member_hook == NULL ? 0 : member_queue_drain(0, NULL, NULL);
+    return jl_member_hook == NULL ? 0 : member_queue_drain(0);
 }
 
-// Code compiled while a member's check is in progress on another thread runs only once the check has ended
-// (compiler §10.4): the thread waits while a check runs, or while another task holds noted members it has yet to drain. The code may
-// rest on such a member through any instance inferred with it (an inlined caller too), so the wait is for the queue,
-// not for one instance. A thread inside a member's check does not wait: code compiled inside a check uses its member
-// without waiting for it. Returns 1 where it waited, so that the code is looked up again.
 // The tasks inside a member's check, one entry per nesting: a check may yield (a sleep, I/O), and its task may resume
 // on another thread, so being inside a check belongs to the task, not to the thread. Code compiled inside a check uses
 // its member without waiting for it; every other task waits while a check is in progress. Each entry is the task, the
@@ -10336,16 +10349,23 @@ static int member_code_ended(jl_code_instance_t *ci)
     return 0;
 }
 
+// Before code runs: until every note made before is answered (compiler §10.4; member_checks_running). The code may rest on
+// an unanswered member through any instance inferred with it (an inlined caller too), so the wait is for the queue, not
+// for one instance. While an answer is under way the task waits. Where none is, no task need come to drain what is left
+// in the list (notes made by an ask of the hook, or by reflection), so it is drained here. A task inside a member's check
+// does not wait: code compiled inside a check uses its member without waiting for it. Returns 1 where the queue was not at
+// rest, so that the code is looked up again.
 static int member_wait_queue(void)
 {
-    if (!member_may_wait() || member_in_check())
+    if (!member_queue_active() || !member_may_wait() || member_in_check())
         return 0;
-    int waited = 0;
-    while (member_queue_active()) {   // the queue is drained by the task that noted it, never here
-        waited = 1;
+    for (;;) {
+        if (jl_atomic_load_acquire(&member_checks_running) == 0)
+            member_queue_drain(0);
+        if (!member_queue_active())
+            return 1;
         member_wait_yield();
     }
-    return waited;
 }
 
 // At dispatch, before the instance lookup of a call that a method at a set serves: for each
@@ -10480,12 +10500,12 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
         }
         member_check_leave(roots[2], roots[3]);
         ct->world_age = last_age;
-        member_queue_drain(counted, roots[2], roots[3]); // (once the failure is in place; it leaves the count)
+        member_queue_drain(counted); // (once the failure is in place; it leaves the count)
         jl_rethrow();
     }
     ct->world_age = last_age;
     if (st == NULL || st == jl_false)
-        member_queue_drain(counted, roots[2], roots[3]);
+        member_queue_drain(counted);
 }
 
 // the member hook for the call `tt` at `method`, the method dispatch selected or the one `invoke` names

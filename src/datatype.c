@@ -1664,6 +1664,7 @@ JL_DLLEXPORT jl_value_t *jl_declare_membership(jl_value_t *member, jl_value_t *s
     jl_member_states_reopen(member);
     jl_set_membership_query_world(mq);
     jl_atomic_store_release(&jl_world_counter, min_world);
+    jl_member_states_reopen(member); // (a check begun since the first call ran in the world before: its failure goes too)
     JL_UNLOCK(&world_counter_lock);
     // move 1's shadow log: the walk's candidates resolved in the world the counter has reached
     if (jl_membership_move1() & MOVE1_SHADOW)

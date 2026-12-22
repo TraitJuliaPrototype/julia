@@ -1002,7 +1002,10 @@ end
 # frame's own code is ended by that edge before it is handed out (`jl_promote_cis_to_current`, `codeinst_as_edge`).
 function update_valid_age!(sv::AbsIntState, code::CodeInstance)
     worlds = world_range(code)
-    ended_in_every_world(code, worlds) && return sv.world.valid_worlds
+    if ended_in_every_world(code, worlds)
+        ccall(:jl_member_ended_code_taken, Cvoid, ()) # (a top-level block keeps no edges: it is ended by this count)
+        return sv.world.valid_worlds
+    end
     return update_valid_age!(sv, worlds)
 end
 
