@@ -6198,8 +6198,8 @@ JL_DLLEXPORT jl_value_t *jl_membership_replay_sigs(jl_value_t *member, jl_value_
 // The memberships through a pattern bounded by a set (compiler §5.5): an entry whose pattern's variable has a
 // bound that names one of `sets` (`Compiled{Z} where Z <: X`, the library's kept forms) puts under its own set
 // the pattern's types whose parameter is under the bound, which the membership being walked changes. So does a pattern
-// with the set at a covariant place (`Tuple{X}`), and an entry whose set applies a type with a bound at a set to the
-// pattern's variable (`P{T} Vector{T} where T`, with `P{E<:X}`): such an entry is taken at every set. Appends
+// with the set at a covariant place (`Tuple{X}`), and an entry whose instance asks a bound at one of `sets` for the
+// pattern's variable (`P{T} Vector{T} where T`, with `P{E<:X}`). Appends
 // [member, instance, ...] for each such entry live in `world` but the membership itself, and adds the sets each
 // entry's instance joins to `sets`, until a pass over the entries adds none: the entries are finite and each is
 // taken once, so the search ends with all of them, however many there are.
@@ -6222,8 +6222,8 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
                 jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref((jl_array_t*)list, i);
                 if (en->min_world > world || jl_atomic_load_relaxed(&en->max_world) < world)
                     continue;
-                int bounded = jl_applies_bounds(en->instance, 0);
-                if (!(bounded || jl_has_open_set_in(en->member)) || (en->member == member0 && en->instance == inst0))
+                int asks = jl_applies_bounds(en->instance, 0), bounded = 0;
+                if (!(asks || jl_has_open_set_in(en->member)) || (en->member == member0 && en->instance == inst0))
                     continue;
                 int seen = 0;
                 for (size_t k = 0; k + 1 < jl_array_nrows(out) && !seen; k += 2)
@@ -6232,7 +6232,10 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
                     continue;
                 for (size_t s = 0; s < jl_array_nrows(sets) && !bounded; s++) {
                     jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
-                    bounded = jl_is_datatype(Yuw) && set_name_nested(en->member, ((jl_datatype_t*)Yuw)->name, 0, 0);
+                    if (!jl_is_datatype(Yuw))
+                        continue;
+                    jl_typename_t *Yn = ((jl_datatype_t*)Yuw)->name;
+                    bounded = set_name_nested(en->member, Yn, 0, 0) || (asks && jl_asks_at_set(en->instance, Yn));
                 }
                 if (!bounded)
                     continue;

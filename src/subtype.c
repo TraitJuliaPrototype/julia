@@ -2037,22 +2037,57 @@ static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *t
     }
 }
 
-// the sets at which the bounds of the applications in `t` ask (`P{T}` with `P{E<:X}`: `X`), and those it names there
-static void asked_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
+// The sets at which the bounds of the applications in `t` ask (`P{T}` with `P{E<:X}`: `X`), and those it names there: in its
+// parameters, its supertypes and the fields of its declaration, as `ask_open_bounds` (jltypes.c) asks them. The types whose
+// parameters it applies on the way go to `seen` (a field `Foo{Vector{T}}` asks of `Vector`).
+static void asked_sets_in(jl_value_t *t, arraylist_t *out, arraylist_t *seen) JL_NOTSAFEPOINT
 {
     if (t == NULL || !jl_applies_bounds(t, 0))
         return;
-    t = jl_unwrap_unionall(t);
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        asked_sets_in(((jl_unionall_t*)t)->var->lb, out, seen);
+        asked_sets_in(((jl_unionall_t*)t)->var->ub, out, seen);
+    }
     if (jl_is_uniontype(t)) {
-        asked_sets_in(((jl_uniontype_t*)t)->a, out);
-        asked_sets_in(((jl_uniontype_t*)t)->b, out);
+        asked_sets_in(((jl_uniontype_t*)t)->a, out, seen);
+        asked_sets_in(((jl_uniontype_t*)t)->b, out, seen);
+        return;
+    }
+    if (jl_is_vararg(t)) {
+        asked_sets_in(((jl_vararg_t*)t)->T, out, seen);
+        return;
     }
     if (!jl_is_datatype(t))
         return;
-    open_sets_in(((jl_datatype_t*)t)->name->wrapper, out);
+    for (size_t i = 0; i < seen->len; i++)
+        if (seen->items[i] == (void*)t)
+            return;
+    arraylist_push(seen, t);
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    open_sets_in(dt->name->wrapper, out);
     open_sets_in(t, out);
-    for (size_t i = 0; i < jl_nparams(t); i++)
-        asked_sets_in(jl_tparam(t, i), out);
+    for (size_t i = 0; i < jl_nparams(dt); i++)
+        asked_sets_in(jl_tparam(dt, i), out, seen);
+    asked_sets_in((jl_value_t*)dt->super, out, seen);
+    // (the declaration's own: a set that comes in by a parameter is named in `t`, and what is written is finite)
+    jl_svec_t *fields = dt->name == jl_tuple_typename ? NULL : ((jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper))->types;
+    for (size_t i = 0; fields != NULL && i < jl_svec_len(fields); i++)
+        asked_sets_in(jl_svecref(fields, i), out, seen);
+}
+
+// Whether the instance of an entry asks a bound at the set `tn`
+int jl_asks_at_set(jl_value_t *inst, jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    arraylist_t asked, seen;
+    arraylist_new(&asked, 0);
+    arraylist_new(&seen, 0);
+    asked_sets_in(inst, &asked, &seen);
+    int found = 0;
+    for (size_t i = 0; i < asked.len && !found; i++)
+        found = asked.items[i] == (void*)tn;
+    arraylist_free(&asked);
+    arraylist_free(&seen);
+    return found;
 }
 
 // The entries a positive answer `S <: X` may rest on in `world` (compiler §3.1, §4.8): each
@@ -2061,23 +2096,28 @@ static void asked_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
 // asks `Z <: Y`, the member in X and the set in S; so both sides are read, both bounds of each
 // variable. Inference records them in the code's record when it folds the answer, and bounds the
 // code's worlds by theirs. Empty where neither side reaches one. An entry whose pattern is bounded by a set holds for S
-// by others, at that set: `Vector{S} <: Q` by `Q Vector{T} where T<:R` rests on `S` in `R` too, at any depth.
+// by others, at that set: `Vector{S} <: Q` by `Q Vector{T} where T<:R` rests on `S` in `R` too, at any depth. So does one whose
+// instance asks a bound, in a field too (`Co{Node{T}} W{T}`).
 JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X, size_t world)
 {
-    arraylist_t targets, out, seen;
+    arraylist_t targets, out, seen, asked;
     arraylist_new(&targets, 0);
     arraylist_new(&out, 0);
     arraylist_new(&seen, 0);
+    arraylist_new(&asked, 0);
     open_sets_in(X, &targets);
     open_sets_in(S, &targets);
-    for (size_t n = 0; n < targets.len; ) {
+    for (size_t n = 0, na = 0; n < targets.len || na < asked.len; ) {
         n = targets.len;
+        na = asked.len;
         out.len = seen.len = 0;
         membership_entries_visit(S, world, &targets, &out, &seen);
         membership_entries_visit(X, world, &targets, &out, &seen);
+        for (size_t i = 0; i < na; i++)
+            membership_entries_visit((jl_value_t*)asked.items[i], world, &targets, &out, &seen);
         for (size_t i = 0; i < out.len; i++) {
             open_sets_in(((jl_membership_t*)out.items[i])->member, &targets);
-            asked_sets_in(((jl_membership_t*)out.items[i])->instance, &targets);
+            asked_sets_in(((jl_membership_t*)out.items[i])->instance, &targets, &asked);
         }
     }
     jl_svec_t *r = jl_alloc_svec_uninit(out.len);
@@ -2086,6 +2126,7 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     arraylist_free(&targets);
     arraylist_free(&out);
     arraylist_free(&seen);
+    arraylist_free(&asked);
     return (jl_value_t*)r;
 }
 
