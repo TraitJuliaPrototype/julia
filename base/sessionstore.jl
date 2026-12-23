@@ -138,7 +138,7 @@ function image_requires(id::PkgId)
     path = origin === nothing ? nothing : origin.cachepath
     if path !== nothing && isfile(path)
         try
-            io = open(path, "r"; lock = false)
+            io = open(path, "r")
             try
                 if !iszero(isvalid_cache_header(io))
                     for (k, _) in parse_cache_header(io, path)[3]
@@ -460,9 +460,9 @@ function write_list(dir::String, key::String)
             return
         end
         Linking.link_image(tmp_o, tmp_so)
-        crc_so = open(_crc32c, tmp_so, "r"; lock = false)
+        crc_so = open(_crc32c, tmp_so, "r")
         local required
-        open(tmp, "r+"; lock = false) do f
+        open(tmp, "r+") do f
             iszero(isvalid_cache_header(f)) && error("incompatible header in ", tmp)
             required = parse_cache_header(f, tmp)[3]
             seekend(f); write(f, crc_so)
@@ -555,7 +555,7 @@ function load_list(dir::String, key::String, pkgs::Vector{PkgId})
     sigs = joinpath(dir, key * ".sigs")
     uptodate = isfile(sigs) && bl[1] == hex16(join(statement.(readlines(sigs)), "\n"))
     local depmodnames, clone_targets
-    io = open(path, "r"; lock = false)
+    io = open(path, "r")
     try
         iszero(isvalid_cache_header(io)) && return false
         _, _, depmodnames, _, _, clone_targets, _ = parse_cache_header(io, path)
