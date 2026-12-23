@@ -266,6 +266,10 @@ typedef struct _jl_task_t {
     // === 64 bytes (cache line)
     // timestamp this task finished (i.e. entered state DONE or FAILED).
     _Atomic(uint64_t) finished_at;
+    // the closed check or build this task has in progress (a `ClosedCheck`, a `ClosedBuild`), or `nothing`: whose rules
+    // inference reads where it has no interpreter (compiler §7.6). `nothing` in a new task, and while the runtime
+    // infers code to run (jl_type_infer_policy)
+    jl_value_t *closed_active;
 
 // hidden state:
 

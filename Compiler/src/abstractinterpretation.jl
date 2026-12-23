@@ -675,11 +675,11 @@ those the build has. The rules apply to what the build compiles for its output, 
 the library's checks), is compiled as in a session. The two kinds lie side by side in a method instance's cache, told
 apart by a bit of the code's policy (`ci_for_output`): neither is ever taken for the other.
 """
-closed_build() = (b = CLOSED_ACTIVE[]; b isa ClosedBuild && b.output)
+closed_build() = (b = closed_active(); b isa ClosedBuild && b.output)
 # a closed build's joins (`issimpleenoughtype`): in the build, and while the build's check runs in a session. Read where
 # no interpreter is at hand (the lattice's join, `specialize_method`): the mode of the check or build in progress
 function closed_joins()
-    s = CLOSED_ACTIVE[]
+    s = closed_active()
     s isa ClosedCheck && return s.mode.joins === :build
     s isa ClosedBuild && return s.output && s.mode.joins === :build
     return false
@@ -789,17 +789,17 @@ closed_union_concrete(@nospecialize(p)) =
 # types forgotten at a place typed by it, or at a place whose values flow there (`closed_candidates`).
 # a set type, with the union of its members of that type and their number; a set, with the union of its members'
 # wrappers and their number (`closed_member_type`): made once per set while its members stay, not at each call
-function closed_memo_reset!()
-    empty!(closed_tables().candidates_memo)
-    empty!(closed_tables().member_unions)
-    empty!(closed_tables().wrapper_unions)
+function closed_memo_reset!(t::ClosedTables = closed_tables())
+    empty!(t.candidates_memo)
+    empty!(t.member_unions)
+    empty!(t.wrapper_unions)
     return nothing
 end
 # for the build's report (`JULIA_CLOSED_BUILD_REPORT`): the instance whose code first made each flow, `(S, P)`
 # from a place typed `S` to one typed `P` (the tables' `flow_sites`, `used_sites`); the instance whose code is read is
 # the tables' `noting`. The report is the build's mode's
 function closed_report()
-    s = CLOSED_ACTIVE[]
+    s = closed_active()
     return s isa ClosedBuild && s.mode.report
 end
 # a type that keeps its values' types: concrete, or a union of such
@@ -978,22 +978,22 @@ end
 # once the members by use are complete: in the earlier rounds the call is left as it is, so that the code
 # below it is compiled and read for the types it forgets. Set when no round adds a member and a split
 # with no member was met (the tables' `no_member_met`): the state of the rounds of the check or build in progress.
-function closed_used_reset!()
-    closed_tables().no_member = false
-    closed_tables().no_member_met = false
-    empty!(closed_tables().used_types)
-    empty!(closed_tables().used_at)
-    empty!(closed_tables().flows)
-    empty!(closed_tables().flow_sites)
-    empty!(closed_tables().used_sites)
-    empty!(closed_tables().set_places)
-    empty!(closed_tables().place_of)
-    empty!(closed_tables().unionall_places)
-    empty!(closed_tables().site_types)
-    empty!(closed_tables().globals_read)
-    empty!(closed_tables().globals_at_startup)
-    closed_tables().used_pairs = 0
-    closed_memo_reset!()
+function closed_used_reset!(t::ClosedTables = closed_tables())
+    t.no_member = false
+    t.no_member_met = false
+    empty!(t.used_types)
+    empty!(t.used_at)
+    empty!(t.flows)
+    empty!(t.flow_sites)
+    empty!(t.used_sites)
+    empty!(t.set_places)
+    empty!(t.place_of)
+    empty!(t.unionall_places)
+    empty!(t.site_types)
+    empty!(t.globals_read)
+    empty!(t.globals_at_startup)
+    t.used_pairs = 0
+    closed_memo_reset!(t)
     return nothing
 end
 

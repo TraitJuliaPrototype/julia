@@ -619,7 +619,7 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     JL_TIMING(INFERENCE, INFERENCE);
     jl_value_t **fargs;
     JL_GC_PUSH1(&ci);
-    JL_GC_PUSHARGS(fargs, 6);
+    JL_GC_PUSHARGS(fargs, 7); // (6 arguments; the last a root)
     fargs[0] = (jl_value_t*)jl_typeinf_func;
     fargs[1] = (jl_value_t*)mi;
     fargs[2] = jl_box_ulong(world);
@@ -646,6 +646,11 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // the task world is frozen at jl_typeinf_world, strictly below every runtime
     // membership entry: ask memberships at the inference world instead (compiler §4.11)
     size_t last_mq = jl_set_membership_query_world(world);
+    // code to run is a session's, whatever check or build this task has in progress (compiler §7.6): the rules of a
+    // build are its output's, and the compiler, the verifier and the library's checks run in the build's process too
+    fargs[6] = ct->closed_active;
+    if (source_mode == SOURCE_MODE_ABI)
+        ct->closed_active = jl_nothing;
     // first bit is for reentrant timing,
     // so adding 1 to the bit above performs
     // inference reentrancy counter addition.
@@ -660,6 +665,8 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // the release, on every way out.
 #define INFERENCE_RESTORE()                     \
     do {                                        \
+        ct->closed_active = fargs[6];           \
+        jl_gc_wb_current_task(ct, fargs[6]);    \
         jl_set_membership_query_world(last_mq); \
         ct->world_age = last_age;               \
         ct->reentrant_timing -= 0b10;           \

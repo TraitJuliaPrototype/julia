@@ -393,13 +393,16 @@ function record_inlinable(m::MethodMatch)
     return ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) != 0x02
 end
 
-# The code of `mi` under `owner` (of policy `facts` where the owner is Julia's), valid now, where it exists
+# The code of `mi` under `owner`, valid now, where it exists: where the owner is Julia's, of policy `facts`, and of the
+# kind this task compiles, a build's output's or a session's (`ci_for_output`)
 function record_code_of(mi::MethodInstance, @nospecialize(owner), facts::Bool)
     isdefined(mi, :cache) || return nothing
     want = owner === nothing && mi.def isa Method ? mi_policy_facts_at(mi, facts) : facts
+    output = closed_build()
     ci = mi.cache
     while true
-        if ci.owner === owner && ci.max_world == typemax(UInt) && (owner !== nothing || ci_policy_facts(ci) == want)
+        if ci.owner === owner && ci.max_world == typemax(UInt) &&
+           (owner !== nothing || (ci_policy_facts(ci) == want && ci_for_output(ci) === output))
             return ci
         end
         isdefined(ci, :next) || return nothing
@@ -411,7 +414,7 @@ function record_code_at_policy(mi::MethodInstance, facts::Bool)
     isdefined(mi, :cache) || return nothing
     ci = mi.cache
     while true
-        (ci.owner === nothing && ci.max_world == typemax(UInt) && ci_policy_facts(ci) == facts) && return ci
+        (ci.owner === nothing && ci.max_world == typemax(UInt) && ci_policy_facts(ci) == facts && !ci_for_output(ci)) && return ci
         isdefined(ci, :next) || return nothing
         ci = ci.next
     end

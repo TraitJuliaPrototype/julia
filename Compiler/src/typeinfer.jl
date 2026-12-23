@@ -1928,17 +1928,7 @@ end
 # reaches `mi`
 function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8, trim_mode::UInt8, facts::Bool)
     inf_params = InferenceParams(; force_enable_inference = trim_mode != TRIM_NO)
-    active = CLOSED_ACTIVE[]
-    (active === nothing || source_mode != SOURCE_MODE_ABI) &&
-        return typeinf_ext_toplevel(NativeInterpreter(world; inf_params, facts), mi, source_mode)
-    # The runtime asks for code to run: a session's, whatever build or check is in progress (compiler §7.6). The rules of
-    # a build are its output's: the compiler, the verifier and the library's checks run in the build's process too.
-    CLOSED_ACTIVE[] = nothing
-    try
-        return typeinf_ext_toplevel(NativeInterpreter(world; inf_params, facts), mi, source_mode)
-    finally
-        CLOSED_ACTIVE[] = active
-    end
+    return typeinf_ext_toplevel(NativeInterpreter(world; inf_params, facts), mi, source_mode)
 end
 
 # Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`, of the kind `interp` makes.
@@ -2609,9 +2599,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     codeinfos = []
     # the check is the one in progress for its duration: its tables and joins (compiler §7.6)
-    active = CLOSED_ACTIVE[]
+    active = closed_active!(owner)
     try
-        CLOSED_ACTIVE[] = owner
         empty!(closed_tables().operation_instances)
         closed_used_reset!()
         if keep !== nothing
@@ -2699,15 +2688,16 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         end
         return errors, parents, members, rounds + 1
     finally
+        # (first what the check changed for the task, then the rest, on the check's own tables)
+        closed_active!(active)
+        ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
         # after it holds none of it (traits §14.1)
         keep === nothing && closed_drop!(owner, world)
         empty!(owner.below)
-        empty!(closed_tables().operation_instances)
-        closed_used_reset!()
-        empty!(closed_tables().candidate_counts)
-        CLOSED_ACTIVE[] = active
-        ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
+        empty!(owner.tables.operation_instances)
+        closed_used_reset!(owner.tables)
+        empty!(owner.tables.candidate_counts)
     end
 end
 

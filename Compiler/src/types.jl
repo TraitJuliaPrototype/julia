@@ -552,10 +552,18 @@ mutable struct ClosedBuild
     tables::ClosedTables
 end
 
-# The check or build in progress, or `nothing`: what a closed rule reads where it has no interpreter (the joins' bound,
-# `specialize_method`, the tables the members by use are noted in, the code cache). A check sets it for its duration;
-# a build from the start of its output's compile.
-const CLOSED_ACTIVE = RefValue{Any}(nothing)
+# The check or build this task has in progress, or `nothing`: what a closed rule reads where it has no interpreter (the
+# joins' bound, `specialize_method`, the tables the members by use are noted in, the code cache). A check sets it for its
+# duration, a build for its output's compile; the runtime sets it aside while it infers code to run (`jl_type_infer_policy`).
+# It is the task's, as the world its memberships are asked in is: what another thread infers has its own rules.
+closed_active() = getfield(ccall(:jl_get_current_task, Ref{Task}, ()), :closed_active)
+"Sets the check or build this task has in progress, and returns the one it had."
+function closed_active!(@nospecialize(s))
+    t = ccall(:jl_get_current_task, Ref{Task}, ())
+    last = getfield(t, :closed_active)
+    setfield!(t, :closed_active, s)
+    return last
+end
 # The build of this `--trim` process, made at its driver's first request (`trim_program!`, the build script's settings)
 const CLOSED_BUILD_STATE = RefValue{Union{Nothing,ClosedBuild}}(nothing)
 function closed_build_state()
@@ -567,7 +575,7 @@ function closed_build_state()
 end
 "The tables of the check or build in progress (compiler §7.6), or the session's, which stay empty."
 function closed_tables()
-    s = CLOSED_ACTIVE[]
+    s = closed_active()
     s isa ClosedCheck && return s.tables
     s isa ClosedBuild && return s.tables
     return SESSION_TABLES
@@ -603,10 +611,10 @@ struct NativeInterpreter <: AbstractInterpreter
 end
 
 # The mode a new interpreter takes where none is given: a session's, or the build's where a build's output compile is in
-# progress (compiler §7.6). The code the build's process runs is a session's: no build is in progress while it is
-# inferred (`typeinf_ext_toplevel` at `SOURCE_MODE_ABI`)
+# progress (compiler §7.6). The code the build's process runs is a session's: no build is in progress while the runtime
+# infers it (`jl_type_infer_policy` at `SOURCE_MODE_ABI`)
 function default_mode(plainrt::Bool)
-    s = CLOSED_ACTIVE[]
+    s = closed_active()
     if s isa ClosedBuild && s.output
         m = s.mode
         return plainrt ? CompileMode(m; policy = :plain, owner = :plain_rt) : m

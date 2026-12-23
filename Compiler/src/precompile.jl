@@ -351,14 +351,23 @@ function compile_and_emit_native(worlds::Vector{UInt},
                                  all::Bool,
                                  module_init_order::Vector{Any}, # Vector{Module}
                                  ext_foreign_cis::Vector{Any}) # Vector{CodeInstance}
-    latestworld = worlds[end]
-    # a closed build (compiler §7.6): its rules apply from here, to what the build compiles for its output. The build's
-    # state, made by its driver, is the check or build in progress from here on, and its mode every new interpreter's
-    if trim_mode != TRIM_NO
-        b = closed_build_state()
-        b.output = true
-        CLOSED_ACTIVE[] = b
+    trim_mode == TRIM_NO &&
+        return native_output(worlds, trim_mode, external_linkage, newmodules, mod_array, all, module_init_order, ext_foreign_cis)
+    # a closed build (compiler §7.6): its rules apply here, to what the build compiles for its output. The build's
+    # state, made by its driver, is the check or build this task has in progress, and its mode every new interpreter's
+    b = closed_build_state()
+    b.output = true
+    active = closed_active!(b)
+    try
+        return native_output(worlds, trim_mode, external_linkage, newmodules, mod_array, all, module_init_order, ext_foreign_cis)
+    finally
+        closed_active!(active)
     end
+end
+
+function native_output(worlds::Vector{UInt}, trim_mode::UInt8, external_linkage::Bool, newmodules, mod_array, all::Bool,
+                       module_init_order::Vector{Any}, ext_foreign_cis::Vector{Any})
+    latestworld = worlds[end]
 
     # Step 1: Precompile all __init__ methods that will be required
     for mod in module_init_order
