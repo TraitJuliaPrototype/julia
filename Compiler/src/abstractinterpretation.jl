@@ -3010,6 +3010,27 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
     return :none
 end
 
+# An `invoke` whose arguments are outside the signature asked: it raises. About a set the raise is recorded with the
+# pair's absence, or left to the run (compiler §4.8); one argument outside its place is enough. In a closed program the
+# memberships are final (§7.6).
+function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @nospecialize(sig), sv::AbsIntState)
+    a, s = unwrap_unionall(argtype), unwrap_unionall(sig)
+    relied = false
+    if a isa DataType && s isa DataType && isknownlength(a) && isknownlength(s) && length(a.parameters) == length(s.parameters)
+        for i = 1:length(a.parameters)
+            ai, si = rewrap_unionall(a.parameters[i], argtype), rewrap_unionall(s.parameters[i], sig)
+            if !isvarargtype(ai) && !isvarargtype(si) && !hasintersect(ai, si) && !negative_fold_blocked(ai, si, sv)
+                relied = true
+                break
+            end
+        end
+    end
+    if !relied && negative_fold_blocked(argtype, sig, sv) && !closed_program(interp)
+        return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+    end
+    return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
+end
+
 # Whether an argument after the function is a constant type in which an open set occurs (compiler §4.8).
 function names_open_set_const(argtypes::Vector{Any})
     for i = 2:length(argtypes)
@@ -3020,6 +3041,23 @@ function names_open_set_const(argtypes::Vector{Any})
         isType(a) && (p = a.parameters[1]; isa(p, Type) && ccall(:jl_has_open_set, Cint, (Any,), p) != 0) && return true
     end
     return false
+end
+
+# The evaluation of a call at compile time: `Const(value)`, `Bottom` where it throws, or `nothing` where code it ran asked
+# for a membership: nothing records what it asked, so its answer is not used (compiler §4.8). What inference folded in
+# that code, and which methods it calls, has its edges there: dispatch asks at a first call only, so an evaluation that
+# asked is run once more. In a closed program the memberships are final (§7.6).
+function evaluate_total(interp::AbstractInterpreter, world::UInt, args::Vector{Any})
+    for _ = 1:2
+        asked = ccall(:jl_membership_asked, Csize_t, ())
+        rt = try
+            Const(Core._call_in_world_total(world, args...))
+        catch
+            Bottom
+        end
+        (closed_program(interp) || asked == ccall(:jl_membership_asked, Csize_t, ())) && return rt
+    end
+    return nothing
 end
 
 is_all_const_arg(arginfo::ArgInfo, start::Int) = is_all_const_arg(arginfo.argtypes, start::Int)
@@ -3056,16 +3094,16 @@ function concrete_eval_call(interp::AbstractInterpreter,
     end
     world = get_inference_world(interp)
     edge = result.edge::CodeInstance
-    value = try
-        Core._call_in_world_total(world, f, args...)
-    catch
+    rt = evaluate_total(interp, world, pushfirst!(args, f))
+    rt === nothing && return nothing
+    if rt === Bottom
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
         # Howevever, at present, :consistency does not mandate the type of the exception
         concrete_result = ConcreteResult(edge, result.effects)
         return ConstCallResult(Bottom, Any, concrete_result, result.effects, #=const_edge=#nothing)
     end
-    concrete_result = ConcreteResult(edge, EFFECTS_TOTAL, value)
-    return ConstCallResult(Const(value), Bottom, concrete_result, EFFECTS_TOTAL, #=const_edge=#nothing)
+    concrete_result = ConcreteResult(edge, EFFECTS_TOTAL, (rt::Const).val)
+    return ConstCallResult(rt, Bottom, concrete_result, EFFECTS_TOTAL, #=const_edge=#nothing)
 end
 
 # check if there is a cycle and duplicated inference of `mi`
@@ -4435,7 +4473,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             lookupsig = method.sig # edge kind
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             nargtype = typeintersect(lookupsig, argtype)
-            nargtype === Bottom && return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
+            nargtype === Bottom && return invoke_disjoint(interp, argtype, lookupsig, sv)
             nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
             # Fall through to generic invoke handling
         end
@@ -4450,7 +4488,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         end
         argtype = argtypes_to_type(argtype_tail(argtypes, 4))
         nargtype = typeintersect(types, argtype)
-        nargtype === Bottom && return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
+        nargtype === Bottom && return invoke_disjoint(interp, argtype, types, sv)
         nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
         isdispatchelem(ft) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
         ft = ft::DataType

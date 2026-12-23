@@ -2043,6 +2043,8 @@ jl_datatype_t *jl_new_uninitialized_datatype(void)
     t->has_concrete_subtype = 1;
     t->maybe_subtype_of_cache = 1;
     t->has_open_set = 0;
+    t->applies_open_bounds = 0;
+    t->applies_param_bounds = 0;
     t->ismutationfree = 0;
     t->isidentityfree = 0;
     t->smalltag = 0;

@@ -1843,7 +1843,7 @@ JL_CALLABLE(jl_f_apply_type)
                                  pi);
             }
         }
-        return jl_apply_type(args[0], &args[1], nargs-1);
+        return jl_apply_type_asking(args[0], &args[1], nargs-1);
     }
     jl_type_error("Type{...} expression", (jl_value_t*)jl_unionall_type, args[0]);
 }
@@ -2345,6 +2345,7 @@ JL_CALLABLE(jl_f__setsuper)
     jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(args[0]);
     JL_TYPECHK(_setsuper!, datatype, (jl_value_t*)dt);
     jl_set_datatype_super(dt, args[1]);
+    jl_add_super_bounds(dt);
     return jl_nothing;
 }
 

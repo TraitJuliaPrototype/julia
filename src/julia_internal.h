@@ -1028,6 +1028,11 @@ STATIC_INLINE int jl_has_open_set_in(jl_value_t *v) JL_NOTSAFEPOINT
     return jl_open_set_witness(v);
 }
 JL_DLLEXPORT int jl_has_open_set(jl_value_t *v);
+// applications whose bounds ask an open set (jltypes.c; compiler §4.8)
+JL_DLLEXPORT int jl_applies_bounds(jl_value_t *t, int given) JL_NOTSAFEPOINT;
+void jl_add_super_bounds(jl_datatype_t *dt);
+jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n);
+JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_value_t *head, jl_array_t *params);
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_standin(jl_value_t *T);
@@ -1073,6 +1078,7 @@ void jl_membership_walk_member_new(int on) JL_NOTSAFEPOINT;
 void jl_membership_shadow_count_skip(void) JL_NOTSAFEPOINT;
 // subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9)
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b);
+int jl_types_equal_declared(jl_value_t *a, jl_value_t *b);
 // the world range over which the memberships a question about t can read are what
 // they are in `world`; returns whether t reaches any entry (*lo/*hi untouched if not)
 void jl_membership_changed(size_t world) JL_NOTSAFEPOINT;

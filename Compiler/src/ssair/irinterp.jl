@@ -11,12 +11,10 @@ function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, arg
     if (is_foldable(effects) && is_all_const_arg(argtypes, #=start=#1) &&
         (is_nonoverlayed(interp) || is_nonoverlayed(effects)))
         args = collect_const_args(argtypes, #=start=#1)
-        value = try
-            Core._call_in_world_total(world, args...)
-        catch
-            return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
-        end
-        return Pair{Any,Tuple{Bool,Bool}}(Const(value), (true, true))
+        rt = evaluate_total(interp, world, args)
+        rt === nothing && return Pair{Any,Tuple{Bool,Bool}}(nothing, (is_nothrow(effects), is_noub(effects)))
+        rt === Bottom && return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
+        return Pair{Any,Tuple{Bool,Bool}}(rt, (true, true))
     else
         mi = get_ci_mi(ci)
         if is_constprop_edge_recursed(mi, parent)

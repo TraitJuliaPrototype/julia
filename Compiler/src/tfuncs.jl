@@ -1753,7 +1753,10 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     # We know the apply_type is well formed. Otherwise our rt would have been
     # Bottom (or Type).
     (headtype === Union) && return true
+    # a constant result rests on the edges of what its bounds asked (`noted_apply_type`)
     isa(rt, Const) && return true
+    # else a bound that asks an open set proves nothing: the answer changes with the world (compiler §4.8)
+    application_asks(headtype, argtypes) && return false
     u = headtype
     # TODO: implement optimization for isvarargtype(u) and istuple occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
@@ -1800,8 +1803,47 @@ end
 const _tvarnames = Symbol[:_A, :_B, :_C, :_D, :_E, :_F, :_G, :_H, :_I, :_J, :_K, :_L, :_M,
                           :_N, :_O, :_P, :_Q, :_R, :_S, :_T, :_U, :_V, :_W, :_X, :_Y, :_Z]
 
+# Whether an application of `head`, or of a type in it, can ask an open set (compiler §4.8): a bound of its parameters or
+# of its supertype's names one, or is another parameter or a lower bound where an argument names one (`Col{Q,V}` with
+# `V<:AbstractVector{<:E}`)
+application_asks(@nospecialize(head), argtypes::Vector{Any}) = isa(head, Type) &&
+    (ccall(:jl_applies_bounds, Cint, (Any, Cint), head, 0) != 0 ||
+     (ccall(:jl_applies_bounds, Cint, (Any, Cint), head, 1) != 0 && names_open_set(argtypes, 2)))
+
+# The answer of `apply_type(head, params...)` in the frame's world: `Const(T)`, or `Bottom` where it throws. An answer that a
+# bound at an open set decided is recorded as `isa`'s is (compiler §4.8): the failed bound's absence, each met bound's
+# memberships. Where it cannot be recorded, a type is known without its application being proved (`Type{T}`), and a
+# raise is left to the run (`Type`). What the caller does not rely on needs no edge: the raise where the parameters are
+# estimates (`uncertain`), that the application succeeds where only its type is used (`!canconst`). In a closed program
+# the memberships are final, and every answer folds (`closed`, compiler §7.6).
+function noted_apply_type(@nospecialize(head), params::Vector{Any}, sv::Union{Nothing,AbsIntState}, closed::Bool,
+                          uncertain::Bool=false, canconst::Bool=true)
+    answer = ccall(:jl_apply_type_noted, Any, (Any, Any), head, params)
+    isa(answer, SimpleVector) || return answer === nothing ? Bottom : Const(answer)
+    appl = answer[1]
+    # a semi-concrete result is code of the frame that asked for it, which keeps the edges
+    while isa(sv, IRInterpretationState)
+        sv = frame_parent(sv)
+    end
+    throws = appl === nothing
+    (throws ? uncertain : (uncertain || !canconst)) && return throws ? Bottom : Const(appl)
+    for i = 2:3:length(answer)
+        a, b, holds = answer[i], answer[i+1], answer[i+2]::Bool
+        if throws
+            holds && continue
+            negative_fold_blocked(a, b, sv) && !closed && return Type
+        elseif ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0
+            continue # met without a membership (`Nothing <: Union{Nothing,Q}`)
+        elseif positive_fold_blocked(a, b, sv) && !closed
+            return Type # (`Type{appl}` is a constant to the optimizer, which would drop the application)
+        end
+    end
+    return throws ? Bottom : Const(appl)
+end
+
 function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
-                          max_union_splitting::Int=InferenceParams().max_union_splitting)
+                          max_union_splitting::Int=InferenceParams().max_union_splitting,
+                          sv::Union{Nothing,AbsIntState}=nothing, closed::Bool=false)
     if isempty(argtypes)
         return Bottom
     end
@@ -1862,14 +1904,15 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
     if 1 < unionsplitcost(𝕃, argtypes) ≤ max_union_splitting
         rt = Bottom
         for split_argtypes = switchtupleunion(𝕃, argtypes)
-            this_rt = widenconst(_apply_type_tfunc(𝕃, headtype, split_argtypes))
+            this_rt = widenconst(_apply_type_tfunc(𝕃, headtype, split_argtypes, sv, closed))
             rt = Union{rt, this_rt}
         end
         return rt
     end
-    return _apply_type_tfunc(𝕃, headtype, argtypes)
+    return _apply_type_tfunc(𝕃, headtype, argtypes, sv, closed)
 end
-@nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any})
+@nospecs function _apply_type_tfunc(𝕃::AbstractLattice, headtype, argtypes::Vector{Any},
+                                    sv::Union{Nothing,AbsIntState}, closed::Bool)
     largs = length(argtypes)
     istuple = headtype === Tuple
     if !istuple && !isa(headtype, UnionAll) && !isvarargtype(headtype)
@@ -1990,15 +2033,15 @@ end
         end
     end
     local appl
-    try
-        appl = apply_type(headtype, tparams...)
-    catch ex
-        ex isa InterruptException && rethrow()
+    answer = noted_apply_type(headtype, tparams, sv, closed, uncertain, canconst)
+    if isa(answer, Const)
+        appl = answer.val
+    else
         # type instantiation might fail if one of the type parameters doesn't
         # match, which could happen only if a type estimate is too coarse
         # and might guess a concrete value while the actual type for it is Bottom
         if !uncertain
-            return Union{}
+            return answer
         end
         canconst = false
         uncertain = true
@@ -2816,6 +2859,12 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
            (f === typeassert ? !nothrow : !isa(rt, Const)) && names_open_set(argtypes, 1)
             consistent = ALWAYS_FALSE
         end
+        # so is an application whose bounds can ask one: whether it throws changes with the world
+        if f === Core.apply_type && !nothrow && !isempty(argtypes)
+            head = widenslotwrapper(argtypes[1])
+            application_asks(isa(head, Const) ? head.val : isType(head) ? head.parameters[1] : nothing, argtypes) &&
+                (consistent = ALWAYS_FALSE)
+        end
         # so is a store's type test about a set that inference did not prove: whether it throws changes with the world
         if consistent !== ALWAYS_FALSE && !nothrow && store_test_names_open_set(𝕃, f, argtypes)
             consistent = ALWAYS_FALSE
@@ -2935,6 +2984,9 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
     if isa(f, IntrinsicFunction) ? is_pure_intrinsic_infer(f) : (f in _PURE_BUILTINS || (f in _CONSISTENT_BUILTINS && f in _EFFECT_FREE_BUILTINS))
         if is_all_const_arg(argtypes, 1) && !early_consteval_world_sensitive(f, argtypes)
             argvals = collect_const_args(argtypes, 1)
+            if f === Core.apply_type && !isempty(argvals)
+                return noted_apply_type(popfirst!(argvals), argvals, sv, closed_program(interp))
+            end
             try
                 # unroll a few common cases for better codegen
                 if length(argvals) == 1
@@ -2969,7 +3021,8 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
             end
             return current_scope_tfunc(interp, sv)
         elseif f === Core.apply_type
-            return apply_type_tfunc(𝕃ᵢ, argtypes; max_union_splitting=InferenceParams(interp).max_union_splitting)
+            return apply_type_tfunc(𝕃ᵢ, argtypes; max_union_splitting=InferenceParams(interp).max_union_splitting, sv,
+                                    closed=closed_program(interp))
         end
         fidx = find_tfunc(f)
         if fidx === nothing

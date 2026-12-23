@@ -2030,6 +2030,24 @@ static jl_value_t *member_cache_sig(jl_tupletype_t *tt, jl_tupletype_t *wide, jl
     JL_GC_POP();
     return res;
 }
+// The guard of a match met by what could join (compiler §5.5): the call types the method takes, asked in the world of the
+// call that reads it. The match's types are those where they are under the method's signature. A type that only could join
+// a set stands for itself in them (`Tuple{f, S, Any}` for a method at `Tuple{f, X, Any}`): as a guard it would turn away
+// calls the method does not take, each time. The method's own signature is the guard there; NULL where it has variables,
+// which the cache's matching does not read.
+static jl_value_t *guard_of_match(jl_method_match_t *matc JL_PROPAGATES_ROOT, size_t world)
+{
+    jl_value_t *sig = (jl_value_t*)matc->method->sig;
+    if (!jl_has_open_set_in(sig))
+        return (jl_value_t*)matc->spec_types;
+    size_t last = jl_set_membership_query_world(world);
+    int exact = jl_subtype((jl_value_t*)matc->spec_types, sig);
+    jl_set_membership_query_world(last);
+    if (exact)
+        return (jl_value_t*)matc->spec_types;
+    return jl_is_datatype(sig) ? sig : NULL;
+}
+
 jl_method_instance_t *cache_method(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_tupletype_t *tt, // the original tupletype of the signature
@@ -2177,6 +2195,8 @@ jl_method_instance_t *cache_method(
                         break;
                     }
                 }
+                if (could && !unmatched_tvars && guard_of_match(matc, world) == NULL)
+                    unmatched_tvars = 1; // no one guard says where the method applies: the call's own signature
                 if (unmatched_tvars || guards > MAX_UNSPECIALIZED_CONFLICTS) {
                     // if distinguishing a guard entry from the generalized signature
                     // would require matching type vars then bail out, since the
@@ -2200,7 +2220,7 @@ jl_method_instance_t *cache_method(
                 jl_method_match_t *matc = (jl_method_match_t*)jl_array_ptr_ref(temp, i);
                 jl_method_t *other = matc->method;
                 if (other != definition) {
-                    jl_svecset(guardsigs, guards, matc->spec_types);
+                    jl_svecset(guardsigs, guards, could ? guard_of_match(matc, world) : (jl_value_t*)matc->spec_types);
                     guards++;
                     // alternative approach: insert sentinel entry
                     //jl_typemap_insert(cache, parent, (jl_tupletype_t*)matc->spec_types,
@@ -2262,6 +2282,7 @@ jl_method_instance_t *cache_method(
         if (entry && jl_egal((jl_value_t*)entry->simplesig, simplett ? (jl_value_t*)simplett : jl_nothing) &&
                 jl_egal((jl_value_t*)guardsigs, (jl_value_t*)entry->guardsigs)) {
             JL_GC_POP();
+            if (mc) JL_UNLOCK(&mc->writelock); // released on every way out
             return entry->func.linfo;
         }
     }
@@ -2529,7 +2550,9 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     // since we can.
     if (closure->match.issubty) {
         int only = jl_atomic_load_relaxed(&oldmethod->dispatch_status) & METHOD_SIG_LATEST_ONLY;
-        if (only && !closure->replay) {
+        // (what the insertion records holds in every world: the old method covers the new one by the declared types)
+        if (only && !closure->replay && (!jl_has_open_set_in((jl_value_t*)oldentry->sig) ||
+                                         jl_subtype_declared(closure->match.type, (jl_value_t*)oldentry->sig))) {
             // replay (review M2a fix): the fast stop trusts LATEST_ONLY as
             // computed pre-membership; at the replay's world the entry was not
             // visible, and the walk must see the full intersect set — the
@@ -4191,9 +4214,14 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
         if (intersects && oldentry->guardsigs != jl_emptysvec) {
             // similarly, if it already matches an existing guardsigs, this is already safe to keep
             size_t i, l;
+            int inserted = (jl_value_t*)env->newentry->sig == env->newentry->func.method->sig;
             for (i = 0, l = jl_svec_len(oldentry->guardsigs); i < l; i++) {
                 // see corresponding code in jl_typemap_entry_assoc_exact
-                if (jl_subtype((jl_value_t*)env->newentry->sig, jl_svecref(oldentry->guardsigs, i))) {
+                // (an inserted method, by the declared types: a membership that puts it under the guard can end; a method
+                // replayed at a new member is under its own guard as long as it applies there)
+                jl_value_t *guard = jl_svecref(oldentry->guardsigs, i);
+                if (inserted ? jl_subtype_declared((jl_value_t*)env->newentry->sig, guard) :
+                               jl_subtype((jl_value_t*)env->newentry->sig, guard)) {
                     intersects = 0;
                     break;
                 }
@@ -4465,6 +4493,38 @@ STATIC_INLINE int sig_has_open_set(jl_value_t *sig) JL_NOTSAFEPOINT
     return jl_is_datatype(sig) && ((jl_datatype_t*)sig)->has_open_set;
 }
 
+// What could join decides which methods meet (compiler §5.5). Whether one method hides another is another question: a
+// lookup in the could-join mode leaves a method out only where a method it keeps is taken in its place whatever joins.
+// So the lookup's readers ask, in either mode:
+// - the order of two methods, and whether a method covers the query, in the query's world, by the memberships in force:
+//   a set taken out of a set, and the end of the membership the call itself rests on, lower the entry (§5.5);
+// - whether one match covers another, by the declared types alone in the could-join mode: a membership that makes the
+//   cover hold can end, and nothing at the entry would say so.
+static int method_morespecific_in_world(jl_method_t *m1, jl_method_t *m2)
+{
+    int could = jl_set_membership_could(0);
+    int r = jl_method_morespecific(m1, m2);
+    if (could)
+        jl_set_membership_could(1);
+    return r;
+}
+
+// whether the query `type` is under the method's signature in the query's world, in either mode
+static int query_covered_in_world(jl_value_t *type, jl_value_t *sig)
+{
+    int could = jl_set_membership_could(0);
+    int r = jl_subtype(type, sig);
+    if (could)
+        jl_set_membership_could(1);
+    return r;
+}
+
+// whether a match at the call types `ti` is hidden where a method at `sig` is taken
+static int match_covered(jl_value_t *ti, jl_value_t *sig)
+{
+    return jl_membership_could_mode() ? jl_subtype_declared(ti, sig) : jl_subtype(ti, sig);
+}
+
 // Check if m2 is in m1's interferences set, which means !morespecific(m1, m2).
 // The set is recorded when a method is inserted. A pair with a method at an open set is asked
 // in the query's world instead (compiler §5.2): a later membership can make two methods meet that
@@ -4476,7 +4536,7 @@ STATIC_INLINE int sig_has_open_set(jl_value_t *sig) JL_NOTSAFEPOINT
 static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
 {
     if (sig_has_open_set((jl_value_t*)m1->sig) || sig_has_open_set((jl_value_t*)m2->sig))
-        return !jl_method_morespecific(m1, m2);
+        return !method_morespecific_in_world(m1, m2);
     return has_key(jl_atomic_load_relaxed(&m1->interferences), (jl_value_t*)m2);
 }
 
@@ -4485,7 +4545,7 @@ static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
 STATIC_INLINE int listed_interference_holds(jl_method_t *m2, jl_method_t *m1)
 {
     if (sig_has_open_set((jl_value_t*)m1->sig) || sig_has_open_set((jl_value_t*)m2->sig))
-        return !jl_method_morespecific(m1, m2);
+        return !method_morespecific_in_world(m1, m2);
     return 1;
 }
 
@@ -4508,7 +4568,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     arraylist_new(&workqueue, 0);
     arraylist_push(&workqueue, m);
     arraylist_push(seen, (void*)m);
-    int result = 0;
+    int result = 0, sets = sig_has_open_set((jl_value_t*)m->sig);
     while (workqueue.len > 0) {
         jl_method_t *current_m = (jl_method_t*)arraylist_pop(&workqueue);
         JL_GC_PROMISE_ROOTED(current_m);
@@ -4536,7 +4596,10 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
             assert(visited->items[idx] != (void*)0);
             if (visited->items[idx] != (void*)1)
                 continue; // part of the same SCC cycle (handled by ambiguity later)
-            if (jl_subtype(ti, m2->sig)) {
+            sets |= sig_has_open_set((jl_value_t*)m2->sig);
+            // (the order is not transitive: with sets it can run in a circle, a type before a set, the set before a union
+            // that holds it, the union before the type. A method is not hidden by one it is itself more specific than)
+            if (match_covered(ti, m2->sig) && (!sets || current_m == m || method_in_interferences(m2, m))) {
                 result = 1;
                 goto cleanup;
             }
@@ -4562,7 +4625,7 @@ static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, 
         if (!method_in_interferences(m, m2))
             continue;
         *has_ambiguity = 1;
-        if (!include_ambiguous && jl_subtype(ti, m2->sig))
+        if (!include_ambiguous && match_covered(ti, m2->sig))
             return 1;
     }
     return 0;
@@ -4894,7 +4957,7 @@ static int could_lower_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
         return 1;
     jl_svec_t *guards = oldentry->guardsigs;
     for (size_t i = 0; i < jl_svec_len(guards); i++)
-        if (jl_subtype(newsig, jl_svecref(guards, i)))
+        if (jl_subtype_declared(newsig, jl_svecref(guards, i))) // (as invalidate_mt_cache asks)
             return 1;
     if (_jl_debug_method_invalidation) {
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, mi);
@@ -6282,6 +6345,7 @@ static int membership_entry_satisfied(jl_value_t *member, jl_value_t *set_instan
     return r;
 }
 
+static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, size_t world);
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
@@ -6375,6 +6439,12 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
         walk_member_new = top_new || satisfied;
     }
     walk_member_new = top_new;
+    // a set that joins a set reverses an order made before: `Union{X, A}` came before the set Z by its closed part A, and Z
+    // comes before it once Z is in X. The insertions recorded the order of then (finding 495): the pairs of methods at the
+    // two sides are updated as at a removal
+    jl_value_t *muw = jl_unwrap_unionall(member);
+    if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
+        membership_removal_unorder(member, sets, entry_min_world - 1);
     jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
     shadow_cur_member = NULL;
     shadow_cur_set = NULL;
@@ -11380,13 +11450,18 @@ static int ml_matches_visitor(jl_typemap_entry_t *ml, struct typemap_intersectio
                 closure->match.max_valid = hi;
         }
     }
+    // in the could-join mode the intersection's answer is that the query could come under the signature; whether the
+    // method covers it is asked in the query's world
+    int covers = closure->match.issubty;
+    if (covers && jl_membership_could_mode() && sig_has_open_set((jl_value_t*)ml->sig))
+        covers = query_covered_in_world(closure->match.type, (jl_value_t*)ml->sig);
     closure->matc = make_method_match((jl_tupletype_t*)closure->match.ti,
         closure->match.env, meth,
-        closure->match.issubty ? FULLY_COVERS : NOT_FULLY_COVERS);
+        covers ? FULLY_COVERS : NOT_FULLY_COVERS);
     size_t len = jl_array_nrows(closure->t);
     // with the drops recorded every entry is visited: a method that meets no other at its insertion may
     // meet one through a membership declared later (compiler §4.8)
-    if (closure->match.issubty && only && closure->drops == NULL && dispatch_fast_stop) {
+    if (covers && only && closure->drops == NULL && dispatch_fast_stop) {
         if (len == 0)
             closure->t = (jl_value_t*)jl_alloc_vec_any(1);
         else if (len > 1)

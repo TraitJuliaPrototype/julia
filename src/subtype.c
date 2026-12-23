@@ -936,7 +936,16 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int param)
         return 1;
     if (!((bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(a, bb->ub, e, bb)))
         return 0;
-    jl_value_t *lb = simple_join(bb->lb, a);
+    // A variable that an invariant position fixed has that one value: what is under it through a membership adds nothing
+    // to it (`Vector{T}` at `Vector{X}` beside a `T` at a member of X: T is X, not `Union{X, S}`; compiler §4.9). A plain
+    // type's join drops what is under it by the declared types; a union with a set keeps its members.
+    jl_value_t *lb;
+    if (jl_has_open_set_in(bb->ub) && obviously_egal(bb->lb, bb->ub))
+        lb = bb->lb;
+    else if (jl_has_open_set_in(bb->ub) && obviously_egal(a, bb->ub))
+        lb = a;
+    else
+        lb = simple_join(bb->lb, a);
     JL_GC_PUSH1(&lb);
     if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, b, e))
         bb->lb = lb;
@@ -1259,9 +1268,16 @@ int jl_membership_could_mode(void) JL_NOTSAFEPOINT
     return ct != NULL && (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
 }
 
+// How often code run by an evaluation at compile time asked for a membership on this thread, but not inference it
+// started: such an evaluation has no edge to what it asked (compiler §4.8). It does not yield.
+static __thread size_t membership_asked = 0;
+JL_DLLEXPORT size_t jl_membership_asked(void) JL_NOTSAFEPOINT { return membership_asked; }
+
 static size_t jl_membership_world(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
+    if (ct && ct->ptls->in_pure_callback)
+        membership_asked++;
     if (ct && (ct->membership_world & ~MEMBERSHIP_COULD_BIT))
         return ct->membership_world & ~MEMBERSHIP_COULD_BIT;
     return ct ? ct->world_age : 0;
@@ -2022,16 +2038,33 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     return (jl_value_t*)r;
 }
 
-// Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9): no
-// membership entry is live in world 1, since each is declared in a later one.
+// Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9) and for what must hold
+// whatever joins or leaves a set (compiler §5.5): no membership entry is live in world 1, since each is declared in a
+// later one. The could-join mode is off for the question: it asks what could join, this what holds without a membership.
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 {
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
         return jl_subtype(a, b);
+    int could = jl_set_membership_could(0);
     size_t last = jl_set_membership_query_world(1);
     int r = jl_subtype(a, b);
     jl_set_membership_query_world(last);
+    if (could)
+        jl_set_membership_could(1);
     return r;
+}
+
+// The equality of two types as values: inside an invariant parameter, in the type cache and where a type is made. By the
+// declared types alone (compiler §4.5, §4.9): a membership absorbs nothing, and the could-join mode, where every two sets
+// are each under the other, is no question about identity. `Tuple{Union{X, Y}}` is not `Tuple{X}`, whoever is in the sets.
+int jl_types_equal_declared(jl_value_t *a, jl_value_t *b)
+{
+    // (memberships only add equalities: the usual question first, so that types without a set pay nothing for a "no")
+    if (!jl_types_equal(a, b))
+        return 0;
+    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
+        return 1;
+    return jl_subtype_declared(a, b) && jl_subtype_declared(b, a);
 }
 
 // forward-looking conservative predicate for the inference lattice and the
@@ -2862,6 +2895,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     jl_varbinding_t *vb = lookup(e, v);
     if (e->intersection && vb != NULL && vb->lb == vb->ub && jl_is_typevar(vb->lb))
         return equal_var((jl_tvar_t *)vb->lb, x, e);
+    // an invariant position met before gave the variable its one value: another one asks for the same declared type
+    int fixed = vb != NULL && vb->existential && !e->intersection && vb->occurs_inv && obviously_egal(vb->lb, vb->ub);
     record_var_occurrence(vb, e, 2);
     if (vb == NULL)
         return e->ignore_free || (
@@ -2872,6 +2907,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
                local_forall_exists_subtype(vb->ub, x, e, 0, 0);
     if (vb->lb == x)
         return var_lt(v, x, e, 0);
+    if (fixed && (jl_has_open_set_in(x) || jl_has_open_set_in(vb->ub)) && !jl_has_free_typevars(x) && !jl_has_free_typevars(vb->ub))
+        return jl_types_equal_declared(vb->ub, x);
     if (!subtype_ccheck(x, vb->ub, e, vb))
         return 0;
     jl_value_t *lb = simple_join(vb->lb, x);
@@ -2879,13 +2916,20 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, v, e))
         vb->lb = lb;
     JL_GC_POP();
-    if (vb->ub == x)
+    int fixes = jl_has_open_set_in(x) && (!e->intersection || !reachable_var(x, v, e));
+    if (vb->ub == x) {
+        if (fixes)
+            vb->lb = x;
         return 1;
+    }
     if (!subtype_ccheck(vb->lb, x, e, vb))
         return 0;
     // skip `simple_meet` here as we have proven `x <: vb->ub`
     if (!e->intersection || !reachable_var(x, v, e))
         vb->ub = x;
+    // the variable is `x`: a lower bound met before, under `x` through a membership, adds nothing to it (as in `var_gt`)
+    if (fixes)
+        vb->lb = x;
     return 1;
 }
 
@@ -3695,7 +3739,7 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
             if (jl_is_concrete_type(t))
                 return 0;
             if (jl_is_type_type(t))
-                return jl_types_equal(x, jl_tparam0(t));
+                return jl_types_equal_declared(x, jl_tparam0(t));   // (`Type`'s parameter is invariant; compiler §4.5)
             jl_value_t *t2 = jl_unwrap_unionall(t);
             if (jl_is_datatype(t2)) {
                 if (((jl_datatype_t*)t2)->name == jl_type_typename) {
