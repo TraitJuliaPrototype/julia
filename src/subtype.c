@@ -7176,12 +7176,7 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
 // (MEMBERSHIP_ORDER_BIT), whatever mode the caller asks in
 static int sets_morespecific(jl_value_t *a, jl_value_t *b, int subtyping)
 {
-    jl_task_t *ct = query_task();
-    size_t last = 0;
-    if (ct != NULL) {
-        last = ct->membership_world;
-        ct->membership_world = (last & ~MEMBERSHIP_COULD_BIT) | MEMBERSHIP_ORDER_BIT;
-    }
+    int could = set_membership_bit(MEMBERSHIP_COULD_BIT, 0), order = set_membership_bit(MEMBERSHIP_ORDER_BIT, 1);
     int r;
     if (!subtyping)
         r = type_morespecific_(a, b, a, b, 0, NULL);
@@ -7189,8 +7184,8 @@ static int sets_morespecific(jl_value_t *a, jl_value_t *b, int subtyping)
         r = jl_subtype(a, b) && jl_subtype_declared(a, b) && !jl_subtype_declared(b, a);
     else
         r = jl_subtype(a, b) || type_morespecific_(a, b, a, b, 0, NULL);
-    if (ct != NULL)
-        ct->membership_world = last;
+    set_membership_bit(MEMBERSHIP_ORDER_BIT, order);
+    set_membership_bit(MEMBERSHIP_COULD_BIT, could);
     return r;
 }
 
