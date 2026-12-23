@@ -797,6 +797,13 @@ typedef union {
 JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner);
 JL_DLLEXPORT void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src);
 void jl_engine_sweep(jl_ptls_t *gc_all_tls_states) JL_NOTSAFEPOINT;
+size_t jl_engine_leases(void) JL_NOTSAFEPOINT;
+void jl_engine_end_leases(size_t given) JL_NOTSAFEPOINT;
+// whether an exception is the one a signal throws (Ctrl-C)
+STATIC_INLINE int jl_is_interrupt(jl_value_t *e) JL_NOTSAFEPOINT
+{
+    return e != NULL && jl_interrupt_exception != NULL && jl_typeof(e) == jl_typeof(jl_interrupt_exception);
+}
 int jl_engine_hasreserved(jl_method_instance_t *m, jl_value_t *owner) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT jl_code_instance_t *jl_type_infer(jl_method_instance_t *li JL_PROPAGATES_ROOT, size_t world, uint8_t source_mode, uint8_t trim_mode);

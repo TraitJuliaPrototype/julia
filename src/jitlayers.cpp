@@ -794,8 +794,7 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
 
 void jl_add_code_in_flight(StringRef name, jl_code_instance_t *codeinst, const DataLayout &DL) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER;
 
-extern "C" JL_DLLEXPORT_CODEGEN
-void jl_emit_codeinst_to_jit_impl(
+static void emit_codeinst_to_jit(
         jl_code_instance_t *codeinst,
         jl_code_info_t *src)
 {
@@ -864,6 +863,19 @@ void jl_emit_codeinst_to_jit_impl(
     emittedmodules[codeinst] = std::move(result_m);
 }
 
+// An interrupt is held while code is emitted and compiled, as jl_typeinf_lock holds it while code is inferred, and is
+// thrown once the C++ frames are gone: thrown at one of their safepoints, it would leave a module out of the tables above
+// or a thread counted in `threads_in_compiler_phase`, for which the others wait.
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_emit_codeinst_to_jit_impl(
+        jl_code_instance_t *codeinst,
+        jl_code_info_t *src)
+{
+    JL_SIGATOMIC_BEGIN();
+    emit_codeinst_to_jit(codeinst, src);
+    JL_SIGATOMIC_END();
+}
+
 
 extern "C" JL_DLLEXPORT_CODEGEN
 int jl_compile_codeinst_impl(jl_code_instance_t *ci)
@@ -872,8 +884,10 @@ int jl_compile_codeinst_impl(jl_code_instance_t *ci)
     if (!jl_is_compiled_codeinst(ci)) {
         ++SpecFPtrCount;
         uint64_t start = jl_typeinf_timing_begin();
+        JL_SIGATOMIC_BEGIN();
         jl_compile_codeinst_now(ci);
         jl_typeinf_timing_end(start, 0);
+        JL_SIGATOMIC_END();
         newly_compiled = 1;
     }
     return newly_compiled;

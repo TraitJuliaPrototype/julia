@@ -2,6 +2,7 @@
 
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallVector.h>
@@ -14,6 +15,7 @@ using namespace llvm;
 struct ReservationInfo {
     int16_t tid = 0;
     jl_code_instance_t *ci = nullptr;
+    size_t n = 0; // the leases given before it (jl_engine_end_leases)
 };
 
 // An inference is reserved per MethodInstance, owner and policy (compiler §2.3): Julia's own owner
@@ -53,6 +55,7 @@ static std::mutex engine_lock; // n.b. this lock is only ever held briefly
 static std::condition_variable engine_wait; // but it may be waiting a while in this state
 // map from MethodInstance to threadid that owns it currently for inference
 static DenseMap<InferKey, ReservationInfo> Reservations;
+static std::atomic<size_t> LeasesGiven{0}; // written under engine_lock
 // vector of which threads are blocked and which lease they need
 static SmallVector<InferKey, 0> Awaiting; // (this could be merged into ptls also)
 
@@ -92,7 +95,7 @@ JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve_policy(jl_method_instance_t *
             while (1) {
                 auto record = Reservations.find(key);
                 if (record == Reservations.end()) {
-                    Reservations[key] = ReservationInfo{tid, ci};
+                    Reservations[key] = ReservationInfo{tid, ci, LeasesGiven++};
                     return false;
                 }
                 // before waiting, need to run deadlock/cycle detection
@@ -153,6 +156,30 @@ void jl_engine_sweep(jl_ptls_t *gc_all_tls_states)
             Reservations.erase(I);
             jl_ptls_t ptls2 = gc_all_tls_states[tid];
             ptls2->engine_nqueued--;
+            any = true;
+        }
+    }
+    if (any)
+        engine_wait.notify_all();
+}
+
+// An inference that a throw has cut short fulfills none of its leases: whoever catches the throw at the inference's entry
+// ends those this thread took since (`given`: jl_engine_leases() at the entry). Else every other thread waits for them,
+// and this one runs no finalizer, until a collection finds their placeholders dead (jl_engine_sweep).
+size_t jl_engine_leases(void)
+{
+    return LeasesGiven.load(std::memory_order_relaxed);
+}
+
+void jl_engine_end_leases(size_t given)
+{
+    jl_task_t *ct = jl_current_task;
+    std::unique_lock lock(engine_lock);
+    bool any = false;
+    for (auto I = Reservations.begin(); I != Reservations.end(); ++I) {
+        if (I->second.tid == jl_atomic_load_relaxed(&ct->tid) && I->second.n >= given) {
+            Reservations.erase(I);
+            ct->ptls->engine_nqueued--;
             any = true;
         }
     }

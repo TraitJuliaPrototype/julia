@@ -520,6 +520,11 @@ JL_DLLEXPORT int jl_member_queue_drain(void);
 // made before is answered, whoever made it: a compile, an ask of the hook, reflection. Each task that is about to run
 // code, outside inference and a check, waits for that, and drains the list itself where no answer is under way
 // (member_wait_queue). A member with a kept answer that is asked again counts nothing: its answer stands.
+// An interrupt is held from the first change of this state (the count raised, a note taken, a check in progress, a task
+// entered in jl_member_check_tasks) until the state is whole again, the hook's call included, and is thrown there:
+// member_queue_drain, member_hook_at_pair. The hold begins before the handler's JL_TRY, so that it lasts through the
+// handler. An interrupt that repeated signals force through it is no answer of the check it cuts short: the member is
+// unanswered again, and the notes stay in the list.
 static _Atomic(int) member_checks_running = 0;
 static _Atomic(int) member_asks = 0;               // the hook's calls under way: the entries of jl_member_check_tasks
 static _Atomic(size_t) member_failed_notes = 0;    // the noted uses failed so far, and the ended code inference took
@@ -624,13 +629,30 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // allocate another bit for the counter.
     int outermost = (ct->reentrant_timing & 0b1110) == 0;
     size_t failed_notes = jl_atomic_load_acquire(&member_failed_notes);
+    // The lock holds an interrupt until its release, which throws it. So what this inference changed for the task (its
+    // depth above all: a task that stays raised drains no queue, and past two levels infers nothing) is restored before
+    // the release, on every way out.
+#define INFERENCE_RESTORE()                     \
+    do {                                        \
+        jl_set_membership_query_world(last_mq); \
+        ct->world_age = last_age;               \
+        ct->reentrant_timing -= 0b10;           \
+        ct->ptls->in_pure_callback = last_pure; \
+    } while (0)
     ct->reentrant_timing += 0b10;
     JL_LOCK(&jl_typeinf_lock);
+    size_t leases = jl_engine_leases();
     JL_TRY {
         ci = (jl_code_instance_t*)jl_apply(fargs, 6);
     }
     JL_CATCH {
+        jl_engine_end_leases(leases);
         jl_value_t *e = jl_current_exception(ct);
+        if (jl_is_interrupt(e)) { // (forced by repeated signals: it stops the call, as one thrown at the release does)
+            INFERENCE_RESTORE();
+            JL_UNLOCK(&jl_typeinf_lock);
+            jl_rethrow();
+        }
         jl_printf((JL_STREAM*)STDERR_FILENO, "Internal error: during type inference of\n");
         jl_static_show_func_sig((JL_STREAM*)STDERR_FILENO, (jl_value_t*)mi->specTypes);
         jl_printf((JL_STREAM*)STDERR_FILENO, "\nEncountered ");
@@ -649,11 +671,9 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
         abort();
 #endif
     }
+    INFERENCE_RESTORE();
+#undef INFERENCE_RESTORE
     JL_UNLOCK(&jl_typeinf_lock);
-    jl_set_membership_query_world(last_mq);
-    ct->world_age = last_age;
-    ct->reentrant_timing -= 0b10;
-    ct->ptls->in_pure_callback = last_pure;
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
 #endif
@@ -750,6 +770,9 @@ JL_DLLEXPORT jl_code_info_t *jl_gdbcodetyped1(jl_method_instance_t *mi, size_t w
     return ci;
 }
 
+// Inference that Julia code asks for (reflection, `return_type`, a member's check). An interrupt is held until it returns,
+// as jl_typeinf_lock holds it for the runtime's own (jl_type_infer_policy): thrown inside, it would leave the leases of
+// the instances under inference, for which every other thread waits, and code half published. A throw ends the leases.
 JL_DLLEXPORT jl_value_t *jl_call_in_typeinf_world(jl_value_t **args, int nargs)
 {
     jl_task_t *ct = jl_current_task;
@@ -762,10 +785,24 @@ JL_DLLEXPORT jl_value_t *jl_call_in_typeinf_world(jl_value_t **args, int nargs)
     size_t last_mq = jl_set_membership_query_world(jl_membership_query_world() ? jl_membership_query_world() : last_age);
     int last_pure = ct->ptls->in_pure_callback;
     ct->ptls->in_pure_callback = 0;
-    jl_value_t *ret = jl_apply(args, nargs);
+    jl_value_t *ret = NULL;
+    JL_GC_PUSH1(&ret);
+    JL_SIGATOMIC_BEGIN();
+    size_t leases = jl_engine_leases();
+    JL_TRY {
+        ret = jl_apply(args, nargs);
+    }
+    JL_CATCH {
+        jl_engine_end_leases(leases);
+        ct->ptls->in_pure_callback = last_pure;
+        JL_SIGATOMIC_END(); // (a pending interrupt is thrown here, in the exception's place; so each handler outside runs once)
+        jl_rethrow();
+    }
     ct->ptls->in_pure_callback = last_pure;
     ct->world_age = last_age;
     jl_set_membership_query_world(last_mq);
+    JL_SIGATOMIC_END();
+    JL_GC_POP();
     return ret;
 }
 
@@ -9192,12 +9229,12 @@ static jl_value_t *member_failure_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPO
 }
 // a check's failure: its state and its exception
 // `asked`: `member_declarations` as the check began. A membership that has come into force since may be the member's: the
-// failure is raised, not kept, and the next use asks again
+// failure is raised, not kept, and the next use asks again. So is an interrupt, which says nothing of the member
 static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc, size_t asked)
 {
     JL_GC_PUSH1(&exc);
     JL_LOCK(&jl_member_state_lock);
-    int keep = asked == jl_atomic_load_relaxed(&member_declarations);
+    int keep = asked == jl_atomic_load_relaxed(&member_declarations) && !jl_is_interrupt(exc);
     member_state_put(T, X, keep ? jl_false : NULL);
     if (exc != NULL && keep)
         member_failure_put(T, X, exc);
@@ -10066,7 +10103,7 @@ void jl_member_states_reopen(jl_value_t *member)
 // member_hook_at_method, jl_member_queue_drain), outside a pure callback's restriction on reflection, in the latest
 // world the caller set: a check inside a generated function's expansion that no lock encloses is asked as anywhere else;
 // its answer is kept per (member type, set), independent of the generator's world. Returns 0 where the hook raised, with
-// its exception in `*exc`; with `rethrow`, it raises again once the restriction is back.
+// its exception in `*exc`; with `rethrow`, or where that is an interrupt, it raises again once the restriction is back.
 static int member_hook_apply_(jl_value_t **args, int rethrow, jl_value_t **exc)
 {
     int last_pure = jl_current_task->ptls->in_pure_callback;
@@ -10077,7 +10114,7 @@ static int member_hook_apply_(jl_value_t **args, int rethrow, jl_value_t **exc)
     }
     JL_CATCH {
         jl_current_task->ptls->in_pure_callback = last_pure;
-        if (rethrow)
+        if (rethrow || jl_is_interrupt(jl_current_exception(jl_current_task)))
             jl_rethrow();
         if (exc != NULL)
             *exc = jl_current_exception(jl_current_task);
@@ -10129,9 +10166,9 @@ static jl_array_t *member_notes_take(volatile int *counted)
 // it is filled (member_ended_at_fill).
 // The drain is counted in member_checks_running from before it takes the notes until it is done with them, so no task
 // finds the queue at rest while a note is in a drain's hands. With `held` the caller has raised the count, for a check
-// of its own whose waiting notes this drain answers. A throw outside the hook (an interrupt) keeps the check it cut short
-// as failed, which dispatch asks again, puts back the notes not answered, and leaves the count; a second interrupt,
-// thrown at a lock's release inside that handler, does not (finding 437).
+// of its own whose waiting notes this drain answers. An interrupt is held meanwhile (member_checks_running). A throw outside
+// the hook keeps the check it cut short as failed, which dispatch asks again (a forced interrupt: as unanswered), puts
+// back the notes, and leaves the count.
 static int member_queue_drain(int held)
 {
     // the hook runs Julia code: not in a finalizer, and not where the task holds a runtime lock (inside inference: a
@@ -10150,6 +10187,7 @@ static int member_queue_drain(int held)
     size_t last_age = ct->world_age;
     jl_value_t **roots; // the list; the hook's call (the hook, the member type, the set); the note's user; the exception
     JL_GC_PUSHARGS(roots, 6);
+    JL_SIGATOMIC_BEGIN();
     JL_TRY {
         int ran = 1;
         while (ran) { // (again where a check ran: the uses that waited for it)
@@ -10219,11 +10257,13 @@ static int member_queue_drain(int held)
         JL_UNLOCK(&jl_member_state_lock);
         if (counted)
             jl_atomic_fetch_add(&member_checks_running, -1);
+        JL_SIGATOMIC_END();
         jl_rethrow();
     }
-    JL_GC_POP();
     if (counted)
         jl_atomic_fetch_add(&member_checks_running, -1);
+    JL_SIGATOMIC_END(); // (a pending interrupt is thrown here)
+    JL_GC_POP();
     return nfail;
 }
 JL_DLLEXPORT int jl_member_queue_drain(void)
@@ -10308,6 +10348,8 @@ static void member_wait_yield(void)
             jl_apply(&y, 1);
         }
         JL_CATCH {
+            if (jl_is_interrupt(jl_current_exception(ct))) // (the task that waits has changed nothing)
+                jl_rethrow();
             jl_cpu_pause();
         }
         JL_GC_POP();
@@ -10467,6 +10509,7 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
     jl_value_t *volatile st = jl_nothing;
     volatile int counted = 0;
     volatile size_t asked = 0;
+    JL_SIGATOMIC_BEGIN(); // (member_checks_running)
     JL_TRY {
         JL_LOCK(&jl_member_state_lock);
         asked = jl_atomic_load_relaxed(&member_declarations);
@@ -10492,7 +10535,8 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
     JL_CATCH {
         if (st == NULL || st == jl_false)
             jl_atomic_fetch_add_relaxed(&mc_failed, 1);
-        if (st != jl_nothing)
+        int interrupted = jl_is_interrupt(jl_current_exception(ct)); // (a forced one: no answer; a kept one stands)
+        if (st != jl_nothing && !(interrupted && st != NULL))
             member_state_fail(roots[2], roots[3], jl_current_exception(ct), asked);
         if (st != jl_false) { // (a member that has failed has no entry: the cache invariant, member_cache_allowed)
             member_hook_uncache(tt);
@@ -10500,12 +10544,17 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
         }
         member_check_leave(roots[2], roots[3]);
         ct->world_age = last_age;
-        member_queue_drain(counted); // (once the failure is in place; it leaves the count)
+        if (!interrupted)
+            member_queue_drain(counted); // (once the failure is in place; it leaves the count)
+        else if (counted)
+            jl_atomic_fetch_add(&member_checks_running, -1); // (the notes stay in the list: the next task to run code asks)
+        JL_SIGATOMIC_END();
         jl_rethrow();
     }
     ct->world_age = last_age;
     if (st == NULL || st == jl_false)
         member_queue_drain(counted);
+    JL_SIGATOMIC_END(); // (a pending interrupt is thrown here)
 }
 
 // the member hook for the call `tt` at `method`, the method dispatch selected or the one `invoke` names
