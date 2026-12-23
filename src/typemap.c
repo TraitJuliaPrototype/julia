@@ -948,7 +948,7 @@ static jl_typemap_entry_t *jl_typemap_entry_lookup_by_type(
                 }
             }
         }
-        if (jl_types_equal(types, (jl_value_t*)ml->sig))
+        if (jl_types_equal_declared(types, (jl_value_t*)ml->sig))
             return ml;
     }
     return NULL;

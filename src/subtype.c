@@ -1233,7 +1233,10 @@ STATIC_INLINE jl_task_t *query_task(void) JL_NOTSAFEPOINT
 // The next bit: the types of a type's fields are being made (`inst_ftypes`, compiler §4.8). It is here so that a handler
 // restores it, also after a stack overflow at any place, and a task starts without it.
 #define MEMBERSHIP_FIELDS_BIT (MEMBERSHIP_COULD_BIT >> 1)
-#define MEMBERSHIP_BITS (MEMBERSHIP_COULD_BIT | MEMBERSHIP_FIELDS_BIT)
+// The third: the order of two signatures is being asked (compiler §5.2). It reads the declared supertypes and the
+// supertraits, a set's own entries; a type's membership in a set changes no order, so none outlives a membership.
+#define MEMBERSHIP_ORDER_BIT (MEMBERSHIP_COULD_BIT >> 2)
+#define MEMBERSHIP_BITS (MEMBERSHIP_COULD_BIT | MEMBERSHIP_FIELDS_BIT | MEMBERSHIP_ORDER_BIT)
 
 JL_DLLEXPORT size_t jl_set_membership_query_world(size_t world) JL_NOTSAFEPOINT
 {
@@ -1286,6 +1289,12 @@ int jl_membership_could_mode(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
     return ct != NULL && (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
+}
+
+static int membership_order_mode(void) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct = query_task();
+    return ct != NULL && (ct->membership_world & MEMBERSHIP_ORDER_BIT) != 0;
 }
 
 // How often code run by an evaluation at compile time asked for a membership on this thread, but not inference it
@@ -1474,6 +1483,13 @@ static int subtype_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, in
     // in the could-join mode x is under every set it could join (compiler §4.7)
     if (jl_membership_could_mode())
         return jl_could_join((jl_value_t*)x, y);
+    if (membership_order_mode()) {
+        // the order of two signatures reads the sets' own entries alone (compiler §5.2)
+        while (x != jl_any_type && !x->name->open_set)
+            x = x->super;
+        if (x == jl_any_type)
+            return 0;
+    }
     size_t world = jl_membership_world();
     jl_value_t *yu = jl_unwrap_unionall(y);
     jl_typename_t *yname = jl_is_datatype(yu) ? ((jl_datatype_t*)yu)->name : NULL;
@@ -6871,38 +6887,52 @@ int tuple_cmp_typeofbottom(jl_datatype_t *a, jl_datatype_t *b)
     newenv.val = (jl_value_t*)(intptr_t)count_occurs(ub->body, ub->var); \
     return type_morespecific_(a, ub->body, a0, b0, invariant, &newenv)
 
-// a component at least as specific as t: the same type, or more specific
-static int all_component_covers(jl_value_t *c, jl_value_t *t, jl_value_t *a0, jl_value_t *b0, jl_typeenv_t *env)
+// whether an argument's type is a set, or has one among the parts of its union or intersection
+static int has_set_part(jl_value_t *t) JL_NOTSAFEPOINT
 {
-    return c == t || eq_msp(c, t, a0, b0, env) || type_morespecific_(c, t, a0, b0, 0, env);
+    while (jl_is_unionall(t) || jl_is_typevar(t))
+        t = jl_is_unionall(t) ? ((jl_unionall_t*)t)->body : ((jl_tvar_t*)t)->ub;
+    if (jl_is_uniontype(t))
+        return has_set_part(((jl_uniontype_t*)t)->a) || has_set_part(((jl_uniontype_t*)t)->b);
+    return jl_is_datatype(t) && (((jl_datatype_t*)t)->name->open_set || jl_is_all_type(t));
 }
 
-// a at least as specific as b where either is an intersection (compiler §5.2): an
-// intersection is as specific as b when one of its components is; a type is as specific as
-// an intersection when it is as specific as each component. So an intersection is more
-// specific than each component, and one with a closed component ranks as closed against an
-// open set, by the rule for closed and open types at each component.
-static int all_covers(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, jl_typeenv_t *env)
+// a at least as specific as b, at an argument where a set occurs (compiler §5.2): a union is as specific as its least
+// specific part, an intersection as its most specific one, and a closed type is more specific than a set. The relation is
+// transitive, so the order made of it is.
+static int parts_cover(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, jl_typeenv_t *env)
 {
-    if (jl_is_all_type(b)) {
+    if (a == b)
+        return 1;
+    if (jl_is_typevar(a))
+        return parts_cover(((jl_tvar_t*)a)->ub, b, a0, b0, env);
+    if (jl_is_typevar(b))
+        return parts_cover(a, ((jl_tvar_t*)b)->ub, a0, b0, env);
+    if (jl_is_unionall(a) || jl_is_unionall(b)) {
+        jl_unionall_t *u = (jl_unionall_t*)(jl_is_unionall(a) ? a : b);
+        jl_typeenv_t newenv = { u->var, (jl_value_t*)(intptr_t)count_occurs(u->body, u->var), env };
+        return jl_is_unionall(a) ? parts_cover(u->body, b, a0, b0, &newenv) : parts_cover(a, u->body, a0, b0, &newenv);
+    }
+    if (jl_is_uniontype(a))
+        return parts_cover(((jl_uniontype_t*)a)->a, b, a0, b0, env) && parts_cover(((jl_uniontype_t*)a)->b, b, a0, b0, env);
+    if (jl_is_all_type(b) && jl_is_datatype(jl_tparam0(b))) {
         jl_value_t *tb = jl_tparam0(b);
-        if (!jl_is_datatype(tb))
-            return 0;
-        for (size_t j = 0; j < jl_nparams(tb); j++)
-            if (!all_covers(a, jl_tparam(tb, j), a0, b0, env))
+        for (size_t i = 0; i < jl_nparams(tb); i++)
+            if (!parts_cover(a, jl_tparam(tb, i), a0, b0, env))
                 return 0;
         return 1;
     }
-    if (jl_is_all_type(a)) {
+    if (jl_is_uniontype(b) &&
+            (parts_cover(a, ((jl_uniontype_t*)b)->a, a0, b0, env) || parts_cover(a, ((jl_uniontype_t*)b)->b, a0, b0, env)))
+        return 1;
+    if (jl_is_all_type(a) && jl_is_datatype(jl_tparam0(a))) {
         jl_value_t *ta = jl_tparam0(a);
-        if (!jl_is_datatype(ta))
-            return 0;
         for (size_t i = 0; i < jl_nparams(ta); i++)
-            if (all_component_covers(jl_tparam(ta, i), b, a0, b0, env))
+            if (parts_cover(jl_tparam(ta, i), b, a0, b0, env))
                 return 1;
         return 0;
     }
-    return all_component_covers(a, b, a0, b0, env);
+    return !jl_is_uniontype(b) && (sub_msp(a, b, b0, env) || type_morespecific_(a, b, a0, b0, 0, env));
 }
 
 static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_value_t *b0, int invariant, jl_typeenv_t *env)
@@ -6937,6 +6967,19 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
     if (!invariant) {
         if ((jl_datatype_t*)a == jl_any_type) return 0;
         if ((jl_datatype_t*)b == jl_any_type && !jl_is_typevar(a)) return 1;
+    }
+
+    if (!invariant && (jl_is_uniontype(a) || jl_is_uniontype(b) || jl_is_all_type(a) || jl_is_all_type(b)) &&
+            (has_set_part(a) || has_set_part(b))) {
+        if (jl_is_unionall(a)) {
+            HANDLE_UNIONALL_A;
+        }
+        if (jl_is_unionall(b)) {
+            HANDLE_UNIONALL_B;
+        }
+        // of two types that rank the same, the narrower one is more specific: a set before a union that holds it
+        return parts_cover(a, b, a0, b0, env) &&
+               (!parts_cover(b, a, b0, a0, env) || (sub_msp(a, b, b0, env) && !sub_msp(b, a, a0, env)));
     }
 
     if (jl_is_uniontype(a)) {
@@ -6987,10 +7030,6 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
             return !type_morespecific_(b, a, b0, a0, invariant, env);
         return 0;
     }
-
-    if (!invariant && (jl_is_all_type(a) || jl_is_all_type(b)) &&
-        (jl_is_datatype(a) || jl_is_typevar(a)) && (jl_is_datatype(b) || jl_is_typevar(b)))
-        return all_covers(a, b, a0, b0, env) && !all_covers(b, a, b0, a0, env);
 
     if (jl_is_datatype(a) && jl_is_datatype(b)) {
         jl_datatype_t *tta = (jl_datatype_t*)a, *ttb = (jl_datatype_t*)b;
@@ -7133,17 +7172,38 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
     return 0;
 }
 
+// the order of two signatures in which a set occurs (compiler §5.2), in the query's world and by its supertraits alone
+// (MEMBERSHIP_ORDER_BIT), whatever mode the caller asks in
+static int sets_morespecific(jl_value_t *a, jl_value_t *b, int subtyping)
+{
+    jl_task_t *ct = query_task();
+    size_t last = 0;
+    if (ct != NULL) {
+        last = ct->membership_world;
+        ct->membership_world = (last & ~MEMBERSHIP_COULD_BIT) | MEMBERSHIP_ORDER_BIT;
+    }
+    int r;
+    if (!subtyping)
+        r = type_morespecific_(a, b, a, b, 0, NULL);
+    else if (jl_subtype(b, a)) // two signatures equal through a supertrait: the one narrower as declared
+        r = jl_subtype(a, b) && jl_subtype_declared(a, b) && !jl_subtype_declared(b, a);
+    else
+        r = jl_subtype(a, b) || type_morespecific_(a, b, a, b, 0, NULL);
+    if (ct != NULL)
+        ct->membership_world = last;
+    return r;
+}
+
 JL_DLLEXPORT int jl_type_morespecific(jl_value_t *a, jl_value_t *b)
 {
-    // a closed-vs-open pair is chain-disjoint, so this short-circuit would reject
-    // the pair before type_morespecific_ could order it (compiler §5.2). Skip it
-    // when either side mentions an open set (a memoized bit); with no open set
-    // anywhere the two bit reads are false and behavior is unchanged. The full
-    // walk still answers 0 for genuinely unordered pairs.
-    if (!(jl_has_open_set_in(a) || jl_has_open_set_in(b)) && obviously_disjoint(a, b, 1))
+    int sets = jl_has_open_set_in(a) || jl_has_open_set_in(b);
+    // (a closed type and a set are disjoint by their chains and ordered all the same)
+    if (!sets && obviously_disjoint(a, b, 1))
         return 0;
     if (jl_has_free_typevars(a) || jl_has_free_typevars(b))
         return 0;
+    if (sets)
+        return sets_morespecific(a, b, 1);
     if (jl_subtype(b, a))
         return 0;
     if (jl_subtype(a, b))
@@ -7153,6 +7213,8 @@ JL_DLLEXPORT int jl_type_morespecific(jl_value_t *a, jl_value_t *b)
 
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b)
 {
+    if (jl_has_open_set_in(a) || jl_has_open_set_in(b))
+        return sets_morespecific(a, b, 0);
     return type_morespecific_(a, b, a, b, 0, NULL);
 }
 
@@ -7162,8 +7224,12 @@ JL_DLLEXPORT int jl_method_morespecific(jl_method_t *ma, jl_method_t *mb)
 {
     jl_value_t *a = (jl_value_t*)ma->sig;
     jl_value_t *b = (jl_value_t*)mb->sig;
-    // the same open-set skip as jl_type_morespecific above
-    if (!(jl_has_open_set_in(a) || jl_has_open_set_in(b)) && obviously_disjoint(a, b, 1))
+    if (jl_has_open_set_in(a) || jl_has_open_set_in(b)) {
+        if (jl_types_equal_declared(a, b))
+            return jl_atomic_load_relaxed(&ma->primary_world) > jl_atomic_load_relaxed(&mb->primary_world);
+        return jl_type_morespecific(a, b);
+    }
+    if (obviously_disjoint(a, b, 1))
         return 0;
     if (jl_has_free_typevars(a) || jl_has_free_typevars(b))
         return 0;

@@ -2550,8 +2550,10 @@ static int get_intersect_visitor(jl_typemap_entry_t *oldentry, struct typemap_in
     //assert(jl_atomic_load_relaxed(&oldentry->max_world) != jl_atomic_load_relaxed(&closure->newentry->min_world) && "method cannot be added at the same time as method deleted");
     assert((jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0));
     // don't need to consider other similar methods if this oldentry will always fully intersect with them and dominates all of them
+    // (the same method by the declared types: two signatures equal through a membership are two methods, compiler §5.2)
     if (!closure->replay && closure->match.issubty // e.g. jl_subtype(closure->newentry.sig, oldentry->sig)
-        && jl_subtype(oldmethod->sig, (jl_value_t*)closure->newentry->sig)) { // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
+        && jl_subtype_declared(oldmethod->sig, (jl_value_t*)closure->newentry->sig) // e.g. jl_type_equal(closure->newentry->sig, oldentry->sig)
+        && jl_subtype_declared((jl_value_t*)closure->newentry->sig, oldmethod->sig)) {
         if (closure->replaced == NULL || jl_atomic_load_relaxed(&closure->replaced->min_world) < jl_atomic_load_relaxed(&oldentry->min_world))
             closure->replaced = oldentry; // must pick the newest insertion (both are still valid)
     }
@@ -4508,19 +4510,11 @@ STATIC_INLINE int sig_has_open_set(jl_value_t *sig) JL_NOTSAFEPOINT
 // What could join decides which methods meet (compiler §5.5). Whether one method hides another is another question: a
 // lookup in the could-join mode leaves a method out only where a method it keeps is taken in its place whatever joins.
 // So the lookup's readers ask, in either mode:
-// - the order of two methods, and whether a method covers the query, in the query's world, by the memberships in force:
-//   a set taken out of a set, and the end of the membership the call itself rests on, lower the entry (§5.5);
+// - whether a method covers the query in the query's world, by the memberships in force: the end of the membership the
+//   call itself rests on lowers the entry (§5.5). (The order of two methods is never asked of what could join:
+//   `jl_method_morespecific` sees to it.)
 // - whether one match covers another, by the declared types alone in the could-join mode: a membership that makes the
 //   cover hold can end, and nothing at the entry would say so.
-static int method_morespecific_in_world(jl_method_t *m1, jl_method_t *m2)
-{
-    int could = jl_set_membership_could(0);
-    int r = jl_method_morespecific(m1, m2);
-    if (could)
-        jl_set_membership_could(1);
-    return r;
-}
-
 // whether the query `type` is under the method's signature in the query's world, in either mode
 static int query_covered_in_world(jl_value_t *type, jl_value_t *sig)
 {
@@ -4548,7 +4542,7 @@ static int match_covered(jl_value_t *ti, jl_value_t *sig)
 static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
 {
     if (sig_has_open_set((jl_value_t*)m1->sig) || sig_has_open_set((jl_value_t*)m2->sig))
-        return !method_morespecific_in_world(m1, m2);
+        return !jl_method_morespecific(m1, m2);
     return has_key(jl_atomic_load_relaxed(&m1->interferences), (jl_value_t*)m2);
 }
 
@@ -4557,7 +4551,7 @@ static int method_in_interferences(jl_method_t *m2, jl_method_t *m1)
 STATIC_INLINE int listed_interference_holds(jl_method_t *m2, jl_method_t *m1)
 {
     if (sig_has_open_set((jl_value_t*)m1->sig) || sig_has_open_set((jl_value_t*)m2->sig))
-        return !method_morespecific_in_world(m1, m2);
+        return !jl_method_morespecific(m1, m2);
     return 1;
 }
 
@@ -4580,7 +4574,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
     arraylist_new(&workqueue, 0);
     arraylist_push(&workqueue, m);
     arraylist_push(seen, (void*)m);
-    int result = 0, sets = sig_has_open_set((jl_value_t*)m->sig);
+    int result = 0;
     while (workqueue.len > 0) {
         jl_method_t *current_m = (jl_method_t*)arraylist_pop(&workqueue);
         JL_GC_PROMISE_ROOTED(current_m);
@@ -4608,10 +4602,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
             assert(visited->items[idx] != (void*)0);
             if (visited->items[idx] != (void*)1)
                 continue; // part of the same SCC cycle (handled by ambiguity later)
-            sets |= sig_has_open_set((jl_value_t*)m2->sig);
-            // (the order is not transitive: with sets it can run in a circle, a type before a set, the set before a union
-            // that holds it, the union before the type. A method is not hidden by one it is itself more specific than)
-            if (match_covered(ti, m2->sig) && (!sets || current_m == m || method_in_interferences(m2, m))) {
+            if (match_covered(ti, m2->sig)) {
                 result = 1;
                 goto cleanup;
             }
@@ -6451,8 +6442,8 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
         walk_member_new = top_new || satisfied;
     }
     walk_member_new = top_new;
-    // a set that joins a set reverses an order made before: `Union{X, A}` came before the set Z by its closed part A, and Z
-    // comes before it once Z is in X. The insertions recorded the order of then (finding 495): the pairs of methods at the
+    // a set that joins a set orders methods that were not, and can reverse an order made before: `Union{X, A}` came before
+    // `Union{Z, X}`, whose part Z was under neither of its parts, and comes after it once Z is in X. The insertions recorded the order of then (finding 495): the pairs of methods at the
     // two sides are updated as at a removal
     jl_value_t *muw = jl_unwrap_unionall(member);
     if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
