@@ -313,7 +313,10 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     // This releases the finalizers lock.
     int8_t was_in_finalizer = ct->ptls->in_finalizer;
     ct->ptls->in_finalizer = !finalizers_thread;
+    jl_type_state_t types = {NULL, 0};
+    jl_swap_type_state(&types);
     jl_gc_run_finalizers_in_list(ct, &copied_list);
+    jl_swap_type_state(&types);
     ct->ptls->in_finalizer = was_in_finalizer;
     arraylist_free(&copied_list);
 

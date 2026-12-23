@@ -2587,6 +2587,7 @@ JL_CALLABLE(jl_f__typebody)
         }
     }
     jl_add_declared_bounds(dt);
+    jl_ask_declared_fields(dt);
     if (jl_is_structtype(dt))
         jl_compute_field_offsets(dt);
 have_type:
