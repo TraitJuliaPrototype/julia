@@ -10424,21 +10424,21 @@ static int member_check_innermost(jl_task_t *ct, jl_value_t **T, jl_value_t **X)
 
 // a check in progress may itself wait (a sleep, I/O on its task): the waiting thread runs other tasks where it may,
 // holding no runtime lock and outside a finalizer, so that the check's task resumes even when every thread waits. Every
-// other turn takes a task from the threads' shared queue (Base._yield_shared): `yield` in a task that stays on its thread
+// other turn takes a task from the threads' shared queue (Base._yield_waiting): `yield` in a task that stays on its thread
 // takes that thread's own tasks first, itself among them, and would never reach a check's task that is queued there.
 static void member_wait_yield(int shared)
 {
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *y = jl_get_global_value(jl_base_module, jl_symbol(shared ? "_yield_shared" : "yield"), ct->world_age);
-    if (y != NULL) {
-        // An interrupt inside `yield` can leave the task half queued: every later `yield` of it then throws. So it is held, and
-        // thrown here, where the task has changed nothing; so is what `yield` throws itself, which a loop would repeat for ever.
-        JL_GC_PUSH1(&y);
+    jl_value_t *y[2] = { jl_get_global_value(jl_base_module, jl_symbol("_yield_waiting"), ct->world_age), shared ? jl_true : jl_false };
+    if (y[0] != NULL) {
+        // An interrupt inside the turn could leave the task half queued. So it is held, and thrown here, where the task has
+        // changed nothing; so is what the turn throws itself, which a loop would repeat for ever.
+        JL_GC_PUSH1(&y[0]);
         JL_SIGATOMIC_BEGIN();
         JL_TRY {
-            jl_apply(&y, 1);
+            jl_apply(y, 2);
         }
         JL_CATCH {
             JL_SIGATOMIC_END();

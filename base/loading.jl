@@ -4549,4 +4549,4 @@ precompile(create_expr_cache, (PkgId, String, String, Nothing, typeof(_concrete_
 # call that passed one on to code compiled for the function's own type (compiler §7.4): in the system image, so that
 # no session compiles it
 precompile(Core._callable_result, (Any, Any)) || @assert false
-precompile(_yield_shared, ()) || @assert false  # a waiting task runs it from the runtime, and could not compile it there
+precompile(_yield_waiting, (Bool,)) || @assert false  # a waiting task runs it from the runtime, and could not compile it there
