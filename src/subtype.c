@@ -2892,13 +2892,20 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, v, e))
         vb->lb = lb;
     JL_GC_POP();
-    if (vb->ub == x)
+    int fixes = jl_has_open_set_in(x) && (!e->intersection || !reachable_var(x, v, e));
+    if (vb->ub == x) {
+        if (fixes)
+            vb->lb = x;
         return 1;
+    }
     if (!subtype_ccheck(vb->lb, x, e, vb))
         return 0;
     // skip `simple_meet` here as we have proven `x <: vb->ub`
     if (!e->intersection || !reachable_var(x, v, e))
         vb->ub = x;
+    // the variable is `x`: a lower bound met before, under `x` through a membership, adds nothing to it (as in `var_gt`)
+    if (fixes)
+        vb->lb = x;
     return 1;
 }
 
