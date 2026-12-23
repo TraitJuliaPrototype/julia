@@ -4513,8 +4513,8 @@ STATIC_INLINE int sig_has_open_set(jl_value_t *sig) JL_NOTSAFEPOINT
 // - whether a method covers the query in the query's world, by the memberships in force: the end of the membership the
 //   call itself rests on lowers the entry (§5.5). (The order of two methods is never asked of what could join:
 //   `jl_method_morespecific` sees to it.)
-// - whether one match covers another, by the declared types alone in the could-join mode: a membership that makes the
-//   cover hold can end, and nothing at the entry would say so.
+// - whether one match covers another, by the declared types alone: a membership that makes the cover hold can end, and
+//   nothing at the entry, or in the code compiled for the matches, would say so.
 // whether the query `type` is under the method's signature in the query's world, in either mode
 static int query_covered_in_world(jl_value_t *type, jl_value_t *sig)
 {
@@ -4523,12 +4523,6 @@ static int query_covered_in_world(jl_value_t *type, jl_value_t *sig)
     if (could)
         jl_set_membership_could(1);
     return r;
-}
-
-// whether a match at the call types `ti` is hidden where a method at `sig` is taken
-static int match_covered(jl_value_t *ti, jl_value_t *sig)
-{
-    return jl_membership_could_mode() ? jl_subtype_declared(ti, sig) : jl_subtype(ti, sig);
 }
 
 // Check if m2 is in m1's interferences set, which means !morespecific(m1, m2).
@@ -4602,7 +4596,7 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
             assert(visited->items[idx] != (void*)0);
             if (visited->items[idx] != (void*)1)
                 continue; // part of the same SCC cycle (handled by ambiguity later)
-            if (match_covered(ti, m2->sig)) {
+            if (jl_subtype_declared(ti, m2->sig)) {
                 result = 1;
                 goto cleanup;
             }
@@ -4628,7 +4622,7 @@ static int check_fully_ambiguous(jl_method_t *m, jl_value_t *ti, jl_array_t *t, 
         if (!method_in_interferences(m, m2))
             continue;
         *has_ambiguity = 1;
-        if (!include_ambiguous && match_covered(ti, m2->sig))
+        if (!include_ambiguous && jl_subtype_declared(ti, m2->sig))
             return 1;
     }
     return 0;
