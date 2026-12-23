@@ -108,7 +108,7 @@ function is_argtype_match(𝕃::AbstractLattice,
     end
 end
 
-function va_process_argtypes(𝕃::AbstractLattice, given_argtypes::Vector{Any}, nargs::UInt, isva::Bool)
+function va_process_argtypes(𝕃::AbstractLattice, given_argtypes::Vector{Any}, nargs::UInt, isva::Bool, sv=nothing)
     nargs = Int(nargs)
     if isva || (!isempty(given_argtypes) && isvarargtype(given_argtypes[end]))
         isva_given_argtypes = Vector{Any}(undef, nargs)
@@ -135,7 +135,7 @@ function va_process_argtypes(𝕃::AbstractLattice, given_argtypes::Vector{Any},
                     end
                 end
             end
-            isva_given_argtypes[nargs] = tuple_tfunc(𝕃, given_argtypes[last:end])
+            isva_given_argtypes[nargs] = tuple_tfunc(𝕃, given_argtypes[last:end], sv)
         end
         return isva_given_argtypes
     end

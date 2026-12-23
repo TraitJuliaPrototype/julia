@@ -229,11 +229,12 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
         end
     end
     rt = nothing
+    closed = closed_program(interp)
     if entries !== nothing
         for e in entries
             r = operation_entry_result(e::SimpleVector, atype)
             r === nothing && continue
-            rt = rt === nothing ? r : typeintersect(rt, r)
+            rt = declared_meet(rt, r, sv, closed)
         end
         return rt
     end
@@ -244,15 +245,15 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
         m.primary_world <= world || continue
         atype <: m.sig || continue
         r = declared_result_at(m.sig, m.declared_result, atype)
-        rt = rt === nothing ? r : typeintersect(rt, r)
+        rt = declared_meet(rt, r, sv, closed)
     end
     # (a closed type's contract promises plain code no result, traits §3.4: its members are no check's. Where
     # declarations are read, fully typed code and the package check, and in a closed build, which forgets the
     # branches' results at the operation's result, the function's own declaration at the call's types bounds it,
     # compiler §7.5; asked with no frame, as the library asks whether an operation applies, plain code's answer)
     if rt !== nothing && (closed_build(interp) || (sv !== nothing && frame_in_fully_typed_mode(sv)))
-        d = declared_function_result(ft, atype)
-        d === nothing || (rt = typeintersect(rt, d))
+        d = declared_function_result(ft, atype, sv, closed)
+        d === nothing || (rt = declared_meet(rt, d, sv, closed))
     end
     return rt
 end
@@ -334,10 +335,15 @@ function declared_typename(@nospecialize(ft))
     return ft.name
 end
 
+# The meet of the declared results of two entries a call falls under, `rt` the one so far or `nothing`. Its value is in both, and
+# what is in no set of the other in this world is recorded, or stays (compiler §4.8).
+declared_meet(@nospecialize(rt), @nospecialize(r), sv::Union{Nothing,AbsIntState}, closed::Bool) =
+    rt === nothing ? r : relied_meet(JLTypeLattice(), rt, r, sv, closed)
+
 # The declared result of the function of type `ft` at the call's types `atype` (traits §6.5, §10.4): the intersection
 # of the declared results of the entries the call falls under, read from the function type's TypeName; `nothing`
 # where it has none or none applies. (An operation of a contract is called without keywords.)
-function declared_function_result(@nospecialize(ft), @nospecialize(atype))
+function declared_function_result(@nospecialize(ft), @nospecialize(atype), sv::Union{Nothing,AbsIntState} = nothing, closed::Bool = false)
     tn = declared_typename(ft)
     tn === nothing && return nothing
     isdefined(tn, :declared) || return nothing
@@ -347,7 +353,7 @@ function declared_function_result(@nospecialize(ft), @nospecialize(atype))
         sig = e[1]
         atype <: sig || continue
         r = declared_result_at(sig, e[2], atype)
-        rt = rt === nothing ? r : typeintersect(rt, r)
+        rt = declared_meet(rt, r, sv, closed)
     end
     return rt
 end
@@ -408,7 +414,7 @@ function declared_call_result(interp::AbstractInterpreter, @nospecialize(atype),
         patype <: sig || continue
         declared_keywords_within(nt, e[3], sig) || continue
         r = declared_result_at(sig, e[2], patype)
-        rt = rt === nothing ? r : typeintersect(rt, r)
+        rt = declared_meet(rt, r, sv, closed_program(interp))
     end
     (modular && rt !== nothing) || return rt
     # (a declaration settles a call's target and type, not what inference knows beyond them: a call with an argument
@@ -2482,7 +2488,7 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
     alias = nothing
     thentype = elsetype = Any
     condval = maybe_extract_const_bool(rt)
-    ⊑, ⋤, ⊓ = partialorder(𝕃ᵢ), strictneqpartialorder(𝕃ᵢ), meet(𝕃ᵢ)
+    ⊑, ⋤, closed = partialorder(𝕃ᵢ), strictneqpartialorder(𝕃ᵢ), closed_program(sv.interp)
     for i in 1:length(fargs)
         # find the first argument which supports refinement,
         # and intersect all equivalent arguments with it
@@ -2521,14 +2527,14 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
             elseif new_thentype ⊑ thentype
                 thentype = new_thentype
             else
-                thentype = thentype ⊓ widenconst(new_thentype)
+                thentype = relied_meet(𝕃ᵢ, thentype, widenconst(new_thentype), sv, closed)
             end
             if condval === true
                 elsetype = Bottom
             elseif new_elsetype ⊑ elsetype
                 elsetype = new_elsetype
             else
-                elsetype = elsetype ⊓ widenconst(new_elsetype)
+                elsetype = relied_meet(𝕃ᵢ, elsetype, widenconst(new_elsetype), sv, closed)
             end
             if (slot > 0 || condval !== false) && thentype ⋤ old
                 slot = id
@@ -3035,7 +3041,7 @@ function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @n
     if a isa DataType && s isa DataType && isknownlength(a) && isknownlength(s) && length(a.parameters) == length(s.parameters)
         for i = 1:length(a.parameters)
             ai, si = rewrap_unionall(a.parameters[i], argtype), rewrap_unionall(s.parameters[i], sig)
-            if !isvarargtype(ai) && !isvarargtype(si) && !hasintersect(ai, si) && !negative_fold_blocked(ai, si, sv)
+            if !isvarargtype(ai) && !isvarargtype(si) && !hasintersect(ai, si, sv)
                 relied = true
                 break
             end
@@ -3526,9 +3532,9 @@ function matching_cache_argtypes(𝕃::AbstractLattice, mi::MethodInstance,
             if slotid !== nothing
                 # using union-split signature, we may be able to narrow down `Conditional`
                 sigt = widenconst(slotid > nargs ? argtypes[slotid] : cache_argtypes[slotid])
-                ⊓ = meet(𝕃)
-                thentype = cnd.thentype ⊓ sigt
-                elsetype = cnd.elsetype ⊓ sigt
+                closed = closed_program(sv.interp)
+                thentype = relied_meet(𝕃, cnd.thentype, sigt, sv, closed)
+                elsetype = relied_meet(𝕃, cnd.elsetype, sigt, sv, closed)
                 if thentype === Bottom && elsetype === Bottom
                     # we accidentally proved this method match is impossible
                     # TODO bail out here immediately rather than just propagating Bottom ?
@@ -3846,8 +3852,8 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
     state.may_have_terminated = Nothing <: state.stateordonet_widened
     while state.valtype !== Any
         nounion = typeintersect(state.stateordonet_widened, Tuple{Any,Any})
-        if nounion !== Union{} && !isa(nounion, DataType)
-            # nounion is of a type we cannot handle
+        if (nounion !== Union{} && !isa(nounion, DataType)) || !meet_relied(state.stateordonet_widened, Tuple{Any,Any}, nothing)
+            # nounion is of a type we cannot handle, or a set's tuples, which the meet does not name (compiler §4.8)
             state.valtype = Any
             break
         end
@@ -4187,7 +4193,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
     @nospecialize f
     la = length(argtypes)
     𝕃ᵢ = typeinf_lattice(interp)
-    ⊑, ⊏, ⊔, ⊓ = partialorder(𝕃ᵢ), strictpartialorder(𝕃ᵢ), join(𝕃ᵢ), meet(𝕃ᵢ)
+    ⊑, ⊏, ⊔ = partialorder(𝕃ᵢ), strictpartialorder(𝕃ᵢ), join(𝕃ᵢ)
     if has_conditional(𝕃ᵢ, sv) && f === Core.ifelse && fargs isa Vector{Any} && la == 4
         cnd = argtypes[2]
         if isa(cnd, Conditional)
@@ -4202,10 +4208,10 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 a = ssa_def_slot(fargs[3], sv)
                 b = ssa_def_slot(fargs[4], sv)
                 if isa(a, SlotNumber) && cnd.slot == slot_id(a)
-                    tx = (cnd.thentype ⊑ tx ? cnd.thentype : tx ⊓ widenconst(cnd.thentype))
+                    tx = (cnd.thentype ⊑ tx ? cnd.thentype : relied_meet(𝕃ᵢ, tx, widenconst(cnd.thentype), sv, closed_program(interp)))
                 end
                 if isa(b, SlotNumber) && cnd.slot == slot_id(b)
-                    ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : ty ⊓ widenconst(cnd.elsetype))
+                    ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : relied_meet(𝕃ᵢ, ty, widenconst(cnd.elsetype), sv, closed_program(interp)))
                 end
                 return tx ⊔ ty
             end
@@ -4462,7 +4468,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             specsig = get_ci_abi(method_or_ci)
             defdef = get_ci_mi(method_or_ci).def
             exct = method_or_ci.exctype
-            if !may_intersect(argtype, specsig)
+            if !hasintersect(argtype, specsig)
                 return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
             elseif !(argtype <: specsig) || ((!isa(method_or_ci.def, ABIOverride) && isa(defdef, Method)) && !(argtype <: defdef.sig))
                 exct = Union{exct, TypeError}
@@ -5080,7 +5086,7 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter,
     ocargsig′ = unwrap_unionall(ocargsig)
     ocargsig′ isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     ocsig = rewrap_unionall(Tuple{Tuple, ocargsig′.parameters...}, ocargsig)
-    if !hasintersect(sig, ocsig)
+    if !intersects_now(sig, ocsig)
         # an empty intersection about a set that a membership could change proves no throw, and nothing records the
         # pair (compiler §4.8): the call is left to the closure's own test of its arguments when it runs, its result
         # the closure's declared one
@@ -5187,7 +5193,7 @@ function abstract_call_unknown_impl(interp::AbstractInterpreter, @nospecialize(f
         A = callable_args(wft)
         if A !== nothing
             args = argtypes_to_type(arginfo.argtypes[2:end])
-            if !may_intersect(args, A)
+            if !hasintersect(args, A)
                 # proved outside `A`: the check still runs, and raises, before the call would
                 # (the function's own code may take them: trusted)
                 return Future(CallMeta(Union{}, MethodError, trusted_effects(interp, TRUSTED_CALLABLE, EFFECTS_THROWS),
@@ -5215,7 +5221,7 @@ function abstract_call_unknown_impl(interp::AbstractInterpreter, @nospecialize(f
             csplit === nothing || return csplit
         end
     end
-    if hasintersect(wft, Builtin)
+    if hasintersect(wft, Builtin, sv)
         add_remark!(interp, sv, "Could not identify method table for call")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     elseif hasintersect(wft, Core.OpaqueClosure)
@@ -6209,7 +6215,7 @@ function global_assignment_binding_rt_exct(interp::AbstractInterpreter, partitio
     end
     ty = kind == PARTITION_KIND_DECLARED ? Any : partition_restriction(partition)
     wnewty = widenconst(newty)
-    if !may_intersect(wnewty, ty)
+    if !hasintersect(wnewty, ty)
         return Pair{Any,Any}(Bottom, TypeError)
     elseif !(wnewty <: ty)
         retty = relied_meet(typeinf_lattice(interp), newty, ty, sv, closed_program(interp))

@@ -413,6 +413,13 @@ mutable struct InferenceState
             this.cycleid = this.frameid = length(callstack)
         end
 
+        # The vararg's tuple again, now that a frame can record that no type object is in a set of its elements (compiler §4.8)
+        if src.isva && names_open_set(slottypes[src.nargs])
+            va = va_process_argtypes(typeinf_lattice(interp), result.argtypes, src.nargs, true, this)[end]
+            slottypes[src.nargs] = va
+            bb_vartable1[src.nargs] = VarState(va, false)
+        end
+
         # Apply generated function restrictions
         if src.min_world != 1 || src.max_world != typemax(UInt)
             # From generated functions

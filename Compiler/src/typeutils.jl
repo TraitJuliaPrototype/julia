@@ -80,10 +80,15 @@ function negative_fold_blocked(@nospecialize(a), @nospecialize(b), sv::Union{Not
     end
     return false
 end
-# Whether a value of type `a` may be of type `b`, where a builtin's check, the type of a global's store or the
-# optimizer's pruning would decide by an empty intersection: about a set that a membership could change it proves
-# nothing, and with no frame to record the pair's edge it is not relied on (compiler §4.8).
-may_intersect(@nospecialize(a), @nospecialize(b)) = hasintersect(a, b) || negative_fold_blocked(a, b)
+# Whether a value of type `a` may be of type `b`: the compiler's own, in the place of Base's. A "no" holds in every world, so
+# whoever asks may rely on it: about a pair that a membership could change the answer is "yes" (compiler §4.8).
+hasintersect(@nospecialize(a), @nospecialize(b)) = intersects_now(a, b) || negative_fold_blocked(a, b)
+# With a frame, a "no" that a membership could end is one too, where the frame records the pair's absence, and in a closed
+# program, whose memberships are final (compiler §7.6).
+hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState}) =
+    intersects_now(a, b) || (!(sv isa InferenceState && closed_program(sv.interp)) && negative_fold_blocked(a, b, sv))
+# Base's question, by the members of this world: for who records what the "no" rests on (gate n241 lists the uses).
+intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bottom
 # The meet of a value's type `v` with the type `t` it is asserted to have, stored at or passed as, where the code goes on
 # with the narrower type and no lookup of a method says so (compiler §4.8). Of a union, a tuple's elements or a bounded
 # parameter, the meet leaves out what is in no set of `t` in this world: each part left out is a negative, as `isa`'s, whose
@@ -139,14 +144,14 @@ function tuple_meet_relied(a::DataType, b::DataType, sv::Union{Nothing,AbsIntSta
     empty = false
     for i in 1:fixed
         x, y = at(pa, na, i), at(pb, nb, i)
-        hasintersect(x, y) && continue
+        intersects_now(x, y) && continue
         negative_fold_blocked(x, y) || return true
         empty = true
     end
     if empty
         for i in 1:fixed
             x, y = at(pa, na, i), at(pb, nb, i)
-            hasintersect(x, y) || !meet_relied(x, y, sv) || return true
+            intersects_now(x, y) || !meet_relied(x, y, sv) || return true
         end
         return false
     end

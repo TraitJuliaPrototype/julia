@@ -21,12 +21,12 @@ using Core.IR
 using Base:       # Base definitions
     @__MODULE__, @assert, @eval, @goto, @inbounds, @inline, @label, @noinline,
     @nospecialize, @specialize, BitSet, IdDict, IdSet, UnitRange, Vector,
-    delete!, empty!, enumerate, first, get, get!, hasintersect, haskey, isassigned,
+    delete!, empty!, enumerate, first, get, get!, haskey, isassigned,
     isempty, length, max, min, missing, println, push!, pushfirst!,
     !, !==, &, *, +, -, :, <, <<, >, |, ∈, ∉, ∩, ∪, ≠, ≤, ≥, ⊆
 using ..Compiler: # Compiler specific definitions
     AbstractLattice, Compiler, IRCode, IR_FLAG_NOTHROW,
-    argextype, fieldcount_noerror, has_flag, intrinsic_nothrow, is_meta_expr_head,
+    argextype, fieldcount_noerror, has_flag, hasintersect, intrinsic_nothrow, is_meta_expr_head,
     is_identity_free_argtype, isexpr, setfield!_nothrow, singleton_type, try_compute_field,
     try_compute_fieldidx, widenconst
 

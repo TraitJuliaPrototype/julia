@@ -661,8 +661,8 @@ int jl_chain_has_set_bounded_pattern(jl_datatype_t *S)
     return 0;
 }
 
-// Is "S is not a member of X" relied on (compiler §4.8)? X is a set, S a concrete type (or an abstract type
-// whose intersection with X is unmet) that is not a member of X in the query world. Code that relies on it
+// Is "S is not a member of X" relied on (compiler §4.8)? X is a set, S a concrete type (or an abstract type or
+// `Type`, whose intersection with X is unmet) that is not a member of X in the query world. Code that relies on it
 // records the pair's final cell, which a later membership of the pair opens.
 JL_DLLEXPORT int jl_membership_final(jl_value_t *S, jl_value_t *X)
 {
@@ -672,9 +672,9 @@ JL_DLLEXPORT int jl_membership_final(jl_value_t *S, jl_value_t *X)
     jl_typename_t *xn = ((jl_datatype_t*)xu)->name;
     if (!xn->open_set)
         return 0;
-    if (abstract_member(S)) {
-        // an abstract type (open issue 169): no subtype of it is in X while their intersection has no
-        // type in the world; its final cell opens when one joins
+    if (abstract_member(S) || jl_egal(S, (jl_value_t*)jl_type_type)) { // (an image holds a copy of its own)
+        // an abstract type (open issue 169), or `Type`, the family of the type objects: no subtype of it is in X
+        // while their intersection has no type in the world; its final cell opens when one joins
         size_t world = jl_membership_query_world();
         if (world == 0)
             world = jl_atomic_load_acquire(&jl_world_counter);
