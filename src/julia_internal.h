@@ -1030,7 +1030,13 @@ STATIC_INLINE int jl_has_open_set_in(jl_value_t *v) JL_NOTSAFEPOINT
 JL_DLLEXPORT int jl_has_open_set(jl_value_t *v);
 // applications whose bounds ask an open set (jltypes.c; compiler §4.8)
 JL_DLLEXPORT int jl_applies_bounds(jl_value_t *t, int given) JL_NOTSAFEPOINT;
-void jl_add_super_bounds(jl_datatype_t *dt);
+void jl_add_declared_bounds(jl_datatype_t *dt);
+void jl_ask_declared_fields(jl_datatype_t *dt);
+typedef struct {
+    jl_array_t **noted_bounds;
+    size_t membership_world;
+} jl_type_state_t;
+void jl_swap_type_state(jl_type_state_t *s) JL_NOTSAFEPOINT;
 jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n);
 JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_value_t *head, jl_array_t *params);
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T);
@@ -1068,6 +1074,8 @@ JL_DLLEXPORT int jl_set_membership_could(int on) JL_NOTSAFEPOINT;
 int jl_membership_pattern_new_side(jl_value_t *member, size_t idx);
 JL_DLLEXPORT int jl_set_dispatch_fast_stop(int on);
 int jl_membership_could_mode(void) JL_NOTSAFEPOINT;
+int jl_set_making_fields(int on) JL_NOTSAFEPOINT;
+int jl_making_fields(void) JL_NOTSAFEPOINT;
 #define MOVE1_COULD  1  // dispatch's state and the guards of a widened cache entry computed by what could join
 #define MOVE1_ORDER  2  // an image's memberships in force before its methods are inserted
 #define MOVE1_SHADOW 4  // the walk's disagreements with "could join" logged (JULIA_MEMBERSHIP_SHADOW_LOG)

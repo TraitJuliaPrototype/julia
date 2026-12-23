@@ -1230,6 +1230,10 @@ STATIC_INLINE jl_task_t *query_task(void) JL_NOTSAFEPOINT
 // methods an insertion meets, the guards of a cache entry at a widened signature), so that no later membership
 // changes that state. Setting the query world keeps the bit; the exception handlers restore both as one field.
 #define MEMBERSHIP_COULD_BIT ((size_t)1 << (8 * sizeof(size_t) - 1))
+// The next bit: the types of a type's fields are being made (`inst_ftypes`, compiler §4.8). It is here so that a handler
+// restores it, also after a stack overflow at any place, and a task starts without it.
+#define MEMBERSHIP_FIELDS_BIT (MEMBERSHIP_COULD_BIT >> 1)
+#define MEMBERSHIP_BITS (MEMBERSHIP_COULD_BIT | MEMBERSHIP_FIELDS_BIT)
 
 JL_DLLEXPORT size_t jl_set_membership_query_world(size_t world) JL_NOTSAFEPOINT
 {
@@ -1237,29 +1241,45 @@ JL_DLLEXPORT size_t jl_set_membership_query_world(size_t world) JL_NOTSAFEPOINT
     if (ct == NULL)
         return 0;
     size_t last = ct->membership_world;
-    ct->membership_world = (world & ~MEMBERSHIP_COULD_BIT) | (last & MEMBERSHIP_COULD_BIT);
-    return last & ~MEMBERSHIP_COULD_BIT;
+    ct->membership_world = (world & ~MEMBERSHIP_BITS) | (last & MEMBERSHIP_BITS);
+    return last & ~MEMBERSHIP_BITS;
 }
 
 // the task's query world (0: unset)
 JL_DLLEXPORT size_t jl_membership_query_world(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
-    return ct ? (ct->membership_world & ~MEMBERSHIP_COULD_BIT) : 0;
+    return ct ? (ct->membership_world & ~MEMBERSHIP_BITS) : 0;
+}
+
+static int set_membership_bit(size_t bit, int on) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct = query_task();
+    if (ct == NULL)
+        return 0;
+    int last = (ct->membership_world & bit) != 0;
+    if (on)
+        ct->membership_world |= bit;
+    else
+        ct->membership_world &= ~bit;
+    return last;
 }
 
 // the could-join mode on (1) or off (0) for the current task, returning the previous setting
 JL_DLLEXPORT int jl_set_membership_could(int on) JL_NOTSAFEPOINT
 {
+    return set_membership_bit(MEMBERSHIP_COULD_BIT, on);
+}
+
+int jl_set_making_fields(int on) JL_NOTSAFEPOINT
+{
+    return set_membership_bit(MEMBERSHIP_FIELDS_BIT, on);
+}
+
+int jl_making_fields(void) JL_NOTSAFEPOINT
+{
     jl_task_t *ct = query_task();
-    if (ct == NULL)
-        return 0;
-    int last = (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
-    if (on)
-        ct->membership_world |= MEMBERSHIP_COULD_BIT;
-    else
-        ct->membership_world &= ~MEMBERSHIP_COULD_BIT;
-    return last;
+    return ct != NULL && (ct->membership_world & MEMBERSHIP_FIELDS_BIT) != 0;
 }
 
 int jl_membership_could_mode(void) JL_NOTSAFEPOINT
@@ -1278,8 +1298,8 @@ static size_t jl_membership_world(void) JL_NOTSAFEPOINT
     jl_task_t *ct = query_task();
     if (ct && ct->ptls->in_pure_callback)
         membership_asked++;
-    if (ct && (ct->membership_world & ~MEMBERSHIP_COULD_BIT))
-        return ct->membership_world & ~MEMBERSHIP_COULD_BIT;
+    if (ct && (ct->membership_world & ~MEMBERSHIP_BITS))
+        return ct->membership_world & ~MEMBERSHIP_BITS;
     return ct ? ct->world_age : 0;
 }
 

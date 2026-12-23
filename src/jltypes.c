@@ -1545,10 +1545,35 @@ int jl_type_equality_is_identity(jl_value_t *t1, jl_value_t *t2) JL_NOTSAFEPOINT
 // [a, b, whether a <: b, ...], in the caller's rooted slot, made at the first one; NULL where none is noted
 // (compiler §4.8; `jl_apply_type_noted`). An application does not yield, so the thread's variable is the call's.
 static __thread jl_array_t **noted_bounds = NULL;
+// Whether the types of a type's fields are being made (`inst_ftypes`). They are made once and kept, so they may not
+// rest on a membership: a bound there holds if a membership that can be declared makes it hold, and the application
+// asks it in its world (`ask_open_bounds`; compiler §4.8). One that no membership can meet fails, as in plain Julia.
+// (a bit of the task's query world, `jl_making_fields`: a handler restores it.)
+
+// What an application on this thread is made for is not a finalizer's, which runs where a lock is given back or a handler
+// is left, also while a type's fields are made: it starts from nothing (`run_finalizers`), and the state is put back
+void jl_swap_type_state(jl_type_state_t *s) JL_NOTSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    jl_type_state_t now = {noted_bounds, ct->membership_world};
+    noted_bounds = s->noted_bounds;
+    ct->membership_world = s->membership_world;
+    *s = now;
+}
+
+static int bound_could_hold(jl_value_t *a, jl_value_t *b)
+{
+    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
+        return 0;
+    int last = jl_set_membership_could(1);
+    int holds = jl_subtype(a, b);
+    jl_set_membership_could(last);
+    return holds;
+}
 
 static int bound_holds(jl_value_t *a, jl_value_t *b)
 {
-    int holds = jl_subtype(a, b);
+    int holds = jl_subtype(a, b) || (jl_making_fields() && bound_could_hold(a, b));
     // (the type's bits first: at plain bounds the thread's variable is not read)
     if (a != jl_bottom_type && b != (jl_value_t*)jl_any_type && (jl_has_open_set_in(a) || jl_has_open_set_in(b)) &&
         noted_bounds != NULL) {
@@ -2045,22 +2070,36 @@ JL_DLLEXPORT int jl_applies_bounds(jl_value_t *t, int given) JL_NOTSAFEPOINT
     return given ? ((jl_datatype_t*)t)->applies_param_bounds : ((jl_datatype_t*)t)->applies_open_bounds;
 }
 
-// The two bits of `dt`, from those of its declaration and of its parameters. A type made before its declaration has its
-// supertype has both: what the supertype asks is not known yet (`jl_add_super_bounds` settles those it finds). Whether a
-// bit changed.
+// Whether the application of the type `decl` declares asks field `i`: what a field without a parameter in it asks was
+// asked at the declaration. (A tuple's fields are its parameters.)
+static int field_of_parameters(jl_datatype_t *decl, size_t i) JL_NOTSAFEPOINT
+{
+    return decl->name != jl_tuple_typename && jl_has_free_typevars(jl_svecref(decl->types, i));
+}
+
+// The two bits of `dt`, from those of its declaration (its bounds, its supertype, its fields) and of its parameters. A
+// type has both while its declaration has no supertype or no fields: what they ask is not known yet
+// (`jl_add_declared_bounds` settles those it finds). Whether a bit changed.
 static int memoize_bounds(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
     jl_datatype_t *decl = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
-    int open, param, last_open = dt->applies_open_bounds, last_param = dt->applies_param_bounds;
-    if (decl == dt) {
+    int last_open = dt->applies_open_bounds, last_param = dt->applies_param_bounds;
+    jl_svec_t *fields = decl->types;
+    int open = decl->super == NULL || fields == NULL, param = open;
+    if (!open && decl == dt) {
         dt->applies_open_bounds = dt->applies_param_bounds = 0; // (its wrapper's body)
-        jl_value_t *super = dt->super == NULL ? (jl_value_t*)jl_any_type : (jl_value_t*)dt->super;
-        open = jl_applies_bounds(dt->name->wrapper, 0) || jl_applies_bounds(super, 0);
-        param = jl_applies_bounds(dt->name->wrapper, 1) || jl_applies_bounds(super, 1);
+        open = jl_applies_bounds(dt->name->wrapper, 0) || jl_applies_bounds((jl_value_t*)dt->super, 0);
+        param = jl_applies_bounds(dt->name->wrapper, 1) || jl_applies_bounds((jl_value_t*)dt->super, 1);
+        for (size_t i = 0; fields != NULL && i < jl_svec_len(fields) && !(open && param); i++) {
+            if (!field_of_parameters(dt, i))
+                continue;
+            open |= jl_applies_bounds(jl_svecref(fields, i), 0);
+            param |= jl_applies_bounds(jl_svecref(fields, i), 1);
+        }
     }
-    else {
-        param = decl->super == NULL || decl->applies_param_bounds;
-        open = decl->super == NULL || decl->applies_open_bounds || (param && dt->has_open_set);
+    else if (!open) {
+        param = decl->applies_param_bounds;
+        open = decl->applies_open_bounds || (param && dt->has_open_set);
     }
     for (size_t i = 0; i < jl_nparams(dt) && !(open && param); i++) {
         open |= jl_applies_bounds(jl_tparam(dt, i), 0);
@@ -2189,93 +2228,253 @@ static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, siz
 // The type cache holds a type from the first application on, but the answer to `Foo{S}` is the world's: a bound
 // at a set is asked by each application, whether or not the type exists, and inference notes what was asked.
 
-// Collect the types in `t`, and in their supertypes, that name the type `decl` declares, into `found`; whether `t` does.
-// All have a bit set, by `memoize_bounds`, while `decl` had no supertype.
-static int collect_naming(jl_value_t *t, jl_datatype_t *decl, arraylist_t *seen, arraylist_t *found)
+// Collect in `seen` the types with a bit set in `t`, in their parameters, supertypes and fields, but the type `decl`
+// declares
+static void collect_asking(jl_value_t *t, jl_datatype_t *decl, arraylist_t *seen)
 {
-    int names = 0;
-    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
-        names |= collect_naming(((jl_unionall_t*)t)->var->lb, decl, seen, found) |
-                 collect_naming(((jl_unionall_t*)t)->var->ub, decl, seen, found);
-    if (jl_is_uniontype(t))
-        return names | collect_naming(((jl_uniontype_t*)t)->a, decl, seen, found) |
-               collect_naming(((jl_uniontype_t*)t)->b, decl, seen, found);
-    if (jl_is_vararg(t))
-        return names | (((jl_vararg_t*)t)->T != NULL && collect_naming(((jl_vararg_t*)t)->T, decl, seen, found));
-    if (t == (jl_value_t*)decl)
-        return 1;
-    if (!jl_is_datatype(t) || !(((jl_datatype_t*)t)->applies_open_bounds || ((jl_datatype_t*)t)->applies_param_bounds))
-        return names;
-    for (size_t i = 0; i < seen->len; i++) {
-        if (seen->items[i] != (void*)t)
-            continue;
-        for (i = 0; i < found->len; i++)
-            names |= found->items[i] == (void*)t;
-        return names;
-    }
-    arraylist_push(seen, t);
-    jl_datatype_t *dt = (jl_datatype_t*)t;
-    int own = dt->name == decl->name;
-    for (size_t i = 0; i < jl_nparams(dt); i++)
-        own |= collect_naming(jl_tparam(dt, i), decl, seen, found);
-    if (dt->super != NULL)
-        collect_naming((jl_value_t*)dt->super, decl, seen, found);
-    if (own)
-        arraylist_push(found, t);
-    return names | own;
-}
-
-// A declaration has its supertype (`_setsuper!`): what that asks, the type asks. The types the supertype is made of can
-// name the declared type itself (`Foo <: AbstractFoo{Foo}`): their bits are settled with its own, from none up.
-void jl_add_super_bounds(jl_datatype_t *dt)
-{
-    arraylist_t seen, found;
-    arraylist_new(&seen, 0);
-    arraylist_new(&found, 0);
-    collect_naming((jl_value_t*)dt->super, dt, &seen, &found);
-    for (size_t i = 0; i < found.len; i++)
-        ((jl_datatype_t*)found.items[i])->applies_open_bounds = ((jl_datatype_t*)found.items[i])->applies_param_bounds = 0;
-    int changed;
-    do {
-        changed = memoize_bounds(dt);
-        for (size_t i = 0; i < found.len; i++)
-            changed |= memoize_bounds((jl_datatype_t*)found.items[i]);
-    } while (changed);
-    arraylist_free(&seen);
-    arraylist_free(&found);
-}
-
-// ask the bounds of the applications in `t` again, those of its supertypes with them; throws as the application does.
-// What `seen` holds is not asked: the parameters applied, types that exist in their own right, among it
-static void ask_open_bounds(jl_value_t *t, arraylist_t *seen)
-{
-    for (size_t i = 0; i < seen->len; i++)
-        if (seen->items[i] == (void*)t)
-            return;
     for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
-        ask_open_bounds(((jl_unionall_t*)t)->var->lb, seen);
-        ask_open_bounds(((jl_unionall_t*)t)->var->ub, seen);
+        collect_asking(((jl_unionall_t*)t)->var->lb, decl, seen);
+        collect_asking(((jl_unionall_t*)t)->var->ub, decl, seen);
     }
     if (jl_is_uniontype(t)) {
-        ask_open_bounds(((jl_uniontype_t*)t)->a, seen);
-        ask_open_bounds(((jl_uniontype_t*)t)->b, seen);
+        collect_asking(((jl_uniontype_t*)t)->a, decl, seen);
+        collect_asking(((jl_uniontype_t*)t)->b, decl, seen);
         return;
     }
     if (jl_is_vararg(t)) {
         if (((jl_vararg_t*)t)->T != NULL)
-            ask_open_bounds(((jl_vararg_t*)t)->T, seen);
+            collect_asking(((jl_vararg_t*)t)->T, decl, seen);
         return;
     }
-    if (!jl_is_datatype(t) || !((jl_datatype_t*)t)->applies_open_bounds)
+    if (t == (jl_value_t*)decl || !jl_is_datatype(t) ||
+        !(((jl_datatype_t*)t)->applies_open_bounds || ((jl_datatype_t*)t)->applies_param_bounds))
         return;
+    for (size_t i = 0; i < seen->len; i++)
+        if (seen->items[i] == (void*)t)
+            return;
     arraylist_push(seen, t);
     jl_datatype_t *dt = (jl_datatype_t*)t;
     for (size_t i = 0; i < jl_nparams(dt); i++)
-        ask_open_bounds(jl_tparam(dt, i), seen);
+        collect_asking(jl_tparam(dt, i), decl, seen);
+    if (dt->super != NULL)
+        collect_asking((jl_value_t*)dt->super, decl, seen);
+    for (size_t i = 0; dt->types != NULL && dt->name != jl_tuple_typename && i < jl_svec_len(dt->types); i++)
+        collect_asking(jl_svecref(dt->types, i), decl, seen);
+}
+
+// Whether `t` names the type `decl` declares, or one of the first `n` types of `found`
+static int names_found(jl_value_t *t, jl_datatype_t *decl, arraylist_t *found, size_t n) JL_NOTSAFEPOINT
+{
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
+        if (names_found(((jl_unionall_t*)t)->var->lb, decl, found, n) || names_found(((jl_unionall_t*)t)->var->ub, decl, found, n))
+            return 1;
+    if (jl_is_uniontype(t))
+        return names_found(((jl_uniontype_t*)t)->a, decl, found, n) || names_found(((jl_uniontype_t*)t)->b, decl, found, n);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T != NULL && names_found(((jl_vararg_t*)t)->T, decl, found, n);
+    if (!jl_is_datatype(t))
+        return 0;
+    if (((jl_datatype_t*)t)->name == decl->name)
+        return 1;
+    for (size_t i = 0; i < n; i++)
+        if (found->items[i] == (void*)t)
+            return 1;
+    return 0;
+}
+
+// A declaration has its supertype (`_setsuper!`), then its fields (`_typebody!`): what they ask, the type asks. The types
+// they are made of can name the declared type itself (`Foo <: AbstractFoo{Foo}`, a field `Vector{Node{T}}`), and have both
+// bits set: they are settled with its own, from none up. No other thread can have them yet.
+void jl_add_declared_bounds(jl_datatype_t *dt)
+{
+    arraylist_t found;
+    arraylist_new(&found, 0);
+    collect_asking((jl_value_t*)dt->super, dt, &found);
+    for (size_t i = 0; dt->types != NULL && i < jl_svec_len(dt->types); i++)
+        collect_asking(jl_svecref(dt->types, i), dt, &found);
+    size_t n = 0, last;
+    do { // those that name the declared type, to the front
+        last = n;
+        for (size_t i = n; i < found.len; i++) {
+            jl_datatype_t *t = (jl_datatype_t*)found.items[i];
+            int names = t->name == dt->name;
+            for (size_t j = 0; j < jl_nparams(t) && !names; j++)
+                names = names_found(jl_tparam(t, j), dt, &found, n);
+            if (names) {
+                found.items[i] = found.items[n];
+                found.items[n++] = (void*)t;
+            }
+        }
+    } while (n != last);
+    for (size_t i = 0; i < n; i++)
+        ((jl_datatype_t*)found.items[i])->applies_open_bounds = ((jl_datatype_t*)found.items[i])->applies_param_bounds = 0;
+    int changed;
+    do {
+        changed = memoize_bounds(dt);
+        for (size_t i = 0; i < n; i++)
+            changed |= memoize_bounds((jl_datatype_t*)found.items[i]);
+    } while (changed);
+    arraylist_free(&found);
+}
+
+// What a walk of `ask_open_bounds` holds: the types met, the parameters given, and the fields on the way to a bound that
+// failed, (type, index) each
+typedef struct {
+    htable_t seen;
+    jl_value_t **given;
+    size_t ngiven;
+    arraylist_t path;
+} jl_ask_t;
+
+// Whether `t` is a parameter given, or a component of one that is a union: a type that exists in its own right. A type
+// that is cached is one object; another can be an equal one (its body rooted again, a union built again).
+static int is_given(jl_value_t *t, jl_value_t *given)
+{
+    if (t == given || (!jl_is_concrete_type(t) && jl_types_egal(t, given)))
+        return 1;
+    return jl_is_uniontype(given) && (is_given(t, ((jl_uniontype_t*)given)->a) || is_given(t, ((jl_uniontype_t*)given)->b));
+}
+
+// Ask the bounds of the applications in `t` again, those of its supertypes and fields with them; throws as the
+// application does. The parameters given are not asked. As in plain Julia, the fields of a type with free variables are
+// no matter of its application.
+static void ask_open_bounds(jl_value_t *t, jl_ask_t *w)
+{
+    if (!jl_applies_bounds(t, 0))
+        return;
+    for (size_t i = 0; i < w->ngiven; i++) {
+        jl_value_t *given = w->given[i];
+        JL_GC_PROMISE_ROOTED(given); // the application's arguments
+        if (is_given(t, given))
+            return;
+    }
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        ask_open_bounds(((jl_unionall_t*)t)->var->lb, w);
+        ask_open_bounds(((jl_unionall_t*)t)->var->ub, w);
+    }
+    if (jl_is_uniontype(t)) {
+        ask_open_bounds(((jl_uniontype_t*)t)->a, w);
+        ask_open_bounds(((jl_uniontype_t*)t)->b, w);
+        return;
+    }
+    if (jl_is_vararg(t)) {
+        if (((jl_vararg_t*)t)->T != NULL)
+            ask_open_bounds(((jl_vararg_t*)t)->T, w);
+        return;
+    }
+    if (!jl_is_datatype(t) || !((jl_datatype_t*)t)->applies_open_bounds || ptrhash_get(&w->seen, t) != HT_NOTFOUND)
+        return;
+    ptrhash_put(&w->seen, t, t);
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    for (size_t i = 0; i < jl_nparams(dt); i++)
+        ask_open_bounds(jl_tparam(dt, i), w);
     if (jl_nparams(dt) > 0 && dt->name != jl_tuple_typename)
         check_datatype_parameters(dt->name, jl_svec_data(dt->parameters), jl_nparams(dt), 0);
     if (dt->super != NULL)
-        ask_open_bounds((jl_value_t*)dt->super, seen);
+        ask_open_bounds((jl_value_t*)dt->super, w);
+    jl_datatype_t *decl = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
+    if (dt->hasfreetypevars || dt->types == NULL || decl->types == NULL)
+        return;
+    for (size_t i = 0; i < jl_svec_len(decl->types); i++) {
+        if (!field_of_parameters(decl, i))
+            continue;
+        arraylist_push(&w->path, dt);
+        arraylist_push(&w->path, (void*)i);
+        ask_open_bounds(jl_svecref(dt->types, i), w);
+        w->path.len -= 2;
+    }
+}
+
+// The error of a bound that failed in a field, with the way to it: "in Node, in field v, in Foo, in T"
+static jl_value_t *field_bound_error(jl_value_t *e, arraylist_t *path)
+{
+    if (path->len == 0 || !jl_typetagis(e, jl_typeerror_type))
+        return e;
+    ios_t s;
+    ios_mem(&s, 0);
+    for (size_t i = 0; i < path->len; i += 2) {
+        jl_datatype_t *dt = (jl_datatype_t*)path->items[i];
+        size_t f = (size_t)path->items[i + 1];
+        if (i > 0)
+            ios_printf(&s, "%s, in ", jl_symbol_name(dt->name->name));
+        jl_svec_t *names = jl_field_names(dt);
+        if (f < jl_svec_len(names) && jl_is_symbol(jl_svecref(names, f)))
+            ios_printf(&s, "field %s, in ", jl_symbol_name((jl_sym_t*)jl_svecref(names, f)));
+        else
+            ios_printf(&s, "field %zu, in ", f + 1);
+    }
+    jl_value_t *context = jl_fieldref_noalloc(e, 1);
+    ios_printf(&s, "%s, in %s", jl_symbol_name((jl_sym_t*)jl_fieldref_noalloc(e, 0)),
+               jl_is_string(context) ? jl_string_data(context) : "");
+    context = jl_pchar_to_string(s.buf, s.size);
+    ios_close(&s);
+    JL_GC_PUSH1(&context);
+    e = jl_new_struct(jl_typeerror_type, ((jl_datatype_t*)path->items[0])->name->name, context,
+                      jl_fieldref_noalloc(e, 2), jl_fieldref_noalloc(e, 3));
+    JL_GC_POP();
+    return e;
+}
+
+// Whether `t` names the type `tn` at any depth, among what asks a bound
+static int names_asking(jl_value_t *t, jl_typename_t *tn)
+{
+    if (!jl_applies_bounds(t, 0))
+        return 0;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
+        if (names_asking(((jl_unionall_t*)t)->var->lb, tn) || names_asking(((jl_unionall_t*)t)->var->ub, tn))
+            return 1;
+    if (jl_is_uniontype(t))
+        return names_asking(((jl_uniontype_t*)t)->a, tn) || names_asking(((jl_uniontype_t*)t)->b, tn);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T != NULL && names_asking(((jl_vararg_t*)t)->T, tn);
+    if (!jl_is_datatype(t))
+        return 0;
+    if (((jl_datatype_t*)t)->name == tn)
+        return 1;
+    for (size_t i = 0; i < jl_nparams(t); i++)
+        if (names_asking(jl_tparam(t, i), tn))
+            return 1;
+    return 0;
+}
+
+// ask the fields of the declaration `decl` that have no parameter and name its own type (`decl` given), or a type applied
+static void ask_guarded(jl_value_t *t, jl_datatype_t *decl, jl_value_t **given, size_t n)
+{
+    jl_ask_t w;
+    htable_new(&w.seen, 0);
+    arraylist_new(&w.path, 0);
+    w.given = given;
+    w.ngiven = n;
+    JL_TRY {
+        if (decl == NULL)
+            ask_open_bounds(t, &w);
+        for (size_t i = 0; decl != NULL && i < jl_svec_len(decl->types); i++) {
+            jl_value_t *ft = jl_svecref(decl->types, i);
+            if (jl_has_free_typevars(ft) || !names_asking(ft, decl->name))
+                continue;
+            arraylist_push(&w.path, decl);
+            arraylist_push(&w.path, (void*)i);
+            ask_open_bounds(ft, &w);
+            w.path.len -= 2;
+        }
+    }
+    JL_CATCH {
+        jl_value_t *e = field_bound_error(jl_current_exception(jl_current_task), &w.path);
+        htable_free(&w.seen);
+        arraylist_free(&w.path);
+        jl_rethrow_other(e);
+    }
+    htable_free(&w.seen);
+    arraylist_free(&w.path);
+}
+
+// A declaration has its fields (`_typebody!`): a field with no parameter that names the declared type itself
+// (`struct A{T}; n::Union{Nothing,A{S}}; f::Fi{T}; end`) was applied before the fields were known, and no application asks
+// it: the declaration does.
+void jl_ask_declared_fields(jl_datatype_t *dt)
+{
+    if (dt->types != NULL && dt->applies_open_bounds)
+        ask_guarded(NULL, dt, NULL, 0);
 }
 
 // `Core.apply_type` at a UnionAll
@@ -2285,18 +2484,7 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
     if (jl_is_datatype(t) ? !((jl_datatype_t*)t)->applies_open_bounds : !jl_applies_bounds(t, 0))
         return t;
     JL_GC_PUSH1(&t);
-    arraylist_t seen;
-    arraylist_new(&seen, 0);
-    for (size_t i = 0; i < n; i++)
-        arraylist_push(&seen, params[i]);
-    JL_TRY {
-        ask_open_bounds(t, &seen);
-    }
-    JL_CATCH {
-        arraylist_free(&seen);
-        jl_rethrow();
-    }
-    arraylist_free(&seen);
+    ask_guarded(t, NULL, params, n);
     JL_GC_POP();
     return t;
 }
@@ -2909,10 +3097,11 @@ static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *s
     size_t lp = jl_svec_len(p);
     jl_svec_t *np = jl_alloc_svec(lp);
     jl_value_t *pi = NULL;
-    // a field's bound that fails makes the field `Union{}` and the application no error: it is no question of the
-    // application's (compiler §4.8)
+    // a plain bound that fails makes the field `Union{}` and the application no error; what a field asks of an open set
+    // is not answered here, but by the application, where the type exists (compiler §4.8)
     jl_array_t **last = noted_bounds;
     noted_bounds = NULL;
+    int last_making = jl_set_making_fields(1);
     JL_GC_PUSH2(&np, &pi);
     for (i = 0; i < lp; i++) {
         pi = jl_svecref(p, i);
@@ -2929,6 +3118,7 @@ static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *s
         jl_svecset(np, i, globalpi ? globalpi : pi);
     }
     noted_bounds = last;
+    jl_set_making_fields(last_making);
     JL_GC_POP();
     return np;
 }
