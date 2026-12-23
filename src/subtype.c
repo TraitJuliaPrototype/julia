@@ -1424,14 +1424,19 @@ static int subtype_entry_body(jl_value_t *x, jl_value_t *pat, jl_value_t *inst, 
 {
     if (!subtype(x, pat, e, param))
         return 0;
-    JL_GC_PUSH1(&inst);
+    jl_value_t **vals; // the values of the pinned variables, and the instance
+    JL_GC_PUSHARGS(vals, npat + 1);
+    vals[npat] = inst;
+    size_t n = 0;
     jl_varbinding_t *b = e->vars;
     for (int k = 0; k < npat && inst != NULL; k++, b = b->prev) {
         // a value outside the set's parameter bounds is no instance: no match
-        if (b->lb == b->ub || (jl_is_type(b->lb) && jl_is_type(b->ub) && obviously_egal(b->lb, b->ub)))
-            inst = jl_substitute_var_nothrow(inst, b->var, b->lb, 1);
+        if (b->lb == b->ub || (jl_is_type(b->lb) && jl_is_type(b->ub) && obviously_egal(b->lb, b->ub))) {
+            vals[n++] = b->lb;
+            vals[npat] = inst = jl_substitute_var_nothrow(inst, b->var, b->lb, 1);
+        }
     }
-    int ans = inst != NULL && jl_application_holds(inst) && subtype_entry_instance(inst, y, e, param);
+    int ans = inst != NULL && jl_instance_holds(inst, vals, n) && subtype_entry_instance(inst, y, e, param);
     JL_GC_POP();
     return ans;
 }
@@ -5130,7 +5135,7 @@ static jl_value_t *membership_instance(jl_value_t *x, jl_membership_t *en)
             env[n] = ((jl_unionall_t*)env[n])->body;
         env[n] = jl_substitute_var_nothrow(env[n], v, env[k], 1);
     }
-    jl_value_t *inst = env[n] != NULL && jl_application_holds(env[n]) ? env[n] : NULL;
+    jl_value_t *inst = env[n] != NULL && jl_instance_holds(env[n], env, n) ? env[n] : NULL;
     JL_GC_POP();
     return inst;
 }

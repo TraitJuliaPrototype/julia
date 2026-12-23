@@ -2490,15 +2490,16 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
     return t;
 }
 
-// Whether the bounds asked by a type that a substitution made hold in the query's world. The type cache holds such a type
-// from its first making on, also where they do not.
-int jl_application_holds(jl_value_t *t)
+// Whether the bounds that the instance of a membership's entry asks hold in the query's world, at the values `given` of the
+// entry's variables (which are types in their own right). The type cache holds the instance from its first making on, also
+// where they do not.
+int jl_instance_holds(jl_value_t *t, jl_value_t **given, size_t n)
 {
     if (!jl_applies_bounds(t, 0))
         return 1;
     volatile int holds = 0;
     JL_TRY {
-        ask_guarded(t, NULL, NULL, 0);
+        ask_guarded(t, NULL, given, n);
         holds = 1;
     }
     JL_CATCH {
