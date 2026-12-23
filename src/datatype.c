@@ -637,8 +637,17 @@ static jl_value_t *membership_absence(jl_value_t *member, jl_value_t *set)
     JL_GC_POP();
     return sig;
 }
+// The cell of a pair that code relies on being absent. An edge that names a pair says that the pair is absent (a valid
+// instance that rests on it is the proof: jl_absence_held_since), so a pair met in the query world gets the cell of every
+// membership of the set, which says only that none was added.
 JL_DLLEXPORT jl_value_t *jl_membership_final_cell(jl_value_t *member, jl_value_t *set)
 {
+    jl_typename_t *setname = jl_is_typename(set) ? (jl_typename_t*)set : ((jl_datatype_t*)jl_unwrap_unionall(set))->name;
+    size_t world = jl_membership_query_world();
+    if (world == 0)
+        world = jl_atomic_load_acquire(&jl_world_counter);
+    if (member != (jl_value_t*)jl_any_type && intersection_met(member, setname, world))
+        member = (jl_value_t*)jl_any_type;
     return membership_absence(member, set);
 }
 
@@ -692,22 +701,65 @@ JL_DLLEXPORT int jl_membership_final(jl_value_t *S, jl_value_t *X)
     return !jl_subtype(S, xn->wrapper);
 }
 
-// The final cells of a negative `a` vs `b` that the compiler would fold (compiler §4.8): `nothing`
-// unless each direction in which one could join the other is a pair relied on (jl_membership_final).
-JL_DLLEXPORT jl_value_t *jl_membership_final_cells(jl_value_t *a, jl_value_t *b)
+// Is `a` vs `b` a negative for good, or one whose pairs can be relied on (jl_membership_final)? Their cells are added to
+// `cells`. A union is asked part by part, and each part is relied on. What is in no component is not in an intersection:
+// one component with no type in common is enough.
+static int absent_parts(jl_value_t *a, jl_value_t *b, jl_array_t *cells)
 {
+    if (jl_is_uniontype(a))
+        return absent_parts(((jl_uniontype_t*)a)->a, b, cells) && absent_parts(((jl_uniontype_t*)a)->b, b, cells);
+    if (jl_is_uniontype(b))
+        return absent_parts(a, ((jl_uniontype_t*)b)->a, cells) && absent_parts(a, ((jl_uniontype_t*)b)->b, cells);
     int join_ab = jl_could_join(a, b), join_ba = jl_could_join(b, a);
     if (!join_ab && !join_ba)
-        return jl_nothing;
+        return 1;
+    for (int k = 0; k < 2; k++) {
+        jl_value_t *all = k ? b : a, *other = k ? a : b, *u = jl_unwrap_unionall(all);
+        if (!jl_is_all_type(u))
+            continue;
+        jl_value_t *tup = jl_tparam0(u), *c = NULL;
+        size_t n = jl_array_nrows(cells);
+        JL_GC_PUSH1(&c);
+        for (size_t i = 0; jl_is_tuple_type(tup) && i < jl_nparams(tup); i++) {
+            c = jl_rewrap_unionall(jl_tparam(tup, i), all);
+            if (jl_has_empty_intersection(c, other) && absent_parts(c, other, cells)) {
+                JL_GC_POP();
+                return 1;
+            }
+            jl_array_del_end(cells, jl_array_nrows(cells) - n);
+        }
+        JL_GC_POP();
+        return 0;
+    }
     if ((join_ab && !jl_membership_final(a, b)) || (join_ba && !jl_membership_final(b, a)))
-        return jl_nothing;
-    jl_value_t *c1 = NULL, *c2 = NULL;
-    JL_GC_PUSH2(&c1, &c2);
-    if (join_ab)
-        c1 = jl_membership_final_cell(a, b);
-    if (join_ba)
-        c2 = jl_membership_final_cell(b, a);
-    jl_value_t *out = (c1 && c2) ? (jl_value_t*)jl_svec2(c1, c2) : (jl_value_t*)jl_svec1(c1 ? c1 : c2);
+        return 0;
+    jl_value_t *cell = NULL;
+    JL_GC_PUSH1(&cell);
+    if (join_ab) {
+        cell = membership_absence(a, b);
+        jl_array_ptr_1d_push(cells, cell);
+    }
+    if (join_ba) {
+        cell = membership_absence(b, a);
+        jl_array_ptr_1d_push(cells, cell);
+    }
+    JL_GC_POP();
+    return 1;
+}
+
+// The final cells of a negative `a` vs `b` that the compiler would fold (compiler §4.8): `nothing` where a membership
+// could change it and no pairs say which (absent_parts).
+JL_DLLEXPORT jl_value_t *jl_membership_final_cells(jl_value_t *a, jl_value_t *b)
+{
+    jl_array_t *cells = NULL;
+    jl_value_t *out = jl_nothing;
+    JL_GC_PUSH2(&cells, &out);
+    cells = jl_alloc_vec_any(0);
+    if (absent_parts(a, b, cells)) {
+        out = (jl_value_t*)jl_alloc_svec(jl_array_nrows(cells));
+        for (size_t i = 0; i < jl_array_nrows(cells); i++)
+            jl_svecset(out, i, jl_array_ptr_ref(cells, i));
+    }
     JL_GC_POP();
     return out;
 }

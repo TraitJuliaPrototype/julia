@@ -102,7 +102,11 @@ function verify_method_graph(codeinst::CodeInstance, validation_world::UInt, wor
     @assert isempty(workspace.initial_states) "workspace corrupted"
     @assert isempty(workspace.work_states) "workspace corrupted"
     @assert isempty(workspace.result_states) "workspace corrupted"
+    # memberships are asked in the world the code is verified for: the loading code runs in an older one, where those of the
+    # images loaded since are not in force (compiler §4.11; a handler restores the task's query world, as its world age)
+    mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), validation_world)
     child_cycle, minworld, maxworld = verify_method(codeinst, validation_world, workspace)
+    ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     @assert child_cycle == 0
     @assert isempty(workspace.stack) "workspace corrupted"
     @assert isempty(workspace.visiting) "workspace corrupted"

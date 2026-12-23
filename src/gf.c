@@ -4110,12 +4110,17 @@ JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance
 
 // Since which world is the absence with the signature `sig` known to hold, up to the latest world (compiler §4.8)? An
 // instance that is valid in the latest world and rests on it says so: a membership that met it would have ended the
-// instance. 0 where there is none.
+// instance. 0 where there is none, and for the edge at every membership of a set, which names no pair and is no absence
+// (jl_membership_final_cell).
 JL_DLLEXPORT size_t jl_absence_held_since(jl_value_t *sig)
 {
     size_t since = 0;
     jl_value_t *implements = jl_implements_functype();
-    if (implements == NULL)
+    if (implements == NULL || !jl_is_implements_sig(sig) || jl_nparams(jl_unwrap_unionall(sig)) != 3)
+        return 0;
+    jl_value_t *m = jl_tparam(jl_unwrap_unionall(sig), 2);
+    m = jl_is_type_type(m) ? jl_tparam0(m) : (jl_value_t*)jl_any_type;
+    if (m == (jl_value_t*)jl_any_type || (jl_is_typevar(m) && ((jl_tvar_t*)m)->ub == (jl_value_t*)jl_any_type))
         return 0;
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
@@ -11382,6 +11387,23 @@ static void drop_position(jl_value_t *q, jl_value_t *m, jl_array_t *drops, int d
     }
     if (!jl_has_open_set_in(qu))
         return;
+    if (jl_is_all_type(qu) && jl_is_tuple_type(jl_tparam0(qu))) {
+        // one component that the method's type does not meet keeps it out of the intersection; the type may be in another.
+        // First a component that names no set: against a type that names none it is empty for good, and nothing is recorded
+        jl_value_t *tup = jl_tparam0(qu), *c = NULL;
+        JL_GC_PUSH1(&c);
+        for (int sets = 0; sets < 2; sets++) {
+            for (size_t i = 0; i < jl_nparams(tup); i++) {
+                c = jl_rewrap_unionall(jl_tparam(tup, i), q);
+                if (jl_has_open_set_in(c) != sets || (!sets && jl_has_open_set_in(m)) || !jl_has_empty_intersection(c, m))
+                    continue;
+                drop_position(c, m, drops, depth + 1);
+                JL_GC_POP();
+                return;
+            }
+        }
+        JL_GC_POP();
+    }
     if (jl_is_datatype(qu) && (((jl_datatype_t*)qu)->name->open_set || jl_is_all_type(qu))) {
         // the set itself, or an intersection's sets: the method's type is the member side, whole (a type
         // that can never be a member needs no record)
