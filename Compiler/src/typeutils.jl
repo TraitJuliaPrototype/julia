@@ -84,6 +84,77 @@ end
 # optimizer's pruning would decide by an empty intersection: about a set that a membership could change it proves
 # nothing, and with no frame to record the pair's edge it is not relied on (compiler §4.8).
 may_intersect(@nospecialize(a), @nospecialize(b)) = hasintersect(a, b) || negative_fold_blocked(a, b)
+# The meet of a value's type `v` with the type `t` it is asserted to have, stored at or passed as, where the code goes on
+# with the narrower type and no lookup of a method says so (compiler §4.8). Of a union, a tuple's elements or a bounded
+# parameter, the meet leaves out what is in no set of `t` in this world: each part left out is a negative, as `isa`'s, whose
+# pair the frame records. A part whose pair cannot be recorded stays. In a closed program the memberships are final, and
+# the meet is taken as it is (`closed`, compiler §7.6).
+@nospecializeinfer function relied_meet(𝕃::AbstractLattice, @nospecialize(v), @nospecialize(t::Type),
+                                        sv::Union{Nothing,AbsIntState}, closed::Bool)
+    r = tmeet(𝕃, v, t)
+    (closed || r === t) && return r
+    w = widenconst(v)
+    ccall(:jl_has_open_set, Cint, (Any,), w) != 0 || ccall(:jl_has_open_set, Cint, (Any,), t) != 0 || return r
+    has_free_typevars(t) && return r
+    kept = widenconst(r)
+    stays = Bottom
+    for a in uniontypes(w)
+        subtype_declared(a, kept) || meet_relied(a, t, sv) || (stays = Union{stays, a})
+    end
+    return stays === Bottom ? r : Union{kept, stays}
+end
+subtype_declared(@nospecialize(a), @nospecialize(b)) = ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0
+# Whether what the meet of `a` and `b` leaves out of `a` is out in every world, or its absence recorded in the frame.
+function meet_relied(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})::Bool
+    ccall(:jl_has_open_set, Cint, (Any,), a) != 0 || ccall(:jl_has_open_set, Cint, (Any,), b) != 0 || return true
+    # a semi-concrete result is code of the frame that asked for it, which keeps the edges
+    while isa(sv, IRInterpretationState)
+        sv = frame_parent(sv)
+    end
+    for x in uniontypes(a)
+        subtype_declared(x, b) && continue
+        for y in uniontypes(b)
+            if x isa DataType && y isa DataType && x.name === Tuple.name && y.name === Tuple.name
+                tuple_meet_relied(x, y, sv) || return false
+            else
+                ti = typeintersect(x, y)
+                if ti === Bottom
+                    negative_fold_blocked(x, y, sv) && return false
+                elseif ccall(:jl_meet_could_grow, Cint, (Any, Any, Any), x, y, ti) != 0
+                    return false
+                end
+            end
+        end
+    end
+    return true
+end
+# Two tuples meet where every position does: one position empty for good, or recorded as empty, leaves the whole out.
+function tuple_meet_relied(a::DataType, b::DataType, sv::Union{Nothing,AbsIntState})::Bool
+    pa, pb = a.parameters, b.parameters
+    na, nb = length(pa), length(pb)
+    va, vb = na > 0 && isvarargtype(pa[na]), nb > 0 && isvarargtype(pb[nb])
+    fixed = max(va ? na - 1 : na, vb ? nb - 1 : nb)      # the positions every tuple of both has
+    ((!va && fixed > na) || (!vb && fixed > nb)) && return true
+    at(p, n, i) = unwrapva(p[min(i, n)])
+    empty = false
+    for i in 1:fixed
+        x, y = at(pa, na, i), at(pb, nb, i)
+        hasintersect(x, y) && continue
+        negative_fold_blocked(x, y) || return true
+        empty = true
+    end
+    if empty
+        for i in 1:fixed
+            x, y = at(pa, na, i), at(pb, nb, i)
+            hasintersect(x, y) || !meet_relied(x, y, sv) || return true
+        end
+        return false
+    end
+    for i in 1:(va && vb ? max(na, nb) : fixed)
+        meet_relied(at(pa, na, i), at(pb, nb, i), sv) || return false
+    end
+    return true
+end
 # The worlds around `world` in which no method meets the absence signature `sig`: no membership of the
 # pair is in force (compiler §4.8).
 function absence_worlds(@nospecialize(sig), world::UInt)

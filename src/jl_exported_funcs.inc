@@ -397,6 +397,7 @@
     XX(jl_match_cache_flags_current) \
     XX(jl_match_cache_flags) \
     XX(jl_membership_flip_possible) \
+    XX(jl_meet_could_grow) \
     XX(jl_membership_stat) \
     XX(jl_read_verify_header) \
     XX(jl_realloc) \

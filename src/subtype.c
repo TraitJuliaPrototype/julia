@@ -2328,6 +2328,22 @@ JL_DLLEXPORT int jl_membership_flip_possible(jl_value_t *a, jl_value_t *b)
     return jl_could_join(a, b) || jl_could_join(b, a);
 }
 
+// Could a membership make the meet of `a` and `b` larger than `ti`, their meet in this world (compiler §4.8)? The meet of
+// what could join is compared with it: `Vector{<:A}` is less than `Vector{<:Union{A,B}}` can have in `Vector{<:Q}`, while
+// a meet that names the set holds whoever joins.
+JL_DLLEXPORT int jl_meet_could_grow(jl_value_t *a, jl_value_t *b, jl_value_t *ti)
+{
+    if (ti == a || ti == b || (!jl_has_open_set_in(a) && !jl_has_open_set_in(b)))
+        return 0;
+    int last = jl_set_membership_could(1);
+    jl_value_t *wide = jl_type_intersection(a, b);
+    JL_GC_PUSH1(&wide);
+    int grows = !jl_subtype(wide, ti);
+    JL_GC_POP();
+    jl_set_membership_could(last);
+    return grows;
+}
+
 static int subtype_tuple_varargs(
     jl_vararg_t *vtx, jl_vararg_t *vty,
     jl_value_t *lastx, jl_value_t *lasty,

@@ -2842,6 +2842,15 @@ static jl_cgval_t convert_julia_type(jl_codectx_t &ctx, const jl_cgval_t &v, jl_
                 CreateTrap(ctx.builder);
             return jl_cgval_t();
         }
+        if (v.TIndex && v.V == NULL && v.inline_roots.empty()) {
+            // type mismatch: there weren't any non-ghost values in the union (as in update_julia_type). An assertion about
+            // a set that no absence folds leaves such a union of a known singleton (compiler §4.8)
+            if (skip)
+                *skip = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 1);
+            else
+                CreateTrap(ctx.builder);
+            return jl_cgval_t();
+        }
     }
     else {
         bool makeboxed = false;
@@ -4288,7 +4297,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         const jl_cgval_t &ty = argv[2];
         if (jl_is_type_type(ty.typ) && !jl_has_free_typevars(ty.typ)) {
             jl_value_t *tp0 = jl_tparam0(ty.typ);
-            emit_typecheck(ctx, arg, tp0, "typeassert");
+            emit_typecheck(ctx, arg, tp0, "typeassert", rt);
             *ret = update_julia_type(ctx, arg, tp0);
             return true;
         }

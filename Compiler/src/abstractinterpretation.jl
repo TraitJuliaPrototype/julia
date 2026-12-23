@@ -1922,6 +1922,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     matches = find_method_matches(interp, argtypes, atype; max_methods, max_union_splitting)
     # (in a closed build, a call at a value known only by its trait is one a later member may resolve)
     closed_process(interp) && closed_has_set_argument(argtypes) && note_closed_operation!(sv)
+    if !isa(matches, FailedMethodMatch) && !closed_program(interp) && !matches_relied(matches, atype, sv)
+        matches = FailedMethodMatch("What a method leaves out of the call's type may join it, and is not recorded")
+    end
     if isa(matches, FailedMethodMatch)
         # a closed build (compiler §7.6): a call at a value known only by its trait that more methods take at the set
         # than a match lists (a function outside the contract, `getindex` at a `Column`) branches over the members, each
@@ -2390,6 +2393,19 @@ function find_simple_method_matches(interp::AbstractInterpreter, @nospecialize(a
     info = MethodMatchInfo(matches, mt, atype, fullmatch)
     applicable = MethodMatchTarget[MethodMatchTarget(matches[idx], info.edges, idx) for idx = 1:length(matches)]
     return MethodMatches(applicable, info, matches.valid_worlds)
+end
+
+# A method that takes a part of the call's type is inferred at that part, the meet with its signature. A membership that makes
+# the part larger adds no method to the call's, which its edge names (`g(::Tuple{Q,Int})` beside `g(::Any)`, at a
+# `Tuple{Union{A,B},Int}`): what the meet leaves out is recorded as an assertion's is (compiler §4.8, `relied_meet`).
+function matches_relied(matches::Union{MethodMatches,UnionSplitMethodMatches}, @nospecialize(atype), sv::AbsIntState)
+    for i = 1:length(matches.applicable)
+        match = matches.applicable[i].match
+        match.fully_covers && continue
+        a = isa(matches, UnionSplitMethodMatches) ? argtypes_to_type(matches.applicable_argtypes[i]) : atype
+        meet_relied(a, match.method.sig, sv) || return false
+    end
+    return true
 end
 
 """
@@ -4474,6 +4490,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             nargtype = typeintersect(lookupsig, argtype)
             nargtype === Bottom && return invoke_disjoint(interp, argtype, lookupsig, sv)
+            closed_program(interp) || meet_relied(argtype, lookupsig, sv) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
             nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
             # Fall through to generic invoke handling
         end
@@ -4489,6 +4506,8 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         argtype = argtypes_to_type(argtype_tail(argtypes, 4))
         nargtype = typeintersect(types, argtype)
         nargtype === Bottom && return invoke_disjoint(interp, argtype, types, sv)
+        # (the method is found by the signature asked, so no edge of the call's rests on what the arguments leave out of it)
+        closed_program(interp) || meet_relied(argtype, types, sv) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
         nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
         isdispatchelem(ft) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
         ft = ft::DataType
@@ -4827,7 +4846,7 @@ function abstract_eval_replaceglobal!(interp::AbstractInterpreter, sv::AbsIntSta
                     if binding_kind(partition) == PARTITION_KIND_GLOBAL
                         partition_T = partition_restriction(partition)
                     end
-                    partition_exct = Union{partition_rte.exct, global_assignment_binding_rt_exct(interp, partition, v′[])[2]}
+                    partition_exct = Union{partition_rte.exct, global_assignment_binding_rt_exct(interp, partition, v′[], nothing)[2]}
                     partition_rte = RTEffects(partition_rte.rt, partition_exct, partition_rte.effects)
                     Pair{RTEffects, Any}(partition_rte, partition_T)
                 end
@@ -5554,7 +5573,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                 nothrow &= proved
                 # a field's test about a set that is not proved passes or throws by the world: not consistent
                 !proved && (names_open_set(at) || names_open_set(ft)) && (consistent = ALWAYS_FALSE)
-                at = tmeet(𝕃ᵢ, at, ft)
+                at = relied_meet(𝕃ᵢ, at, ft, sv, closed_program(interp))
                 at === Bottom && return RTEffects(Bottom, TypeError, EFFECTS_THROWS)
                 if ismutable && !isconst(rt, i)
                     ats[i] = ft # can't constrain this field (as it may be modified later)
@@ -6173,13 +6192,14 @@ function global_assignment_rt_exct(interp::AbstractInterpreter, sv::AbsIntState,
     end
     newty′ = RefValue{Any}(newty)
     (valid_worlds, ret) = scan_partitions(interp, g, sv.world) do interp::AbstractInterpreter, ::Core.Binding, partition::Core.BindingPartition
-        global_assignment_binding_rt_exct(interp, partition, newty′[])
+        global_assignment_binding_rt_exct(interp, partition, newty′[], sv)
     end
     update_valid_age!(sv, valid_worlds)
     return ret
 end
 
-function global_assignment_binding_rt_exct(interp::AbstractInterpreter, partition::Core.BindingPartition, @nospecialize(newty))
+function global_assignment_binding_rt_exct(interp::AbstractInterpreter, partition::Core.BindingPartition, @nospecialize(newty),
+                                             sv::Union{Nothing,AbsIntState})
     kind = binding_kind(partition)
     if is_some_guard(kind)
         return Pair{Any,Any}(newty, ErrorException)
@@ -6192,7 +6212,7 @@ function global_assignment_binding_rt_exct(interp::AbstractInterpreter, partitio
     if !may_intersect(wnewty, ty)
         return Pair{Any,Any}(Bottom, TypeError)
     elseif !(wnewty <: ty)
-        retty = tmeet(typeinf_lattice(interp), newty, ty)
+        retty = relied_meet(typeinf_lattice(interp), newty, ty, sv, closed_program(interp))
         return Pair{Any,Any}(retty, TypeError)
     end
     return Pair{Any,Any}(newty, Bottom)

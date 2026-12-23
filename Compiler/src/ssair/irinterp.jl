@@ -202,7 +202,7 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
         # Handled at the very end
         return false
     elseif isa(stmt, PiNode)
-        rt = tmeet(typeinf_lattice(interp), argextype(stmt.val, ir), widenconst(stmt.typ))
+        rt = relied_meet(typeinf_lattice(interp), argextype(stmt.val, ir), widenconst(stmt.typ), irsv, closed_program(interp))
     elseif stmt === nothing
         return false
     elseif isa(stmt, GlobalRef)
