@@ -912,8 +912,9 @@ end
                 end
             elseif is_all_type(typeintersect(v, t))
                 # an intersection (compiler §4.9) folds as a negative where it is final: no type of
-                # the world is in it (§4.8, open issue 169)
-                negative_fold_blocked(v, t, sv) && return Bool
+                # the world is in it (§4.8, open issue 169). Only a pair one of which could join the other can say so:
+                # `Any`, or `Union{AV,Int}`, meets `All{AV,X}` at `All{AV,X}` itself, and could join nothing (finding 533)
+                (!negative_fold_blocked(v, t) || negative_fold_blocked(v, t, sv)) && return Bool
                 return Const(false)
             end
         end
