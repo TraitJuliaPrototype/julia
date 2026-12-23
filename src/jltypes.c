@@ -2342,9 +2342,12 @@ static void ask_open_bounds(jl_value_t *t, jl_ask_t *w)
 {
     if (!jl_applies_bounds(t, 0))
         return;
-    for (size_t i = 0; i < w->ngiven; i++)
-        if (is_given(t, w->given[i]))
+    for (size_t i = 0; i < w->ngiven; i++) {
+        jl_value_t *given = w->given[i];
+        JL_GC_PROMISE_ROOTED(given); // the application's arguments
+        if (is_given(t, given))
             return;
+    }
     for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
         ask_open_bounds(((jl_unionall_t*)t)->var->lb, w);
         ask_open_bounds(((jl_unionall_t*)t)->var->ub, w);
@@ -2412,6 +2415,28 @@ static jl_value_t *field_bound_error(jl_value_t *e, arraylist_t *path)
     return e;
 }
 
+// Whether `t` names the type `tn` at any depth, among what asks a bound
+static int names_asking(jl_value_t *t, jl_typename_t *tn)
+{
+    if (!jl_applies_bounds(t, 0))
+        return 0;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
+        if (names_asking(((jl_unionall_t*)t)->var->lb, tn) || names_asking(((jl_unionall_t*)t)->var->ub, tn))
+            return 1;
+    if (jl_is_uniontype(t))
+        return names_asking(((jl_uniontype_t*)t)->a, tn) || names_asking(((jl_uniontype_t*)t)->b, tn);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T != NULL && names_asking(((jl_vararg_t*)t)->T, tn);
+    if (!jl_is_datatype(t))
+        return 0;
+    if (((jl_datatype_t*)t)->name == tn)
+        return 1;
+    for (size_t i = 0; i < jl_nparams(t); i++)
+        if (names_asking(jl_tparam(t, i), tn))
+            return 1;
+    return 0;
+}
+
 // ask the fields of the declaration `decl` that have no parameter and name its own type (`decl` given), or a type applied
 static void ask_guarded(jl_value_t *t, jl_datatype_t *decl, jl_value_t **given, size_t n)
 {
@@ -2425,7 +2450,7 @@ static void ask_guarded(jl_value_t *t, jl_datatype_t *decl, jl_value_t **given, 
             ask_open_bounds(t, &w);
         for (size_t i = 0; decl != NULL && i < jl_svec_len(decl->types); i++) {
             jl_value_t *ft = jl_svecref(decl->types, i);
-            if (jl_has_free_typevars(ft) || !names_found(ft, decl, NULL, 0))
+            if (jl_has_free_typevars(ft) || !names_asking(ft, decl->name))
                 continue;
             arraylist_push(&w.path, decl);
             arraylist_push(&w.path, (void*)i);
