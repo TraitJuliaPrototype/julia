@@ -1280,6 +1280,12 @@ int jl_set_making_fields(int on) JL_NOTSAFEPOINT
     return set_membership_bit(MEMBERSHIP_FIELDS_BIT, on);
 }
 
+// the order's mode on (1) or off (0), returning the previous setting
+int jl_set_membership_order(int on) JL_NOTSAFEPOINT
+{
+    return set_membership_bit(MEMBERSHIP_ORDER_BIT, on);
+}
+
 int jl_making_fields(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
@@ -1292,7 +1298,7 @@ int jl_membership_could_mode(void) JL_NOTSAFEPOINT
     return ct != NULL && (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
 }
 
-static int membership_order_mode(void) JL_NOTSAFEPOINT
+int jl_membership_order_mode(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
     return ct != NULL && (ct->membership_world & MEMBERSHIP_ORDER_BIT) != 0;
@@ -1486,7 +1492,7 @@ static int subtype_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, in
     // inside an invariant parameter's equality a membership is no answer (compiler §4.5)
     if (e->noentry)
         return 0;
-    if (membership_order_mode()) {
+    if (jl_membership_order_mode()) {
         // the order of two signatures reads the sets' own entries alone (compiler §5.2); in the could-join mode too, a
         // closed type (not `Any`) is under every set
         int closed = x != jl_any_type;
@@ -6885,7 +6891,10 @@ static int args_morespecific_fix1(jl_value_t *a, jl_value_t *b, jl_value_t *a0, 
     jl_datatype_t *new_a = NULL;
     jl_value_t *e[2] = { jl_unwrap_vararg_num(jl_unwrap_unionall(jl_tparam(a, n-1))), jl_box_long(taillen) };
     JL_GC_PUSH2(&new_a, &e[1]);
+    // (a type made to be compared, which nobody applies: no membership its bounds ask is asked, compiler §4.8, §5.2)
+    int making = jl_set_making_fields(1);
     new_a = (jl_datatype_t*)jl_instantiate_type_with((jl_value_t*)a, e, 1);
+    jl_set_making_fields(making);
     int changed = 0;
     for (size_t i = 0; i < n-1; i++) {
         if (jl_tparam(a, i) != jl_tparam(new_a, i)) {

@@ -1566,15 +1566,17 @@ static int bound_could_hold(jl_value_t *a, jl_value_t *b)
 {
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
         return 0;
-    int last = jl_set_membership_could(1);
+    int last = jl_set_membership_could(1), order = jl_set_membership_order(0);
     int holds = jl_subtype(a, b);
+    jl_set_membership_order(order);
     jl_set_membership_could(last);
     return holds;
 }
 
 static int bound_holds(jl_value_t *a, jl_value_t *b)
 {
-    int holds = jl_subtype(a, b) || (jl_making_fields() && bound_could_hold(a, b));
+    // (nor does a type made while the order of two signatures is asked: a membership changes no order, compiler §5.2)
+    int holds = jl_subtype(a, b) || ((jl_making_fields() || jl_membership_order_mode()) && bound_could_hold(a, b));
     // (the type's bits first: at plain bounds the thread's variable is not read)
     if (a != jl_bottom_type && b != (jl_value_t*)jl_any_type && (jl_has_open_set_in(a) || jl_has_open_set_in(b)) &&
         noted_bounds != NULL) {
@@ -2495,7 +2497,8 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
 // where they do not.
 int jl_instance_holds(jl_value_t *t, jl_value_t **given, size_t n)
 {
-    if (!jl_applies_bounds(t, 0))
+    // (while the order of two signatures is asked no type's membership counts, compiler §5.2: the set's own entry does)
+    if (jl_membership_order_mode() || !jl_applies_bounds(t, 0))
         return 1;
     volatile int holds = 0;
     JL_TRY {
