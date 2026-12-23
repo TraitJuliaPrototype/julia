@@ -1987,7 +1987,7 @@ static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
 // the entries live in `world` on a TypeName reachable from t (through parameters, a variable's
 // bounds, supertypes and entries' instances) whose set reaches one of `targets`
 static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *targets,
-                                     arraylist_t *out, arraylist_t *seen)
+                                     arraylist_t *out, arraylist_t *seen) JL_NOTSAFEPOINT
 {
     if (t == NULL)
         return;
