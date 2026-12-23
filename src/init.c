@@ -558,6 +558,7 @@ extern jl_mutex_t precomp_statement_out_lock;
 extern jl_mutex_t session_roots_lock;
 extern jl_mutex_t newly_inferred_mutex;
 extern jl_mutex_t global_roots_lock;
+extern jl_mutex_t emitted_roots_lock;
 extern jl_mutex_t profile_show_peek_cond_lock;
 extern jl_mutex_t jl_typeinf_lock;
 
@@ -668,6 +669,7 @@ static void init_global_mutexes(void) {
     JL_MUTEX_INIT(&session_roots_lock, "session_roots_lock");
     JL_MUTEX_INIT(&newly_inferred_mutex, "newly_inferred_mutex");
     JL_MUTEX_INIT(&global_roots_lock, "global_roots_lock");
+    JL_MUTEX_INIT(&emitted_roots_lock, "emitted_roots_lock");
     JL_MUTEX_INIT(&typecache_lock, "typecache_lock");
     JL_MUTEX_INIT(&profile_show_peek_cond_lock, "profile_show_peek_cond_lock");
     JL_MUTEX_INIT(&jl_typeinf_lock, "jl_typeinf_lock");

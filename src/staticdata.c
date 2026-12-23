@@ -2989,6 +2989,30 @@ JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
     return val;
 }
 
+// What the JIT has emitted and not compiled yet. Its tables (jitlayers.cpp) hold such code by the address of its
+// CodeInstance; the CodeInstance is rooted here until the code is compiled. Without the root, one that nothing else holds (a
+// top-level block that was interrupted, or ended, before it ran) is collected, and a CodeInstance made later at its address
+// runs its code.
+jl_genericmemory_t *jl_emitted_roots;
+jl_mutex_t emitted_roots_lock;
+
+JL_DLLEXPORT void jl_root_emitted(jl_code_instance_t *ci)
+{
+    JL_LOCK(&emitted_roots_lock);
+    if (jl_emitted_roots == NULL)
+        jl_emitted_roots = jl_alloc_memory_any(32);
+    jl_emitted_roots = jl_eqtable_put(jl_emitted_roots, (jl_value_t*)ci, jl_nothing, NULL);
+    JL_UNLOCK(&emitted_roots_lock);
+}
+
+JL_DLLEXPORT void jl_unroot_emitted(jl_code_instance_t **cis, size_t n)
+{
+    JL_LOCK(&emitted_roots_lock);
+    for (size_t i = 0; i < n; i++)
+        jl_eqtable_pop(jl_emitted_roots, (jl_value_t*)cis[i], NULL, NULL);
+    JL_UNLOCK(&emitted_roots_lock);
+}
+
 // Companion to jl_collect_methtable_from_mod: method tables owned by the worklist
 // are serialized without their contents, since all of their (currently valid)
 // methods were collected as extext methods, to be re-added and re-activated on

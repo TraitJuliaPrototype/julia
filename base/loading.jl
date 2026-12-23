@@ -1322,6 +1322,10 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
 
         ignore_native = false
         unlock(require_lock) # temporarily _unlock_ during these operations
+        # An interrupt is held from here until the modules of the image are registered and initialized. The image is
+        # restored in place, once: loaded again after an interrupt in between, it would be relocated twice (a crash), its
+        # code would be valid with no backedges, or its modules would stay uninitialized. Several quick ones force it.
+        sigatomic_begin()
         sv = try
             if ocachepath !== nothing
                 @debug "Loading object cache file $ocachepath for $(repr("text/plain", pkg))"
@@ -1336,6 +1340,7 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
             lock(require_lock)
         end
         if isa(sv, Exception)
+            sigatomic_end()
             return sv
         end
 
@@ -1349,6 +1354,7 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
         for M in restored
             M = M::Module
             if is_root_module(M) && PkgId(M) == pkg
+                sigatomic_end() # before the module is registered as loaded: `using` again finds it, registers it, and runs its callbacks
                 register && register_root_module(M)
                 if timing_imports
                     elapsed_time = time_ns() - t_before
@@ -1358,6 +1364,7 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
                 return M
             end
         end
+        sigatomic_end()
         return ErrorException("Required dependency $(repr("text/plain", pkg)) failed to load from a cache file.")
 
     finally
@@ -1452,17 +1459,29 @@ function register_restored_modules(sv::SimpleVector, pkg::PkgId, path::String)
     get!(PkgOrigin, pkgorigins, pkg).cachepath = path
 
     inits = sv[2]::Vector{Any}
-    if !isempty(inits)
-        unlock(require_lock) # temporarily _unlock_ during these callbacks
-        try
-            for (i, mod) in pairs(inits)
-                run_module_init(mod, i)
-            end
-        finally
-            lock(require_lock)
-        end
-    end
+    isempty(inits) || run_restored_inits(inits)
     return restored
+end
+
+# The modules whose `__init__` an interrupt cut short, or kept from running: the next load runs them first (`__require_prelocked`).
+const interrupted_inits = Vector{Any}()
+
+function run_restored_inits(inits::Vector{Any})
+    assert_havelock(require_lock)
+    unlock(require_lock) # temporarily _unlock_ during these callbacks
+    done = 0; cut = false
+    try
+        for (i, mod) in pairs(inits)
+            run_module_init(mod, i)
+            done = i
+        end
+    catch err
+        cut = err isa InterruptException || (err isa InitError && err.error isa InterruptException)
+        rethrow()
+    finally
+        lock(require_lock)
+        cut && append!(interrupted_inits, inits[done+1:end])
+    end
 end
 
 function run_module_init(mod::Module, i::Int=1)
@@ -2196,8 +2215,10 @@ end
                     dep isa Module && continue
                     modpath, modkey, modbuild_id, modcachepath, modstaledeps, modocachepath = dep::Tuple{String, PkgId, UInt128, String, Vector{Any}, Union{Nothing, String}}
                     set_pkgorigin_version_path(modkey, modpath)
+                    sigatomic_begin() # an interrupt is held until the dependency is among `newdeps`, whose callbacks run below
                     dep = _include_from_serialized(modkey, modcachepath, modocachepath, modstaledeps; register = stalecheck)
                     if !isa(dep, Module)
+                        sigatomic_end()
                         @debug "Rejecting cache file $path_to_try because required dependency $modkey failed to load from cache file for $modcachepath." exception=dep
                         @goto check_next_path
                     else
@@ -2205,6 +2226,7 @@ end
                         end_loading(modkey, dep)
                         staledeps[i] = dep
                         push!(newdeps, modkey)
+                        sigatomic_end()
                     end
                 end
                 restored = maybe_loaded_precompile(pkg, newbuild_id)
@@ -2738,6 +2760,7 @@ disable_parallel_precompile::Bool = false
 # Returns `nothing` or the new(ish) module
 function __require_prelocked(pkg::PkgId, env)
     assert_havelock(require_lock)
+    isempty(interrupted_inits) || run_restored_inits(splice!(interrupted_inits, 1:length(interrupted_inits)))
 
     # perform the search operation to select the module file require intends to load
     path = locate_package(pkg, env)
@@ -4526,3 +4549,4 @@ precompile(create_expr_cache, (PkgId, String, String, Nothing, typeof(_concrete_
 # call that passed one on to code compiled for the function's own type (compiler §7.4): in the system image, so that
 # no session compiles it
 precompile(Core._callable_result, (Any, Any)) || @assert false
+precompile(_yield_waiting, (Bool,)) || @assert false  # a waiting task runs it from the runtime, and could not compile it there

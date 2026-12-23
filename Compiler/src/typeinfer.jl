@@ -143,7 +143,7 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
         mi = result.linfo
         # if we aren't cached, we don't need this edge
         # but our caller might, so let's just make it anyways
-        if last(result.valid_worlds) >= validation_world
+        if last(result.valid_worlds) >= validation_world || member_answers_open()
             # if we can record all of the backedges in the global reverse-cache,
             # we can now widen our applicability in the global cache too
             store_backedges(ci, edges)
@@ -240,7 +240,7 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     if max_world >= get_world_counter()
         max_world = typemax(UInt)
     end
-    if max_world == typemax(UInt)
+    if max_world == typemax(UInt) || member_answers_open()
         # if we can record all of the backedges in the global reverse-cache,
         # we can now widen our applicability in the global cache too
         store_backedges(ci, edges)
@@ -916,6 +916,13 @@ function maybe_add_binding_backedge!(b::Core.Binding, edge::Union{Method, CodeIn
     return nothing
 end
 
+# Whether a member's check is still to be answered (compiler §10.4). Code that is not valid in the latest world needs no
+# backedges for the worlds to come, and Julia stores none. But a check that fails ends the code that used the member in
+# every world, and reaches that code's callers by their backedges alone: while an answer is open they are stored whatever
+# world the code is valid in (another task's definition can move the world while it is inferred). Where none is open, each
+# failure so far has ended its code, and the promotion that follows reads that in the edges (`jl_promote_cis_to_current`).
+member_answers_open() = ccall(:jl_member_answers_open, Cint, ()) != 0
+
 function store_backedges(caller::CodeInstance, edges::SimpleVector)
     isa(get_ci_mi(caller).def, Method) || return # don't add backedges to toplevel method instance
 
@@ -1186,7 +1193,7 @@ function codeinst_as_edge(interp::AbstractInterpreter, sv::InferenceState, @nosp
     # deep G2 (compiler §3.2), as for a cached result: a caller that holds this edge reads its bit. An
     # instance whose edges are bindings only carries it, whether or not its code is kept
     set_g2!(ci, edges)
-    if max_world == typemax(UInt)
+    if max_world == typemax(UInt) || member_answers_open()
         # if we can record all of the backedges in the global reverse-cache,
         # we can now widen our applicability in the global cache too
         # TODO: this should probably come after we decide this edge is even useful

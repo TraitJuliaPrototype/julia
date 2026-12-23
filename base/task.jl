@@ -1181,6 +1181,29 @@ function yield()
     end
 end
 
+# One turn of a task that waits for a member's check (`member_wait_yield` in src/gf.c), which any call may reach. As `yield`,
+# but for two things:
+# - An interrupt inside `yield` can leave the running task in its thread's queue; each later `yield` of it throws. A task
+#   that runs is not queued, so it is taken out first.
+# - Where `shared`, the next task is one from the threads' shared queue. A task that stays on its thread finds that thread's
+#   own tasks first, itself among them, and would never reach a check's task in the shared one. The caller takes turns.
+function _yield_waiting(shared::Bool)
+    ct = current_task()
+    W = workqueue_for(Threads.threadid())
+    ct.queue === W.queue && list_deletefirst!(W, ct)
+    enq_work(ct)
+    try
+        t = shared ? Partr.multiq_deletemin() : nothing
+        t === nothing && return wait()
+        record_running_time!(ct)
+        set_next_task(t)
+        return try_yieldto(ensure_rescheduled)
+    catch
+        q = ct.queue; q === nothing || list_deletefirst!(q::IntrusiveLinkedList{Task}, ct)
+        rethrow()
+    end
+end
+
 @inline set_next_task(t::Task) = ccall(:jl_set_next_task, Cvoid, (Any,), t)
 
 """
