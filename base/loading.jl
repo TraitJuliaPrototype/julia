@@ -1257,7 +1257,7 @@ function find_all_in_cache_path(pkg::PkgId, DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT
         function sort_by(path)
             # when using pkgimages, consider those cache files first
             pkgimage = if JLOptions().use_pkgimages != 0
-                io = open(path, "r")
+                io = open(path, "r"; lock = false)
                 try
                     if iszero(isvalid_cache_header(io))
                         false
@@ -1999,7 +1999,7 @@ associated cache is relocatable.
 function isrelocatable(pkg::PkgId)
     path = compilecache_freshest_path(pkg; verify_checksums=false)
     isnothing(path) && return false
-    io = open(path, "r")
+    io = open(path, "r"; lock = false)
     try
         iszero(isvalid_cache_header(io)) && throw(ArgumentError("Incompatible header in cache file $path."))
         _, (includes, includes_srcfiles, _), _... = _parse_cache_header(io, path)
@@ -2017,8 +2017,10 @@ function isrelocatable(pkg::PkgId)
     return true
 end
 
+# The cache files, and the files whose checksums are compared, are opened with `lock = false`: one task uses the stream. An
+# interrupt in a locked read leaves the stream's lock held, and at the process's exit its finalizer waits for that for ever.
 function parse_cache_buildid(cachepath::String)
-    f = open(cachepath, "r")
+    f = open(cachepath, "r"; lock = false)
     try
         checksum = isvalid_cache_header(f)
         iszero(checksum) && throw(ArgumentError("Incompatible header in cache file $cachepath."))
@@ -2064,7 +2066,7 @@ end
 function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union{Nothing, String})
     assert_havelock(require_lock)
     local depmodnames
-    io = open(path, "r")
+    io = open(path, "r"; lock = false)
     try
         iszero(isvalid_cache_header(io)) && return ArgumentError("Incompatible header in cache file $path.")
         _, (includes, _, _), depmodnames, _, _, clone_targets, _ = parse_cache_header(io, path)
@@ -2381,7 +2383,7 @@ function _include_dependency!(dep_list::Vector{Any}, track_dependencies::Bool,
     else
         @lock require_lock begin
             if track_content
-                hash = (isdir(path) ? _crc32c(join(readdir(path))) : open(_crc32c, path, "r"))::UInt32
+                hash = (isdir(path) ? _crc32c(join(readdir(path))) : open(_crc32c, path, "r"; lock = false))::UInt32
                 # use mtime=-1.0 here so that fsize==0 && mtime==0.0 corresponds to a missing include_dependency
                 push!(dep_list, (mod, path, UInt64(filesize(path)), hash, -1.0))
             else
@@ -3441,13 +3443,13 @@ function compilecache(pkg::PkgId, path::String, internal_stderr::IO = stderr, in
 
             # append checksum for so to the end of the .ji file:
             crc_so = if cache_objects
-                open(_crc32c, tmppath_so, "r")
+                open(_crc32c, tmppath_so, "r"; lock = false)
             else
                 UInt32(0)
             end
 
             # append extra crc to the end of the .ji file:
-            open(tmppath, "r+") do f
+            open(tmppath, "r+"; lock = false) do f
                 if iszero(isvalid_cache_header(f))
                     error("Incompatible header for $(repr("text/plain", pkg)) in new cache file $(repr(tmppath)).")
                 end
@@ -3555,7 +3557,7 @@ function isvalid_pkgimage_crc(f::IOStream, ocachefile::String)
     seekstart(f) # TODO necessary
     seek(f, filesize(f) - 8)
     expected_crc_so = read(f, UInt32)
-    crc_so = open(_crc32c, ocachefile, "r")
+    crc_so = open(_crc32c, ocachefile, "r"; lock = false)
     expected_crc_so == crc_so
 end
 
@@ -3763,7 +3765,7 @@ function parse_cache_header(f::IO, cachefile::AbstractString)
 end
 
 function parse_cache_header(cachefile::String)
-    io = open(cachefile, "r")
+    io = open(cachefile, "r"; lock = false)
     try
         iszero(isvalid_cache_header(io)) && throw(ArgumentError("Incompatible header in cache file $cachefile."))
         ret = parse_cache_header(io, cachefile)
@@ -3775,7 +3777,7 @@ end
 
 preferences_blob(f::IO, cachefile::AbstractString) = parse_cache_header(f, cachefile)[5]
 function preferences_blob(cachefile::String)
-    io = open(cachefile, "r")
+    io = open(cachefile, "r"; lock = false)
     try
         if iszero(isvalid_cache_header(io))
             throw(ArgumentError("Incompatible header in cache file $cachefile."))
@@ -3792,7 +3794,7 @@ function cache_dependencies(f::IO, cachefile::AbstractString)
 end
 
 function cache_dependencies(cachefile::String)
-    io = open(cachefile, "r")
+    io = open(cachefile, "r"; lock = false)
     try
         iszero(isvalid_cache_header(io)) && throw(ArgumentError("Incompatible header in cache file $cachefile."))
         return cache_dependencies(io, cachefile)
@@ -3832,7 +3834,7 @@ function _read_dependency_src(io::IO, filename::AbstractString, includes::Vector
 end
 
 function read_dependency_src(cachefile::String, filename::AbstractString)
-    io = open(cachefile, "r")
+    io = open(cachefile, "r"; lock = false)
     try
         iszero(isvalid_cache_header(io)) && throw(ArgumentError("Incompatible header in cache file $cachefile."))
         return read_dependency_src(io, cachefile, filename)
@@ -4157,7 +4159,7 @@ function any_includes_stale(includes::Vector{CacheHeaderIncludes}, cachefile::St
             if !isdir(fstat) && filemode(fstat) & 0o222 == 0 && in_package_store(f)
                 continue
             end
-            hash = isdir(fstat) ? _crc32c(join(readdir(f))) : open(_crc32c, f, "r")
+            hash = isdir(fstat) ? _crc32c(join(readdir(f))) : open(_crc32c, f, "r"; lock = false)
             if hash != hash_req
                 @debug "Rejecting stale cache file $cachefile because hash of $f has changed (hash $hash, before $hash_req)"
                 record_reason(reasons, "file content changed")
@@ -4227,7 +4229,7 @@ end
                                           verify_checksums::Bool=true)
     # n.b.: this function does nearly all of the file validation, not just those checks related to stale, so the name is potentially unclear
     io = try
-        open(cachefile, "r")
+        open(cachefile, "r"; lock = false)
     catch ex
         ex isa IOError || ex isa SystemError || rethrow()
         @debug "Rejecting cache file $cachefile for $modkey because it could not be opened" isfile(cachefile)
