@@ -1122,8 +1122,11 @@ JL_DLLEXPORT jl_value_t *jl_type_unionall(jl_tvar_t *v, jl_value_t *body)
 // the other, is no question about identity: `Tuple{Union{X, Y}}` is not `Tuple{X}`, whoever is in the sets.
 static int types_equal_declared(jl_value_t *a, jl_value_t *b)
 {
+    // (memberships only add equalities: the usual question first, so that types without a set pay nothing for a "no")
+    if (!jl_types_equal(a, b))
+        return 0;
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
-        return jl_types_equal(a, b);
+        return 1;
     return jl_subtype_declared(a, b) && jl_subtype_declared(b, a);
 }
 
