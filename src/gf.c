@@ -6307,7 +6307,7 @@ static int membership_entry_satisfied(jl_value_t *member, jl_value_t *set_instan
     return r;
 }
 
-static void membership_unorder_sets(jl_value_t *member, jl_array_t *derived, jl_array_t *reached, jl_array_t *sets, size_t world);
+static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, size_t world);
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
@@ -6404,7 +6404,9 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     // a set that joins a set reverses an order made before: `Union{X, A}` came before the set Z by its closed part A, and Z
     // comes before it once Z is in X. The insertions recorded the order of then (finding 495): the pairs of methods at the
     // two sides are updated as at a removal
-    membership_unorder_sets(member, derived, derived == dkept ? unheld : sets, sets, entry_min_world - 1);
+    jl_value_t *muw = jl_unwrap_unionall(member);
+    if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
+        membership_removal_unorder(member, sets, entry_min_world - 1);
     jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
     shadow_cur_member = NULL;
     shadow_cur_set = NULL;
@@ -7036,23 +7038,6 @@ static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, siz
     JL_GC_POP();
 }
 
-static int is_open_set(jl_value_t *t) JL_NOTSAFEPOINT
-{
-    t = jl_unwrap_unionall(t);
-    return jl_is_datatype(t) && ((jl_datatype_t*)t)->name->open_set;
-}
-
-// The step for a walked membership of a set, in `sets`, and for each derived pattern that is a set (`P{T} where T<:X` in
-// `Y`), in the sets its search `reached`
-static void membership_unorder_sets(jl_value_t *member, jl_array_t *derived, jl_array_t *reached, jl_array_t *sets, size_t world)
-{
-    if (is_open_set(member))
-        membership_removal_unorder(member, sets, world);
-    for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
-        if (is_open_set(jl_array_ptr_ref(derived, k)))
-            membership_removal_unorder(jl_array_ptr_ref(derived, k), reached, world);
-}
-
 JL_DLLEXPORT void jl_membership_removal_walk(jl_value_t *member, jl_value_t *set_instance, size_t world)
 {
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
@@ -7068,7 +7053,9 @@ JL_DLLEXPORT void jl_membership_removal_walk(jl_value_t *member, jl_value_t *set
     for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
         membership_removal_walk_one(jl_array_ptr_ref(derived, k), jl_array_ptr_ref(derived, k + 1), world, 1);
     // a set taken back out of a set: the pairs of methods its removal unorders (H4)
-    membership_unorder_sets(member, derived, sets, sets, world);
+    jl_value_t *muw = jl_unwrap_unionall(member);
+    if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
+        membership_removal_unorder(member, sets, world);
     JL_GC_POP();
 }
 
