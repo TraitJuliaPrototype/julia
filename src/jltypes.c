@@ -2067,28 +2067,27 @@ static int field_of_parameters(jl_datatype_t *decl, size_t i) JL_NOTSAFEPOINT
 }
 
 // The two bits of `dt`, from those of its declaration (its bounds, its supertype, its fields) and of its parameters. A
-// type made before its declaration has its supertype and fields has both: what they ask is not known yet
+// type has both while its declaration has no supertype or no fields: what they ask is not known yet
 // (`jl_add_declared_bounds` settles those it finds). Whether a bit changed.
 static int memoize_bounds(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
     jl_datatype_t *decl = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
-    int open, param, last_open = dt->applies_open_bounds, last_param = dt->applies_param_bounds;
-    if (decl == dt) {
+    int last_open = dt->applies_open_bounds, last_param = dt->applies_param_bounds;
+    int open = decl->super == NULL || decl->types == NULL, param = open;
+    if (!open && decl == dt) {
         dt->applies_open_bounds = dt->applies_param_bounds = 0; // (its wrapper's body)
-        jl_value_t *super = dt->super == NULL ? (jl_value_t*)jl_any_type : (jl_value_t*)dt->super;
-        open = jl_applies_bounds(dt->name->wrapper, 0) || jl_applies_bounds(super, 0);
-        param = jl_applies_bounds(dt->name->wrapper, 1) || jl_applies_bounds(super, 1);
-        for (size_t i = 0; dt->types != NULL && i < jl_svec_len(dt->types) && !(open && param); i++) {
+        open = jl_applies_bounds(dt->name->wrapper, 0) || jl_applies_bounds((jl_value_t*)dt->super, 0);
+        param = jl_applies_bounds(dt->name->wrapper, 1) || jl_applies_bounds((jl_value_t*)dt->super, 1);
+        for (size_t i = 0; i < jl_svec_len(dt->types) && !(open && param); i++) {
             if (!field_of_parameters(dt, i))
                 continue;
             open |= jl_applies_bounds(jl_svecref(dt->types, i), 0);
             param |= jl_applies_bounds(jl_svecref(dt->types, i), 1);
         }
     }
-    else {
-        int unknown = decl->super == NULL || decl->types == NULL;
-        param = unknown || decl->applies_param_bounds;
-        open = unknown || decl->applies_open_bounds || (param && dt->has_open_set);
+    else if (!open) {
+        param = decl->applies_param_bounds;
+        open = decl->applies_open_bounds || (param && dt->has_open_set);
     }
     for (size_t i = 0; i < jl_nparams(dt) && !(open && param); i++) {
         open |= jl_applies_bounds(jl_tparam(dt, i), 0);
@@ -2217,64 +2216,92 @@ static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, siz
 // The type cache holds a type from the first application on, but the answer to `Foo{S}` is the world's: a bound
 // at a set is asked by each application, whether or not the type exists, and inference notes what was asked.
 
-// Collect the types in `t`, and in their supertypes and fields, that name the type `decl` declares, into `found`;
-// whether `t` does. All have a bit set, by `memoize_bounds`, while `decl` had no supertype or no fields.
-static int collect_naming(jl_value_t *t, jl_datatype_t *decl, arraylist_t *seen, arraylist_t *found)
+// Collect in `seen` the types with a bit set in `t`, in their parameters, supertypes and fields, but the type `decl`
+// declares
+static void collect_asking(jl_value_t *t, jl_datatype_t *decl, arraylist_t *seen)
 {
-    int names = 0;
-    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
-        names |= collect_naming(((jl_unionall_t*)t)->var->lb, decl, seen, found) |
-                 collect_naming(((jl_unionall_t*)t)->var->ub, decl, seen, found);
-    if (jl_is_uniontype(t))
-        return names | collect_naming(((jl_uniontype_t*)t)->a, decl, seen, found) |
-               collect_naming(((jl_uniontype_t*)t)->b, decl, seen, found);
-    if (jl_is_vararg(t))
-        return names | (((jl_vararg_t*)t)->T != NULL && collect_naming(((jl_vararg_t*)t)->T, decl, seen, found));
-    if (t == (jl_value_t*)decl)
-        return 1;
-    if (!jl_is_datatype(t) || !(((jl_datatype_t*)t)->applies_open_bounds || ((jl_datatype_t*)t)->applies_param_bounds))
-        return names;
-    for (size_t i = 0; i < seen->len; i++) {
-        if (seen->items[i] != (void*)t)
-            continue;
-        for (i = 0; i < found->len; i++)
-            names |= found->items[i] == (void*)t;
-        return names;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        collect_asking(((jl_unionall_t*)t)->var->lb, decl, seen);
+        collect_asking(((jl_unionall_t*)t)->var->ub, decl, seen);
     }
+    if (jl_is_uniontype(t)) {
+        collect_asking(((jl_uniontype_t*)t)->a, decl, seen);
+        collect_asking(((jl_uniontype_t*)t)->b, decl, seen);
+        return;
+    }
+    if (jl_is_vararg(t)) {
+        if (((jl_vararg_t*)t)->T != NULL)
+            collect_asking(((jl_vararg_t*)t)->T, decl, seen);
+        return;
+    }
+    if (t == (jl_value_t*)decl || !jl_is_datatype(t) ||
+        !(((jl_datatype_t*)t)->applies_open_bounds || ((jl_datatype_t*)t)->applies_param_bounds))
+        return;
+    for (size_t i = 0; i < seen->len; i++)
+        if (seen->items[i] == (void*)t)
+            return;
     arraylist_push(seen, t);
     jl_datatype_t *dt = (jl_datatype_t*)t;
-    int own = dt->name == decl->name;
     for (size_t i = 0; i < jl_nparams(dt); i++)
-        own |= collect_naming(jl_tparam(dt, i), decl, seen, found);
+        collect_asking(jl_tparam(dt, i), decl, seen);
     if (dt->super != NULL)
-        collect_naming((jl_value_t*)dt->super, decl, seen, found);
+        collect_asking((jl_value_t*)dt->super, decl, seen);
     for (size_t i = 0; dt->types != NULL && dt->name != jl_tuple_typename && i < jl_svec_len(dt->types); i++)
-        collect_naming(jl_svecref(dt->types, i), decl, seen, found);
-    if (own)
-        arraylist_push(found, t);
-    return names | own;
+        collect_asking(jl_svecref(dt->types, i), decl, seen);
+}
+
+// Whether `t` names the type `decl` declares, or one of the first `n` types of `found`
+static int names_found(jl_value_t *t, jl_datatype_t *decl, arraylist_t *found, size_t n) JL_NOTSAFEPOINT
+{
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
+        if (names_found(((jl_unionall_t*)t)->var->lb, decl, found, n) || names_found(((jl_unionall_t*)t)->var->ub, decl, found, n))
+            return 1;
+    if (jl_is_uniontype(t))
+        return names_found(((jl_uniontype_t*)t)->a, decl, found, n) || names_found(((jl_uniontype_t*)t)->b, decl, found, n);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T != NULL && names_found(((jl_vararg_t*)t)->T, decl, found, n);
+    if (!jl_is_datatype(t))
+        return 0;
+    if (((jl_datatype_t*)t)->name == decl->name)
+        return 1;
+    for (size_t i = 0; i < n; i++)
+        if (found->items[i] == (void*)t)
+            return 1;
+    return 0;
 }
 
 // A declaration has its supertype (`_setsuper!`), then its fields (`_typebody!`): what they ask, the type asks. The types
-// they are made of can name the declared type itself (`Foo <: AbstractFoo{Foo}`, a field `Vector{Node{T}}`): their bits
-// are settled with its own, from none up.
+// they are made of can name the declared type itself (`Foo <: AbstractFoo{Foo}`, a field `Vector{Node{T}}`), and have both
+// bits set: they are settled with its own, from none up. No other thread can have them yet.
 void jl_add_declared_bounds(jl_datatype_t *dt)
 {
-    arraylist_t seen, found;
-    arraylist_new(&seen, 0);
+    arraylist_t found;
     arraylist_new(&found, 0);
-    collect_naming((jl_value_t*)dt->super, dt, &seen, &found);
+    collect_asking((jl_value_t*)dt->super, dt, &found);
     for (size_t i = 0; dt->types != NULL && i < jl_svec_len(dt->types); i++)
-        collect_naming(jl_svecref(dt->types, i), dt, &seen, &found);
-    for (size_t i = 0; i < found.len; i++)
+        collect_asking(jl_svecref(dt->types, i), dt, &found);
+    size_t n = 0, last;
+    do { // those that name the declared type, to the front
+        last = n;
+        for (size_t i = n; i < found.len; i++) {
+            jl_datatype_t *t = (jl_datatype_t*)found.items[i];
+            int names = t->name == dt->name;
+            for (size_t j = 0; j < jl_nparams(t) && !names; j++)
+                names = names_found(jl_tparam(t, j), dt, &found, n);
+            if (names) {
+                found.items[i] = found.items[n];
+                found.items[n++] = (void*)t;
+            }
+        }
+    } while (n != last);
+    for (size_t i = 0; i < n; i++)
         ((jl_datatype_t*)found.items[i])->applies_open_bounds = ((jl_datatype_t*)found.items[i])->applies_param_bounds = 0;
     int changed;
     do {
         changed = memoize_bounds(dt);
-        for (size_t i = 0; i < found.len; i++)
+        for (size_t i = 0; i < n; i++)
             changed |= memoize_bounds((jl_datatype_t*)found.items[i]);
     } while (changed);
-    arraylist_free(&seen);
     arraylist_free(&found);
 }
 
