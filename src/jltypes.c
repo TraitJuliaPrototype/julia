@@ -2073,16 +2073,17 @@ static int memoize_bounds(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
     jl_datatype_t *decl = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
     int last_open = dt->applies_open_bounds, last_param = dt->applies_param_bounds;
-    int open = decl->super == NULL || decl->types == NULL, param = open;
+    jl_svec_t *fields = decl->types;
+    int open = decl->super == NULL || fields == NULL, param = open;
     if (!open && decl == dt) {
         dt->applies_open_bounds = dt->applies_param_bounds = 0; // (its wrapper's body)
         open = jl_applies_bounds(dt->name->wrapper, 0) || jl_applies_bounds((jl_value_t*)dt->super, 0);
         param = jl_applies_bounds(dt->name->wrapper, 1) || jl_applies_bounds((jl_value_t*)dt->super, 1);
-        for (size_t i = 0; i < jl_svec_len(dt->types) && !(open && param); i++) {
+        for (size_t i = 0; fields != NULL && i < jl_svec_len(fields) && !(open && param); i++) {
             if (!field_of_parameters(dt, i))
                 continue;
-            open |= jl_applies_bounds(jl_svecref(dt->types, i), 0);
-            param |= jl_applies_bounds(jl_svecref(dt->types, i), 1);
+            open |= jl_applies_bounds(jl_svecref(fields, i), 0);
+            param |= jl_applies_bounds(jl_svecref(fields, i), 1);
         }
     }
     else if (!open) {
