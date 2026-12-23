@@ -1754,8 +1754,9 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     # We know the apply_type is well formed. Otherwise our rt would have been
     # Bottom (or Type).
     (headtype === Union) && return true
-    # a constant result rests on the edges of what its bounds asked (`noted_apply_type`)
-    isa(rt, Const) && return true
+    # a constant result rests on the edges of what its bounds asked (`noted_apply_type`). Of parameters that are split
+    # (`apply_type_tfunc`) it is the answer of those that do not raise, and says nothing about the others
+    isa(rt, Const) && unionsplitcost(𝕃, argtypes) ≤ 1 && return true
     # else a bound that asks an open set proves nothing: the answer changes with the world (compiler §4.8)
     application_asks(headtype, argtypes) && return false
     u = headtype
