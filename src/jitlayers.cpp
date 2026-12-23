@@ -643,7 +643,7 @@ static void complete_emit(jl_code_instance_t *edge) JL_NOTSAFEPOINT_LEAVE JL_NOT
 
 
 // set the invoke field for codeinst (and all deps, and assist with other pending work from other threads) now
-static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
+static void compile_codeinst_now(jl_code_instance_t *codeinst, SmallVectorImpl<jl_code_instance_t*> &linked)
 {
     jl_unique_gcsafe_lock lock(engine_lock);
     if (!invokenames.count(codeinst))
@@ -784,12 +784,21 @@ static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
             invokenames.erase(it);
             complete_graph.erase(this_code);
         }
+        linked.append(linkready.begin(), linkready.end());
         linkready.clear();
         engine_wait.notify_all();
     }
     else while (threads_in_compiler_phase) {
         lock.wait(engine_wait);
     }
+}
+
+static void jl_compile_codeinst_now(jl_code_instance_t *codeinst)
+{
+    SmallVector<jl_code_instance_t*,0> linked;
+    compile_codeinst_now(codeinst, linked);
+    if (!linked.empty())
+        jl_unroot_emitted(linked.data(), linked.size());
 }
 
 void jl_add_code_in_flight(StringRef name, jl_code_instance_t *codeinst, const DataLayout &DL) JL_NOTSAFEPOINT_LEAVE JL_NOTSAFEPOINT_ENTER;
@@ -827,9 +836,18 @@ static void emit_codeinst_to_jit(
     { // drop lock before acquiring engine_lock
         auto release = std::move(params.tsctx_lock);
     }
+    jl_root_emitted(codeinst); // until it is compiled: the tables hold its address
+    struct Unroot { // outlives `lock`
+        jl_code_instance_t *ci = nullptr;
+        ~Unroot() { if (ci) jl_unroot_emitted(&ci, 1); }
+    } unroot;
     jl_unique_gcsafe_lock lock(engine_lock);
-    if (invokenames.count(codeinst) || jl_is_compiled_codeinst(codeinst))
+    if (invokenames.count(codeinst))
         return; // destroy everything
+    if (jl_is_compiled_codeinst(codeinst)) {
+        unroot.ci = codeinst;
+        return;
+    }
     const std::string &specf = decls.specFunctionObject;
     const std::string &f = decls.functionObject;
     assert(!f.empty());
@@ -899,6 +917,7 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
     if (jl_atomic_load_relaxed(&unspec->invoke) != NULL) {
         return;
     }
+    JL_SIGATOMIC_BEGIN();
     auto ct = jl_current_task;
     bool timed = (ct->reentrant_timing & 1) == 0;
     if (timed)
@@ -952,6 +971,7 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
         }
         ct->reentrant_timing &= ~1ull;
     }
+    JL_SIGATOMIC_END();
 }
 
 

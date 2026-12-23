@@ -756,10 +756,6 @@ JL_DLLEXPORT jl_value_t *jl_toplevel_eval_flex(jl_module_t *JL_NONNULL m, jl_val
             ci = jl_type_infer(mfunc, world, SOURCE_MODE_ABI, jl_options.trim);
             while (thk0 != NULL && ci != NULL &&
                    jl_atomic_load_relaxed(&ci->max_world) < jl_atomic_load_relaxed(&ci->min_world)) {
-                // inference has emitted the ended block, and the JIT keeps emitted code by the address of its CodeInstance,
-                // which it does not root, until the code is compiled: never, for a block that does not run. Its instance
-                // stays, or one made later at its address would run the ended block's code
-                jl_as_global_root((jl_value_t*)ci, 1);
                 thk = thk0;
                 thk0 = (jl_code_info_t*)jl_copy_ast((jl_value_t*)thk);
                 mfunc = jl_method_instance_for_thunk(thk, m);
