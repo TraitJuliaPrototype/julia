@@ -542,7 +542,7 @@ static void member_ended_at_fill(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
 // whether code may rest on a member that has no answer (above). The list is read before the count: a drain raises the
 // count and then takes the notes, so a reader that finds them taken finds the drain counted.
-STATIC_INLINE int member_queue_active(void)
+STATIC_INLINE int member_queue_active(void) JL_NOTSAFEPOINT
 {
     jl_array_t *l = jl_atomic_load_acquire((_Atomic(jl_array_t*)*)&jl_member_pending);
     return (l != NULL && jl_array_nrows(l) > 0) || jl_atomic_load_acquire(&member_checks_running) > 0;
