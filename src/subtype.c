@@ -2054,6 +2054,16 @@ JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
     return r;
 }
 
+// Equality inside an invariant parameter: by the declared types (compiler §4.5, §4.9).
+int jl_types_equal_declared(jl_value_t *a, jl_value_t *b)
+{
+    if (!jl_types_equal(a, b))
+        return 0;
+    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
+        return 1;
+    return jl_subtype_declared(a, b) && jl_subtype_declared(b, a);
+}
+
 // forward-looking conservative predicate for the inference lattice and the
 // compiler's negative folds (compiler §4.7, §4.8): could a future declaration make
 // S (or something structurally inside it) a subtype of X? Conservatively true is
@@ -2882,6 +2892,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     jl_varbinding_t *vb = lookup(e, v);
     if (e->intersection && vb != NULL && vb->lb == vb->ub && jl_is_typevar(vb->lb))
         return equal_var((jl_tvar_t *)vb->lb, x, e);
+    // an invariant position met before gave the variable its one value: another one asks for the same declared type
+    int fixed = vb != NULL && vb->existential && !e->intersection && vb->occurs_inv && obviously_egal(vb->lb, vb->ub);
     record_var_occurrence(vb, e, 2);
     if (vb == NULL)
         return e->ignore_free || (
@@ -2892,6 +2904,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
                local_forall_exists_subtype(vb->ub, x, e, 0, 0);
     if (vb->lb == x)
         return var_lt(v, x, e, 0);
+    if (fixed && (jl_has_open_set_in(x) || jl_has_open_set_in(vb->ub)) && !jl_has_free_typevars(x) && !jl_has_free_typevars(vb->ub))
+        return jl_types_equal_declared(vb->ub, x);
     if (!subtype_ccheck(x, vb->ub, e, vb))
         return 0;
     jl_value_t *lb = simple_join(vb->lb, x);
@@ -3722,7 +3736,7 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
             if (jl_is_concrete_type(t))
                 return 0;
             if (jl_is_type_type(t))
-                return jl_types_equal(x, jl_tparam0(t));
+                return jl_types_equal_declared(x, jl_tparam0(t));   // (`Type`'s parameter is invariant; compiler §4.5)
             jl_value_t *t2 = jl_unwrap_unionall(t);
             if (jl_is_datatype(t2)) {
                 if (((jl_datatype_t*)t2)->name == jl_type_typename) {

@@ -139,7 +139,7 @@ static int sig_match_by_type_simple(jl_value_t **types, size_t n, jl_tupletype_t
                         !jl_subtype(jl_tparam0(a), ((jl_tvar_t*)tp0)->ub))
                         return 0;
                 }
-                else if (!jl_types_equal(jl_tparam0(a), tp0)) {
+                else if (!jl_types_equal_declared(jl_tparam0(a), tp0)) {
                     return 0;
                 }
             }
@@ -236,7 +236,7 @@ static inline int sig_match_simple(jl_value_t *arg1, jl_value_t **args, size_t n
                         dt = (jl_datatype_t*)((jl_unionall_t*)dt)->body;
                     if (jl_is_datatype(da) && jl_is_datatype(dt) && da->name != dt->name)
                         return 0;
-                    if (!jl_types_equal(a, tp0))
+                    if (!jl_types_equal_declared(a, tp0))
                         return 0;
                 }
             }
