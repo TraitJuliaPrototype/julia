@@ -2497,8 +2497,7 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
 // where they do not.
 int jl_instance_holds(jl_value_t *t, jl_value_t **given, size_t n)
 {
-    // (while the order of two signatures is asked no type's membership counts, compiler §5.2: the set's own entry does)
-    if (jl_membership_order_mode() || !jl_applies_bounds(t, 0))
+    if (!jl_applies_bounds(t, 0))
         return 1;
     volatile int holds = 0;
     JL_TRY {
