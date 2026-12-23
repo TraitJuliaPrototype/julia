@@ -1431,7 +1431,7 @@ static int subtype_entry_body(jl_value_t *x, jl_value_t *pat, jl_value_t *inst, 
         if (b->lb == b->ub || (jl_is_type(b->lb) && jl_is_type(b->ub) && obviously_egal(b->lb, b->ub)))
             inst = jl_substitute_var_nothrow(inst, b->var, b->lb, 1);
     }
-    int ans = inst != NULL && subtype_entry_instance(inst, y, e, param);
+    int ans = inst != NULL && jl_application_holds(inst) && subtype_entry_instance(inst, y, e, param);
     JL_GC_POP();
     return ans;
 }
@@ -2032,12 +2032,31 @@ static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *t
     }
 }
 
+// the sets at which the bounds of the applications in `t` ask (`P{T}` with `P{E<:X}`: `X`), and those it names there
+static void asked_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
+{
+    if (t == NULL || !jl_applies_bounds(t, 0))
+        return;
+    t = jl_unwrap_unionall(t);
+    if (jl_is_uniontype(t)) {
+        asked_sets_in(((jl_uniontype_t*)t)->a, out);
+        asked_sets_in(((jl_uniontype_t*)t)->b, out);
+    }
+    if (!jl_is_datatype(t))
+        return;
+    open_sets_in(((jl_datatype_t*)t)->name->wrapper, out);
+    open_sets_in(t, out);
+    for (size_t i = 0; i < jl_nparams(t); i++)
+        asked_sets_in(jl_tparam(t, i), out);
+}
+
 // The entries a positive answer `S <: X` may rest on in `world` (compiler §3.1, §4.8): each
 // entry live there, on a TypeName reachable from S or X, whose set reaches an open set that S or
 // X names. A lower bound turns the question around: in `Ref{Y} <: Ref{T} where T >: Z` the walk
 // asks `Z <: Y`, the member in X and the set in S; so both sides are read, both bounds of each
 // variable. Inference records them in the code's record when it folds the answer, and bounds the
-// code's worlds by theirs. Empty where neither side reaches one.
+// code's worlds by theirs. Empty where neither side reaches one. An entry whose pattern is bounded by a set holds for S
+// by others, at that set: `Vector{S} <: Q` by `Q Vector{T} where T<:R` rests on `S` in `R` too, at any depth.
 JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X, size_t world)
 {
     arraylist_t targets, out, seen;
@@ -2046,9 +2065,15 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     arraylist_new(&seen, 0);
     open_sets_in(X, &targets);
     open_sets_in(S, &targets);
-    if (targets.len > 0) {
+    for (size_t n = 0; n < targets.len; ) {
+        n = targets.len;
+        out.len = seen.len = 0;
         membership_entries_visit(S, world, &targets, &out, &seen);
         membership_entries_visit(X, world, &targets, &out, &seen);
+        for (size_t i = 0; i < out.len; i++) {
+            open_sets_in(((jl_membership_t*)out.items[i])->member, &targets);
+            asked_sets_in(((jl_membership_t*)out.items[i])->instance, &targets);
+        }
     }
     jl_svec_t *r = jl_alloc_svec_uninit(out.len);
     for (size_t i = 0; i < out.len; i++)
@@ -5105,7 +5130,7 @@ static jl_value_t *membership_instance(jl_value_t *x, jl_membership_t *en)
             env[n] = ((jl_unionall_t*)env[n])->body;
         env[n] = jl_substitute_var_nothrow(env[n], v, env[k], 1);
     }
-    jl_value_t *inst = env[n];
+    jl_value_t *inst = env[n] != NULL && jl_application_holds(env[n]) ? env[n] : NULL;
     JL_GC_POP();
     return inst;
 }

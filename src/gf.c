@@ -5153,13 +5153,13 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
 // sets to walk: set_instance plus its superset closure, over the §1 entry lists
 // on each visited set's own TypeName: an entry (M, Y) naming a visited S with
 // S <: M witnesses S ⊆ M ⊆ Y, so Y joins the walk too. Lists are tiny and
-// jl_declare_membership refuses set-in-set cycles (§1); seen-through-`sets`
-// dedup and the caps are belts.
+// jl_declare_membership refuses set-in-set cycles (§1). Each entry's instance joins
+// once, so the walk ends, however long the chain of sets is.
 static void membership_superset_sets(jl_value_t *set_instance, size_t entry_min_world, jl_array_t *sets)
 {
     jl_array_ptr_1d_push(sets, set_instance);
     size_t i = 0;
-    while (i < jl_array_nrows(sets) && jl_array_nrows(sets) < 16) {
+    while (i < jl_array_nrows(sets)) {
         jl_value_t *S = jl_array_ptr_ref(sets, i++);
         jl_value_t *Suw = jl_unwrap_unionall(S);
         if (!jl_is_datatype(Suw))
@@ -6148,7 +6148,9 @@ JL_DLLEXPORT jl_value_t *jl_membership_replay_sigs(jl_value_t *member, jl_value_
 
 // The memberships through a pattern bounded by a set (compiler §5.5): an entry whose pattern's variable has a
 // bound that names one of `sets` (`Compiled{Z} where Z <: X`, the library's kept forms) puts under its own set
-// the pattern's types whose parameter is under the bound, which the membership being walked changes. Appends
+// the pattern's types whose parameter is under the bound, which the membership being walked changes. So does a pattern
+// with the set at a covariant place (`Tuple{X}`), and an entry whose set applies a type with a bound at a set to the
+// pattern's variable (`P{T} Vector{T} where T`, with `P{E<:X}`): such an entry is taken at every set. Appends
 // [member, instance, ...] for each such entry live in `world` but the membership itself, and adds the sets each
 // entry's instance joins to `sets`, until a pass over the entries adds none: the entries are finite and each is
 // taken once, so the search ends with all of them, however many there are.
@@ -6171,20 +6173,17 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
                 jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref((jl_array_t*)list, i);
                 if (en->min_world > world || jl_atomic_load_relaxed(&en->max_world) < world)
                     continue;
-                if (!jl_is_unionall(en->member) || (en->member == member0 && en->instance == inst0))
+                int bounded = jl_applies_bounds(en->instance, 0);
+                if (!(bounded || jl_has_open_set_in(en->member)) || (en->member == member0 && en->instance == inst0))
                     continue;
                 int seen = 0;
                 for (size_t k = 0; k + 1 < jl_array_nrows(out) && !seen; k += 2)
                     seen = jl_array_ptr_ref(out, k) == en->member && jl_array_ptr_ref(out, k + 1) == en->instance;
                 if (seen)
                     continue;
-                int bounded = 0;
-                for (jl_value_t *p = en->member; jl_is_unionall(p) && !bounded; p = ((jl_unionall_t*)p)->body) {
-                    jl_tvar_t *v = ((jl_unionall_t*)p)->var;
-                    for (size_t s = 0; s < jl_array_nrows(sets) && !bounded; s++) {
-                        jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
-                        bounded = jl_is_datatype(Yuw) && set_name_nested(v->ub, ((jl_datatype_t*)Yuw)->name, 1, 1);
-                    }
+                for (size_t s = 0; s < jl_array_nrows(sets) && !bounded; s++) {
+                    jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
+                    bounded = jl_is_datatype(Yuw) && set_name_nested(en->member, ((jl_datatype_t*)Yuw)->name, 0, 0);
                 }
                 if (!bounded)
                     continue;
@@ -6308,7 +6307,7 @@ static int membership_entry_satisfied(jl_value_t *member, jl_value_t *set_instan
     return r;
 }
 
-static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, size_t world);
+static void membership_unorder_sets(jl_value_t *member, jl_array_t *derived, jl_array_t *reached, jl_array_t *sets, size_t world);
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
@@ -6405,9 +6404,7 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     // a set that joins a set reverses an order made before: `Union{X, A}` came before the set Z by its closed part A, and Z
     // comes before it once Z is in X. The insertions recorded the order of then (finding 495): the pairs of methods at the
     // two sides are updated as at a removal
-    jl_value_t *muw = jl_unwrap_unionall(member);
-    if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
-        membership_removal_unorder(member, sets, entry_min_world - 1);
+    membership_unorder_sets(member, derived, derived == dkept ? unheld : sets, sets, entry_min_world - 1);
     jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
     shadow_cur_member = NULL;
     shadow_cur_set = NULL;
@@ -6449,7 +6446,8 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
     JL_GC_PUSHARGS(gc, 19);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
-    if (walk_derived && !clear_only)
+    // (at an image's activation for each membership: its method was inserted before the image's memberships were in force)
+    if (!clear_only && (walk_derived || activation_blob != ~(size_t)0))
         membership_end_absences(member, set_instance, max_world);
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
@@ -6959,7 +6957,7 @@ static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, siz
     JL_GC_PUSHARGS(gc, 5); // 0 the sets under the member, 1 their methods, 2 the closure's methods, 3 ms, 4 pairs
     jl_array_t *below = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     jl_array_ptr_1d_push(below, (jl_value_t*)((jl_datatype_t*)jl_unwrap_unionall(member))->name);
-    for (size_t i = 0; i < jl_array_nrows(below) && jl_array_nrows(below) < 64; i++) {
+    for (size_t i = 0; i < jl_array_nrows(below); i++) {
         jl_genericmemory_t *tab = jl_set_entries;
         jl_array_t *list = tab ? (jl_array_t*)jl_eqtable_get(tab, jl_array_ptr_ref(below, i), NULL) : NULL;
         for (size_t j = 0; list != NULL && j < jl_array_nrows(list); j++) {
@@ -7038,6 +7036,23 @@ static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, siz
     JL_GC_POP();
 }
 
+static int is_open_set(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    return jl_is_datatype(t) && ((jl_datatype_t*)t)->name->open_set;
+}
+
+// The step for a walked membership of a set, in `sets`, and for each derived pattern that is a set (`P{T} where T<:X` in
+// `Y`), in the sets its search `reached`
+static void membership_unorder_sets(jl_value_t *member, jl_array_t *derived, jl_array_t *reached, jl_array_t *sets, size_t world)
+{
+    if (is_open_set(member))
+        membership_removal_unorder(member, sets, world);
+    for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
+        if (is_open_set(jl_array_ptr_ref(derived, k)))
+            membership_removal_unorder(jl_array_ptr_ref(derived, k), reached, world);
+}
+
 JL_DLLEXPORT void jl_membership_removal_walk(jl_value_t *member, jl_value_t *set_instance, size_t world)
 {
     if (!jl_atomic_load_relaxed(&allow_new_worlds))
@@ -7053,9 +7068,7 @@ JL_DLLEXPORT void jl_membership_removal_walk(jl_value_t *member, jl_value_t *set
     for (size_t k = 0; k + 1 < jl_array_nrows(derived); k += 2)
         membership_removal_walk_one(jl_array_ptr_ref(derived, k), jl_array_ptr_ref(derived, k + 1), world, 1);
     // a set taken back out of a set: the pairs of methods its removal unorders (H4)
-    jl_value_t *muw = jl_unwrap_unionall(member);
-    if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
-        membership_removal_unorder(member, sets, world);
+    membership_unorder_sets(member, derived, sets, sets, world);
     JL_GC_POP();
 }
 

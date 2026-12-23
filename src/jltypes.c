@@ -2490,6 +2490,24 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
     return t;
 }
 
+// Whether the bounds asked by a type that a substitution made hold in the query's world. The type cache holds such a type
+// from its first making on, also where they do not.
+int jl_application_holds(jl_value_t *t)
+{
+    if (!jl_applies_bounds(t, 0))
+        return 1;
+    volatile int holds = 0;
+    JL_TRY {
+        ask_guarded(t, NULL, NULL, 0);
+        holds = 1;
+    }
+    JL_CATCH {
+        if (!jl_typetagis(jl_current_exception(jl_current_task), jl_typeerror_type))
+            jl_rethrow();
+    }
+    return holds;
+}
+
 // The answer of `Core.apply_type(head, params...)` for inference: the type, `nothing` where it throws, and where a bound
 // asked an open set an svec of that answer and the questions, (a, b, whether a <: b) each. An interrupt goes through.
 JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_value_t *head, jl_array_t *params)
