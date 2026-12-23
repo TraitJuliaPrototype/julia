@@ -1832,8 +1832,10 @@ function noted_apply_type(@nospecialize(head), params::Vector{Any}, sv::Union{No
         if throws
             holds && continue
             negative_fold_blocked(a, b, sv) && !closed && return Type
+        elseif ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0
+            continue # met without a membership (`Nothing <: Union{Nothing,Q}`)
         elseif positive_fold_blocked(a, b, sv) && !closed
-            return has_free_typevars(appl) ? Type : Type{appl}
+            return Type # (`Type{appl}` is a constant to the optimizer, which would drop the application)
         end
     end
     return throws ? Bottom : Const(appl)
