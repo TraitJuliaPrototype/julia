@@ -1574,8 +1574,9 @@ static int within_typevar(jl_value_t *t, jl_value_t *vlb, jl_value_t *vub)
     else if (!jl_is_type(t)) {
         return vlb == jl_bottom_type && vub == (jl_value_t*)jl_any_type;
     }
-    return ((jl_has_free_typevars(vlb) || bound_holds(vlb, lb)) &&
-            (jl_has_free_typevars(vub) || bound_holds(ub, vub)));
+    // (no bound, the common case, asks nothing)
+    return ((vlb == jl_bottom_type || jl_has_free_typevars(vlb) || bound_holds(vlb, lb)) &&
+            (vub == (jl_value_t*)jl_any_type || jl_has_free_typevars(vub) || bound_holds(ub, vub)));
 }
 
 struct _jl_typestack_t;
@@ -2281,7 +2282,7 @@ static void ask_open_bounds(jl_value_t *t, arraylist_t *seen)
 jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
 {
     jl_value_t *t = jl_apply_type(tc, params, n);
-    if (!jl_applies_bounds(t, 0))
+    if (jl_is_datatype(t) ? !((jl_datatype_t*)t)->applies_open_bounds : !jl_applies_bounds(t, 0))
         return t;
     JL_GC_PUSH1(&t);
     arraylist_t seen;
