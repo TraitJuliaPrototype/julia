@@ -80,10 +80,15 @@ function negative_fold_blocked(@nospecialize(a), @nospecialize(b), sv::Union{Not
     end
     return false
 end
-# Whether a value of type `a` may be of type `b`, where a builtin's check, the type of a global's store or the
-# optimizer's pruning would decide by an empty intersection: about a set that a membership could change it proves
-# nothing, and with no frame to record the pair's edge it is not relied on (compiler §4.8).
-may_intersect(@nospecialize(a), @nospecialize(b)) = hasintersect(a, b) || negative_fold_blocked(a, b)
+# Whether a value of type `a` may be of type `b`: the compiler's own, in the place of Base's. A "no" holds in every world, so
+# whoever asks may rely on it: about a pair that a membership could change the answer is "yes" (compiler §4.8).
+hasintersect(@nospecialize(a), @nospecialize(b)) = intersects_now(a, b) || negative_fold_blocked(a, b)
+# With a frame, a "no" that a membership could end is one too, where the frame records the pair's absence, and in a closed
+# program, whose memberships are final (compiler §7.6).
+hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState}) =
+    intersects_now(a, b) || (!(sv isa InferenceState && closed_program(sv.interp)) && negative_fold_blocked(a, b, sv))
+# Base's question, by the members of this world: for who records what the "no" rests on (gate n241 lists the uses).
+intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bottom
 # The meet of a value's type `v` with the type `t` it is asserted to have, stored at or passed as, where the code goes on
 # with the narrower type and no lookup of a method says so (compiler §4.8). Of a union, a tuple's elements or a bounded
 # parameter, the meet leaves out what is in no set of `t` in this world: each part left out is a negative, as `isa`'s, whose
@@ -139,14 +144,14 @@ function tuple_meet_relied(a::DataType, b::DataType, sv::Union{Nothing,AbsIntSta
     empty = false
     for i in 1:fixed
         x, y = at(pa, na, i), at(pb, nb, i)
-        hasintersect(x, y) && continue
+        intersects_now(x, y) && continue
         negative_fold_blocked(x, y) || return true
         empty = true
     end
     if empty
         for i in 1:fixed
             x, y = at(pa, na, i), at(pb, nb, i)
-            hasintersect(x, y) || !meet_relied(x, y, sv) || return true
+            intersects_now(x, y) || !meet_relied(x, y, sv) || return true
         end
         return false
     end
@@ -155,15 +160,17 @@ function tuple_meet_relied(a::DataType, b::DataType, sv::Union{Nothing,AbsIntSta
     end
     return true
 end
-# The worlds around `world` in which no method meets the absence signature `sig`: no membership of the
-# pair is in force (compiler §4.8).
-function absence_worlds(@nospecialize(sig), world::UInt)
+# The memberships in force at `world` that end the absence whose signature is `sig`, and the worlds around it that have
+# the same ones (compiler §4.8). A match at `Type{Union{}}` is no membership.
+function absence_lookup(@nospecialize(sig), world::UInt)
     min_valid = RefValue{UInt}(typemin(UInt))
     max_valid = RefValue{UInt}(typemax(UInt))
     ambig = RefValue{Int32}(0)
-    _methods_by_ftype(sig, nothing, -1, world, false, min_valid, max_valid, ambig)
-    return WorldRange(min_valid[], max_valid[])
+    met = _methods_by_ftype(sig, nothing, -1, world, false, min_valid, max_valid, ambig)::Vector{Any}
+    filter!(m -> ccall(:jl_absence_met_at_bottom, Cint, (Any,), (m::Core.MethodMatch).spec_types) == 0, met)
+    return met, WorldRange(min_valid[], max_valid[])
 end
+absence_worlds(@nospecialize(sig), world::UInt) = absence_lookup(sig, world)[2]
 # The edge of a negative the code relied on (W-141; compiler §4.8): the signature of `Core.implements` at
 # the pair, with no method. As a call that found no method, it holds a backedge at the method table
 # (`sig, Core.methodtable`) and is validated by a lookup (`0, sig`).

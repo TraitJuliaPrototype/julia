@@ -3,7 +3,7 @@
 using ..Compiler.Base
 using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
-    morespecific, RefValue, get_require_world, Vector, IdDict
+    morespecific, RefValue, get_require_world, Vector, IdDict, is_absence_sig, absence_lookup
 using .Core: CodeInstance, MethodInstance
 
 const CI_FLAGS_NATIVE_CACHE_VALID = 0b1000
@@ -102,7 +102,11 @@ function verify_method_graph(codeinst::CodeInstance, validation_world::UInt, wor
     @assert isempty(workspace.initial_states) "workspace corrupted"
     @assert isempty(workspace.work_states) "workspace corrupted"
     @assert isempty(workspace.result_states) "workspace corrupted"
+    # memberships are asked in the world the code is verified for: the loading code runs in an older one, where those of the
+    # images loaded since are not in force (compiler §4.11; a handler restores the task's query world, as its world age)
+    mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), validation_world)
     child_cycle, minworld, maxworld = verify_method(codeinst, validation_world, workspace)
+    ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     @assert child_cycle == 0
     @assert isempty(workspace.stack) "workspace corrupted"
     @assert isempty(workspace.visiting) "workspace corrupted"
@@ -240,7 +244,11 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         sig = initial.callees[j+1]
                         nmatches = abs(edge)
                         fully_covers = edge > 0
-                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches)
+                        if nmatches == 0 && is_absence_sig(sig)
+                            min_valid2, max_valid2 = verify_absence(sig, world, matches)
+                        else
+                            min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches)
+                        end
                         j += 2 + nmatches
                         edge = sig
                     elseif edge isa Core.Binding
@@ -623,6 +631,18 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
         ccall(:jl_promote_mi_to_current, Cvoid, (Any, UInt, UInt), mi, minworld[], world)
     end
     return minworld[], maxworld[]
+end
+
+# Whether the pair of an absence edge is still absent (compiler §4.8). The lookup reads every membership's method, and many
+# instances rest on one pair: it is made only where no valid instance rests on the pair already.
+function verify_absence(@nospecialize(sig), world::UInt, matches::Vector{Any})
+    empty!(matches)
+    since = @ccall jl_absence_held_since(sig::Any)::UInt
+    UInt(0) < since ≤ world && return since, typemax(UInt)
+    met, worlds = absence_lookup(sig, world)
+    isempty(met) && return worlds.min_world, worlds.max_world
+    append!(matches, Any[(m::Core.MethodMatch).method for m in met])
+    return worlds.min_world, UInt(0)
 end
 
 # fast-path dispatch_status bit definitions (false indicates unknown)

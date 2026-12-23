@@ -2194,6 +2194,9 @@ JL_DLLEXPORT int jl_could_join(jl_value_t *S, jl_value_t *X)
 {
     jl_value_t *su = jl_unwrap_unionall(S);
     jl_value_t *xu = jl_unwrap_unionall(X);
+    // a union could where one of its types could: split first, since an intersection asks each component of one type
+    if (jl_is_uniontype(su))
+        return jl_could_join(((jl_uniontype_t*)su)->a, X) || jl_could_join(((jl_uniontype_t*)su)->b, X);
     // an intersection (compiler §4.9): S could join All{Z, W} when it is in, or could join, each
     // component; All{X, Y} could join X' when some component could
     if (jl_is_all_type(xu)) {
@@ -2218,8 +2221,6 @@ JL_DLLEXPORT int jl_could_join(jl_value_t *S, jl_value_t *X)
     }
     if (jl_is_uniontype(xu))
         return jl_could_join(S, ((jl_uniontype_t*)xu)->a) || jl_could_join(S, ((jl_uniontype_t*)xu)->b);
-    if (jl_is_uniontype(su))
-        return jl_could_join(((jl_uniontype_t*)su)->a, X) || jl_could_join(((jl_uniontype_t*)su)->b, X);
     if (!jl_is_datatype(su) || !jl_is_datatype(xu))
         return 1; // unknown shapes are conservative
     jl_datatype_t *sud = (jl_datatype_t*)su, *xud = (jl_datatype_t*)xu;

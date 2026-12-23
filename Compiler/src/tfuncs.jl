@@ -378,7 +378,7 @@ end
     return egal_tfunc(widenlattice(𝕃), x, y)
 end
 @nospecs function egal_tfunc(::JLTypeLattice, x, y)
-    may_intersect(widenconst(x), widenconst(y)) || return Const(false)
+    hasintersect(widenconst(x), widenconst(y)) || return Const(false)
     return Bool
 end
 add_tfunc(===, 2, 2, egal_tfunc, 1)
@@ -904,11 +904,10 @@ end
                 negative_fold_blocked(v, t, sv) && return Bool
                 return Const(false)
             end
-            if !hasintersect(v, t)
+            if !hasintersect(v, t, sv)
                 # similar to `isnotbrokensubtype` check above, `typeintersect(v, t)`
                 # can't be trusted for kind types so we do an extra check here
                 if !iskindtype(v)
-                    negative_fold_blocked(v, t, sv) && return Bool
                     return Const(false)
                 end
             elseif is_all_type(typeintersect(v, t))
@@ -941,7 +940,7 @@ end
                 return Const(true)
             end
         else
-            if isexact_a || (b !== Bottom && !hasintersect(a, b))
+            if isexact_a || (b !== Bottom && !intersects_now(a, b))
                 negative_fold_blocked(a, b, sv) && return Bool
                 return Const(false)
             end
@@ -1267,7 +1266,7 @@ end
     end
     if !isa(name, Const)
         name = widenconst(name)
-        if !(Int <: name || Symbol <: name)
+        if !(hasintersect(name, Int) || hasintersect(name, Symbol))
             return Bottom
         end
         if nf == 1
@@ -1327,7 +1326,7 @@ end
     mutability_errorcheck(o) || return Bottom
     ft = _getfield_tfunc(𝕃, o, f, true)
     ft === Bottom && return Bottom
-    may_intersect(widenconst(v), widenconst(ft)) || return Bottom
+    hasintersect(widenconst(v), widenconst(ft)) || return Bottom
     return v
 end
 mutability_errorcheck(@nospecialize obj) = _mutability_errorcheck(widenconst(obj))
@@ -1612,7 +1611,7 @@ end
 
     if !isa(name, Const)
         name = widenconst(name)
-        if !(Int <: name || Symbol <: name)
+        if !(hasintersect(name, Int) || hasintersect(name, Symbol))
             return Bottom
         end
         t = Bottom
@@ -1755,8 +1754,9 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     # We know the apply_type is well formed. Otherwise our rt would have been
     # Bottom (or Type).
     (headtype === Union) && return true
-    # a constant result rests on the edges of what its bounds asked (`noted_apply_type`)
-    isa(rt, Const) && return true
+    # a constant result rests on the edges of what its bounds asked (`noted_apply_type`). Of parameters that are split
+    # (`apply_type_tfunc`) it is the answer of those that do not raise, and says nothing about the others
+    isa(rt, Const) && unionsplitcost(𝕃, argtypes) ≤ 1 && return true
     # else a bound that asks an open set proves nothing: the answer changes with the world (compiler §4.8)
     application_asks(headtype, argtypes) && return false
     u = headtype
@@ -1886,7 +1886,7 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
             end
         end
         if largs == 2 # Union{T} --> T
-            return tmeet(widenconst(argtypes[2]), Union{Type,TypeVar})
+            return relied_meet(𝕃, widenconst(argtypes[2]), Union{Type,TypeVar}, nothing, false)
         end
         hasnonType && return Type
         ty = Union{}
@@ -2087,7 +2087,7 @@ add_tfunc(apply_type, 1, INT_INF, apply_type_tfunc, 10)
 
 # convert the dispatch tuple type argtype to the real (concrete) type of
 # the tuple of those values
-function tuple_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
+function tuple_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any}, sv::Union{Nothing,AbsIntState}=nothing)
     isempty(argtypes) && return Const(())
     argtypes = anymap(widenslotwrapper, argtypes)
     if isvarargtype(argtypes[end]) && unwrapva(argtypes[end]) === Union{}
@@ -2130,7 +2130,7 @@ function tuple_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
                 end
             elseif iskindtype(x)
                 params[i] = x
-            elseif !isvarargtype(x) && hasintersect(x, Type)
+            elseif !isvarargtype(x) && hasintersect(x, Type, sv)
                 params[i] = Union{x, Type}
             elseif x === Union{}
                 return Bottom # argtypes is malformed, but try not to crash
@@ -2159,7 +2159,7 @@ add_tfunc(Core.memorynew, 2, 2, memorynew_tfunc, 10)
     return memoryref_elemtype(mem)
 end
 @nospecs function memoryrefset!_tfunc(𝕃::AbstractLattice, mem, item, order, boundscheck)
-    may_intersect(widenconst(item), memoryrefget_tfunc(𝕃, mem, order, boundscheck)) || return Bottom
+    hasintersect(widenconst(item), memoryrefget_tfunc(𝕃, mem, order, boundscheck)) || return Bottom
     return item
 end
 @nospecs function memoryrefswap!_tfunc(𝕃::AbstractLattice, mem, v, order, boundscheck)
@@ -3017,7 +3017,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
         tf = T_IFUNC[iidx]
     else
         if f === tuple
-            return tuple_tfunc(𝕃ᵢ, argtypes)
+            return tuple_tfunc(𝕃ᵢ, argtypes, sv)
         elseif f === Core.current_scope
             if length(argtypes) != 0
                 if length(argtypes) != 1 || !isvarargtype(argtypes[1])

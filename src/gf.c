@@ -2800,6 +2800,18 @@ int jl_is_implements_sig(jl_value_t *sig)
     jl_value_t *ft = jl_implements_functype();
     return ft != NULL && jl_tparam0(u) == ft;
 }
+// Do an absence's signature and a membership's method, whose intersection is `isect`, share `Union{}` alone? Two families
+// of types with no type in common still meet at `Type{Union{}}`, which is no member of a set: the absence holds (compiler §4.8).
+JL_DLLEXPORT int jl_absence_met_at_bottom(jl_value_t *isect)
+{
+    if (!jl_is_implements_sig(isect))
+        return 0;
+    jl_value_t *u = jl_unwrap_unionall(isect);
+    if (jl_nparams(u) != 3)
+        return 0;
+    jl_value_t *m = jl_tparam(u, 2);
+    return m == (jl_value_t*)jl_typeofbottom_type || (jl_is_type_type(m) && jl_tparam0(m) == jl_bottom_type);
+}
 
 static void index_func_set_method(jl_method_t *m)
 {
@@ -4123,6 +4135,34 @@ JL_DLLEXPORT void jl_method_table_add_backedge(jl_value_t *typ, jl_code_instance
     JL_UNLOCK(&mc->writelock);
 }
 
+// Since which world is the absence with the signature `sig` known to hold, up to the latest world (compiler §4.8)? An
+// instance that is valid in the latest world and rests on it says so: a membership that met it would have ended the
+// instance. 0 where there is none, and for the edge at every membership of a set, which names no pair and is no absence
+// (jl_membership_final_cell).
+JL_DLLEXPORT size_t jl_absence_held_since(jl_value_t *sig)
+{
+    size_t since = 0;
+    jl_value_t *implements = jl_implements_functype();
+    if (implements == NULL || !jl_is_implements_sig(sig) || jl_nparams(jl_unwrap_unionall(sig)) != 3)
+        return 0;
+    jl_value_t *m = jl_tparam(jl_unwrap_unionall(sig), 2);
+    m = jl_is_type_type(m) ? jl_tparam0(m) : (jl_value_t*)jl_any_type;
+    if (m == (jl_value_t*)jl_any_type || (jl_is_typevar(m) && ((jl_tvar_t*)m)->ub == (jl_value_t*)jl_any_type))
+        return 0;
+    jl_methcache_t *mc = jl_method_table->cache;
+    JL_LOCK(&mc->writelock);
+    jl_array_t *backedges = (jl_array_t*)jl_eqtable_get(jl_method_table->backedges, (jl_value_t*)((jl_datatype_t*)implements)->name, NULL);
+    for (size_t i = 1; backedges != NULL && i < jl_array_nrows(backedges); i += 2) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(backedges, i);
+        size_t min_world = jl_atomic_load_relaxed(&ci->min_world);
+        if (jl_atomic_load_relaxed(&ci->max_world) == ~(size_t)0 && (since == 0 || min_world < since) &&
+                jl_types_egal(jl_array_ptr_ref(backedges, i - 1), sig))
+            since = min_world;
+    }
+    JL_UNLOCK(&mc->writelock);
+    return since;
+}
+
 struct _typename_invalidate_backedge {
     jl_value_t *type;
     jl_value_t *winsig; // M2a fix round (fix 4): the sig answering the winner
@@ -4151,15 +4191,26 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
     jl_value_t **d = jl_array_ptr_data(backedges);
     size_t i, na = jl_array_nrows(backedges);
     size_t ins = 0;
+    // code that rests on one pair's absence shares the pair's signature (compiler §4.8): a membership asks each once
+    jl_value_t *implements = jl_implements_functype();
+    int once = implements != NULL && tn == ((jl_datatype_t*)implements)->name;
+    htable_t asked;
+    if (once)
+        htable_new(&asked, 0);
     for (i = 1; i < na; i += 2) {
         jl_value_t *backedgetyp = d[i - 1];
         JL_GC_PROMISE_ROOTED(backedgetyp);
         int missing = 0;
-        if (env->removal) {
+        void *answer = once ? ptrhash_get(&asked, backedgetyp) : HT_NOTFOUND;
+        if (answer != HT_NOTFOUND) {
+            missing = answer == (void*)3;
+        }
+        else if (env->removal) {
             // a call at the member that found no method, or ambiguous ones, among them the one taken back there
             missing = jl_subtype(backedgetyp, (jl_value_t*)env->type);
         }
-        else if (jl_type_intersection2(backedgetyp, (jl_value_t*)env->type, env->isect, env->isect2)) {
+        else if (jl_type_intersection2(backedgetyp, (jl_value_t*)env->type, env->isect, env->isect2) &&
+                 !(jl_absence_met_at_bottom(*env->isect) && (*env->isect2 == NULL || jl_absence_met_at_bottom(*env->isect2)))) {
             // See if the intersection was actually already fully
             // covered, but that the new method is ambiguous.
             //  -> no previous method: now there is one, need to update the missing edge
@@ -4194,6 +4245,8 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
             }
         }
         *env->isect = *env->isect2 = NULL;
+        if (once && answer == HT_NOTFOUND)
+            ptrhash_put(&asked, backedgetyp, missing ? (void*)3 : (void*)2);
         if (missing) {
             jl_code_instance_t *backedge = (jl_code_instance_t*)d[i];
             JL_GC_PROMISE_ROOTED(backedge);
@@ -4207,6 +4260,8 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
             d[ins++] = d[i - 0];
         }
     }
+    if (once)
+        htable_free(&asked);
     if (ins == 0)
         jl_eqtable_pop(jl_method_table->backedges, (jl_value_t*)tn, NULL, NULL);
     else if (na != ins)
@@ -11363,6 +11418,23 @@ static void drop_position(jl_value_t *q, jl_value_t *m, jl_array_t *drops, int d
     }
     if (!jl_has_open_set_in(qu))
         return;
+    if (jl_is_all_type(qu) && jl_is_tuple_type(jl_tparam0(qu))) {
+        // one component that the method's type does not meet keeps it out of the intersection; the type may be in another.
+        // First a component that names no set: against a type that names none it is empty for good, and nothing is recorded
+        jl_value_t *tup = jl_tparam0(qu), *c = NULL;
+        JL_GC_PUSH1(&c);
+        for (int sets = 0; sets < 2; sets++) {
+            for (size_t i = 0; i < jl_nparams(tup); i++) {
+                c = jl_rewrap_unionall(jl_tparam(tup, i), q);
+                if (jl_has_open_set_in(c) != sets || (!sets && jl_has_open_set_in(m)) || !jl_has_empty_intersection(c, m))
+                    continue;
+                drop_position(c, m, drops, depth + 1);
+                JL_GC_POP();
+                return;
+            }
+        }
+        JL_GC_POP();
+    }
     if (jl_is_datatype(qu) && (((jl_datatype_t*)qu)->name->open_set || jl_is_all_type(qu))) {
         // the set itself, or an intersection's sets: the method's type is the member side, whole (a type
         // that can never be a member needs no record)
