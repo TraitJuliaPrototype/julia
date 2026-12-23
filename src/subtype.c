@@ -1230,7 +1230,8 @@ STATIC_INLINE jl_task_t *query_task(void) JL_NOTSAFEPOINT
 // methods an insertion meets, the guards of a cache entry at a widened signature), so that no later membership
 // changes that state. Setting the query world keeps the bit; the exception handlers restore both as one field.
 #define MEMBERSHIP_COULD_BIT ((size_t)1 << (8 * sizeof(size_t) - 1))
-// The next bit: the types of a type's fields are being made (`inst_ftypes`, compiler §4.8). It is here so that a handler
+// The next bit: a type is made that nobody applies: a type's field (`inst_ftypes`, compiler §4.8), or in a meet
+// (`meet_substitute`). It is here so that a handler
 // restores it, also after a stack overflow at any place, and a task starts without it.
 #define MEMBERSHIP_FIELDS_BIT (MEMBERSHIP_COULD_BIT >> 1)
 #define MEMBERSHIP_BITS (MEMBERSHIP_COULD_BIT | MEMBERSHIP_FIELDS_BIT)
@@ -4207,6 +4208,17 @@ static int var_occurs_inside(jl_value_t *v, jl_tvar_t *var, int inside, int want
     return 0;
 }
 
+// Substitute a variable's value in a meet. The meet rests on no membership a bound of a type in it would ask (compiler
+// §4.8): `Tuple{Type{T},Foo{T}} where T` meets `Tuple{Type{S},Any}` at `Foo{S}` whether or not `S` is in the bound's set
+// now, and whether or not `Foo{S}` exists already. A method lookup keeps no edge to a method whose meet is empty.
+static jl_value_t *meet_substitute(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow)
+{
+    int last = jl_set_making_fields(1);
+    jl_value_t *res = jl_substitute_var_nothrow(t, var, val, nothrow);
+    jl_set_making_fields(last);
+    return res;
+}
+
 static jl_value_t *omit_bad_union(jl_value_t *u, jl_tvar_t *t)
 {
     if (!jl_has_typevar(u, t))
@@ -4230,7 +4242,7 @@ static jl_value_t *omit_bad_union(jl_value_t *u, jl_tvar_t *t)
                 res = jl_bottom_type;
             }
             else if (obviously_egal(var->lb, ub)) {
-                res = jl_substitute_var_nothrow(body, var, ub, 2);
+                res = meet_substitute(body, var, ub, 2);
                 if (res == NULL)
                     res = jl_bottom_type;
             }
@@ -4418,7 +4430,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             }
             if (varval) {
                 JL_TRY {
-                    *btemp->lb = jl_substitute_var(ilb, vb->var, varval);
+                    *btemp->lb = meet_substitute(ilb, vb->var, varval, 0);
                 }
                 JL_CATCH {
                     res = jl_bottom_type;
@@ -4442,7 +4454,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 }
             }
             if (varval) {
-                iub = jl_substitute_var_nothrow(iub, vb->var, varval, 2);
+                iub = meet_substitute(iub, vb->var, varval, 2);
                 if (iub == NULL)
                     res = jl_bottom_type;
                 else
@@ -4614,12 +4626,12 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         if (varval) {
             // you can construct `T{x} where x` even if T's parameter is actually
             // limited. in that case we might get an invalid instantiation here.
-            res = jl_substitute_var_nothrow(res, vb->var, varval, 2);
+            res = meet_substitute(res, vb->var, varval, 2);
             // simplify chains of UnionAlls where bounds become equal
             while (res != NULL && jl_is_unionall(res) && obviously_egal(((jl_unionall_t*)res)->var->lb,
                                                          ((jl_unionall_t*)res)->var->ub)) {
                 jl_unionall_t * ures = (jl_unionall_t *)res;
-                res = jl_substitute_var_nothrow(ures->body, ures->var, ures->var->lb, 2);
+                res = meet_substitute(ures->body, ures->var, ures->var->lb, 2);
             }
             if (res == NULL)
                 res = jl_bottom_type;

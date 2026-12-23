@@ -6415,6 +6415,25 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     JL_GC_POP();
 }
 
+// The absences a pattern bounded by a set ends (compiler §4.8, §5.5): "`Vector{S}` is not in `Q`", folded before `S` joined
+// the bound `R` of `Q Vector{T} where T<:R`, has its edge at the signature of the missing membership's method. The pattern's
+// method was inserted with the pattern, and meets that signature only from the element's membership on: what its insertion
+// would end in this world is ended here. Called in the entry's world.
+static void membership_end_absences(jl_value_t *pattern, jl_value_t *set_instance, size_t max_world)
+{
+    jl_value_t *sig = NULL, *isect = NULL, *isect2 = NULL;
+    JL_GC_PUSH3(&sig, &isect, &isect2);
+    sig = jl_membership_method_sig(pattern, set_instance);
+    if (sig != jl_nothing) {
+        jl_methcache_t *mc = jl_method_table->cache;
+        JL_LOCK(&mc->writelock);
+        struct _typename_invalidate_backedge env = {sig, sig, &isect, &isect2, NULL, 0, max_world, 0, NULL};
+        invalidate_missing_backedges(&env);
+        JL_UNLOCK(&mc->writelock);
+    }
+    JL_GC_POP();
+}
+
 // clear_only: the replays' targets are found as for the walk, and each target's fast path is cleared, with no replay
 static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world,
                                           int clear_only)
@@ -6430,6 +6449,8 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
     JL_GC_PUSHARGS(gc, 19);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
+    if (walk_derived && !clear_only)
+        membership_end_absences(member, set_instance, max_world);
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
     // move 1 (compiler §5.5): at an image's activation, which sets of the closure are new with the image. Under the

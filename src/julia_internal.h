@@ -1587,6 +1587,7 @@ jl_method_t *jl_new_membership_method(jl_module_t *module, jl_value_t *sig); // 
 void jl_membership_method_retire(jl_method_t *m, size_t world); // W-141: a membership refused at an image's load
 JL_DLLEXPORT jl_value_t *jl_implements_functype(void); // W-141: typeof(Core.implements), or NULL
 int jl_is_implements_sig(jl_value_t *sig); // W-141
+JL_DLLEXPORT jl_value_t *jl_membership_method_sig(jl_value_t *member, jl_value_t *set_instance); // datatype.c
 JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup(jl_value_t *types, jl_value_t *mt, size_t world);
 
 jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint8_t default_using_core, uint8_t self_name);
