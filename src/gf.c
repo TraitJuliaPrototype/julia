@@ -10429,13 +10429,15 @@ static int member_check_innermost(jl_task_t *ct, jl_value_t **T, jl_value_t **X)
 }
 
 // a check in progress may itself wait (a sleep, I/O on its task): the waiting thread runs other tasks where it may,
-// holding no runtime lock and outside a finalizer, so that the check's task resumes even when every thread waits
-static void member_wait_yield(void)
+// holding no runtime lock and outside a finalizer, so that the check's task resumes even when every thread waits. Every
+// other turn takes a task from the threads' shared queue (Base._yield_shared): `yield` in a task that stays on its thread
+// takes that thread's own tasks first, itself among them, and would never reach a check's task that is queued there.
+static void member_wait_yield(int shared)
 {
     jl_task_t *ct = jl_current_task;
     size_t last_age = ct->world_age;
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    jl_value_t *y = jl_get_global_value(jl_base_module, jl_symbol("yield"), ct->world_age);
+    jl_value_t *y = jl_get_global_value(jl_base_module, jl_symbol(shared ? "_yield_shared" : "yield"), ct->world_age);
     if (y != NULL) {
         // An interrupt inside `yield` can leave the task half queued: every later `yield` of it then throws. So it is held, and
         // thrown here, where the task has changed nothing; so is what `yield` throws itself, which a loop would repeat for ever.
@@ -10459,12 +10461,13 @@ static void member_wait_yield(void)
 
 // whether this task may wait for a check here: it holds no runtime lock, is not inside inference, a finalizer or a
 // pure callback. Code run from elsewhere (the compiler's own calls, a finalizer) does not wait: waiting there would run
-// hooks inside inference, or hold a lock the check's task needs.
+// hooks inside inference, or hold a lock or a lease the check's task needs. Inference that Julia code asks for
+// (jl_call_in_typeinf_world) counts no depth; its code runs in the compiler's world, as no other code does.
 static int member_may_wait(void)
 {
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
-    return !(ptls->in_finalizer || ptls->in_pure_callback || ptls->locks.len != 0 ||
+    return !(ptls->in_finalizer || ptls->in_pure_callback || ptls->locks.len != 0 || ct->world_age == jl_typeinf_world ||
              (ct->reentrant_timing & 0b1110) != 0 || jl_base_module == NULL);
 }
 
@@ -10498,12 +10501,12 @@ static int member_wait_queue(void)
 {
     if (!member_queue_active() || !member_may_wait() || member_in_check())
         return 0;
-    for (;;) {
+    for (int shared = 0;; shared = !shared) {
         if (jl_atomic_load_acquire(&member_checks_running) == 0)
             member_queue_drain(0);
         if (!member_queue_active())
             return 1;
-        member_wait_yield();
+        member_wait_yield(shared);
     }
 }
 
