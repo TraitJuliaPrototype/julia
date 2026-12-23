@@ -6448,8 +6448,9 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
     JL_GC_PUSHARGS(gc, 19);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
-    // (at an image's activation for each membership: its method was inserted before the image's memberships were in force)
-    if (!clear_only && (walk_derived || activation_blob != ~(size_t)0))
+    // (at an image's activation for its own patterns at a set too: their methods were inserted before its memberships were in
+    // force)
+    if (!clear_only && (walk_derived || (activation_blob != ~(size_t)0 && jl_has_open_set_in(member))))
         membership_end_absences(member, set_instance, max_world);
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
