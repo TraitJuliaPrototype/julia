@@ -1322,6 +1322,10 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
 
         ignore_native = false
         unlock(require_lock) # temporarily _unlock_ during these operations
+        # An interrupt is held from here until the modules of the image are registered and initialized. The image is
+        # restored in place, once: loaded again after an interrupt in between, it would be relocated twice (a crash), its
+        # code would be valid with no backedges, or its modules would stay uninitialized. Several quick ones force it.
+        sigatomic_begin()
         sv = try
             if ocachepath !== nothing
                 @debug "Loading object cache file $ocachepath for $(repr("text/plain", pkg))"
@@ -1336,6 +1340,7 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
             lock(require_lock)
         end
         if isa(sv, Exception)
+            sigatomic_end()
             return sv
         end
 
@@ -1349,6 +1354,7 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
         for M in restored
             M = M::Module
             if is_root_module(M) && PkgId(M) == pkg
+                sigatomic_end() # before the module is registered as loaded: `using` again finds it, registers it, and runs its callbacks
                 register && register_root_module(M)
                 if timing_imports
                     elapsed_time = time_ns() - t_before
@@ -1358,6 +1364,7 @@ function _include_from_serialized(pkg::PkgId, path::String, ocachepath::Union{No
                 return M
             end
         end
+        sigatomic_end()
         return ErrorException("Required dependency $(repr("text/plain", pkg)) failed to load from a cache file.")
 
     finally
@@ -2196,8 +2203,10 @@ end
                     dep isa Module && continue
                     modpath, modkey, modbuild_id, modcachepath, modstaledeps, modocachepath = dep::Tuple{String, PkgId, UInt128, String, Vector{Any}, Union{Nothing, String}}
                     set_pkgorigin_version_path(modkey, modpath)
+                    sigatomic_begin() # an interrupt is held until the dependency is among `newdeps`, whose callbacks run below
                     dep = _include_from_serialized(modkey, modcachepath, modocachepath, modstaledeps; register = stalecheck)
                     if !isa(dep, Module)
+                        sigatomic_end()
                         @debug "Rejecting cache file $path_to_try because required dependency $modkey failed to load from cache file for $modcachepath." exception=dep
                         @goto check_next_path
                     else
@@ -2205,6 +2214,7 @@ end
                         end_loading(modkey, dep)
                         staledeps[i] = dep
                         push!(newdeps, modkey)
+                        sigatomic_end()
                     end
                 end
                 restored = maybe_loaded_precompile(pkg, newbuild_id)

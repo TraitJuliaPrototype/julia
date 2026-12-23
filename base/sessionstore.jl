@@ -532,6 +532,7 @@ function after_load()
             load_list(dir, key, pkgs) || push!(BEHIND, key)
         catch err
             push!(BEHIND, key)
+            err isa InterruptException && rethrow()
             @debug "SessionStore: list $key not loaded" exception = err
         end
     end
@@ -572,16 +573,18 @@ function load_list(dir::String, key::String, pkgs::Vector{PkgId})
     end
     name = "__SessionStore_" * key
     unlock(require_lock)
+    Base.sigatomic_begin()     # an interrupt is held until the code has its backedges, as at a package's image (loading.jl)
     sv = try
         ccall(:jl_restore_package_image_from_file, Any, (Cstring, Any, Cint, Cstring, Cint),
               ocache, depmods, false, name, false)
     finally
         lock(require_lock)
     end
-    sv isa Exception && return false
+    sv isa Exception && (Base.sigatomic_end(); return false)
     Base.Compiler.@zone "CC: INSERT_BACKEDGES" begin
         Base.ReinferUtils.insert_backedges_typeinf((sv::Core.SimpleVector)[3]::Vector{Any})
     end
+    Base.sigatomic_end()
     try touch(path) catch end                                    # the least recently loaded go first (prune)
     return uptodate
 end
