@@ -82,7 +82,7 @@ JL_DLLEXPORT jl_typename_t *jl_new_typename_in(jl_sym_t *name, jl_module_t *modu
     jl_atomic_store_relaxed(&tn->linearcache, jl_emptysvec);
     tn->names = NULL;
     tn->hash = bitmix(bitmix(module ? module->build_id.lo : 0, name->hash), 0xa1ada1da);
-    tn->open_bounds = 0;
+    tn->_unused2 = 0;
     tn->open_set = 0;
     tn->erases = 0;
     tn->standin = 0;
@@ -2043,6 +2043,8 @@ jl_datatype_t *jl_new_uninitialized_datatype(void)
     t->has_concrete_subtype = 1;
     t->maybe_subtype_of_cache = 1;
     t->has_open_set = 0;
+    t->applies_open_bounds = 0;
+    t->applies_param_bounds = 0;
     t->ismutationfree = 0;
     t->isidentityfree = 0;
     t->smalltag = 0;

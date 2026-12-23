@@ -3031,36 +3031,33 @@ function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @n
     return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
 end
 
-# Whether a constant is, or holds in its immutable fields, a type in which an open set occurs or whose application can
-# ask one: code evaluated with it can ask the set, and nothing records what it asks (compiler §4.8).
-function const_names_open_set(@nospecialize(v), depth::Int=0)
-    isa(v, Type) && return ccall(:jl_has_open_set, Cint, (Any,), v) != 0 || application_asks(v)
-    T = typeof(v)
-    (isbitstype(T) || depth > 4) && return false
-    if isa(v, SimpleVector)
-        for i = 1:length(v)
-            isassigned(v, i) && const_names_open_set(v[i], depth + 1) && return true
-        end
-    elseif !ismutabletype(T)
-        for i = 1:nfields(v)
-            isdefined(v, i) && const_names_open_set(getfield(v, i), depth + 1) && return true
-        end
+# Whether an argument after the function is a constant type in which an open set occurs (compiler §4.8).
+function names_open_set_const(argtypes::Vector{Any})
+    for i = 2:length(argtypes)
+        a = argtypes[i]
+        isvarargtype(a) && continue
+        a = widenslotwrapper(a)
+        isa(a, Const) && isa(a.val, Type) && ccall(:jl_has_open_set, Cint, (Any,), a.val) != 0 && return true
+        isType(a) && (p = a.parameters[1]; isa(p, Type) && ccall(:jl_has_open_set, Cint, (Any,), p) != 0) && return true
     end
     return false
 end
 
-# Whether an argument is such a constant, or the function, which can be a closure that holds one (a type called is no
-# question about it: its constructor's own code asks).
-function names_open_set_const(argtypes::Vector{Any})
-    for i = 1:length(argtypes)
-        a = argtypes[i]
-        isvarargtype(a) && continue
-        a = widenslotwrapper(a)
-        v = isa(a, Const) ? a.val : isType(a) ? a.parameters[1] : nothing
-        i == 1 && isa(v, Type) && continue
-        const_names_open_set(v) && return true
+# The evaluation of a call at compile time: `Const(value)`, `Bottom` where it throws, or `nothing` where code it ran asked
+# for a membership: nothing records what it asked, so its answer is not used (compiler §4.8). What inference folded in
+# that code, and which methods it calls, has its edges there: dispatch asks at a first call only, so an evaluation that
+# asked is run once more. In a closed program the memberships are final (§7.6).
+function evaluate_total(interp::AbstractInterpreter, world::UInt, args::Vector{Any})
+    for _ = 1:2
+        asked = ccall(:jl_membership_asked, Csize_t, ())
+        rt = try
+            Const(Core._call_in_world_total(world, args...))
+        catch
+            Bottom
+        end
+        (closed_program(interp) || asked == ccall(:jl_membership_asked, Csize_t, ())) && return rt
     end
-    return false
+    return nothing
 end
 
 is_all_const_arg(arginfo::ArgInfo, start::Int) = is_all_const_arg(arginfo.argtypes, start::Int)
@@ -3097,16 +3094,16 @@ function concrete_eval_call(interp::AbstractInterpreter,
     end
     world = get_inference_world(interp)
     edge = result.edge::CodeInstance
-    value = try
-        Core._call_in_world_total(world, f, args...)
-    catch
+    rt = evaluate_total(interp, world, pushfirst!(args, f))
+    rt === nothing && return nothing
+    if rt === Bottom
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
         # Howevever, at present, :consistency does not mandate the type of the exception
         concrete_result = ConcreteResult(edge, result.effects)
         return ConstCallResult(Bottom, Any, concrete_result, result.effects, #=const_edge=#nothing)
     end
-    concrete_result = ConcreteResult(edge, EFFECTS_TOTAL, value)
-    return ConstCallResult(Const(value), Bottom, concrete_result, EFFECTS_TOTAL, #=const_edge=#nothing)
+    concrete_result = ConcreteResult(edge, EFFECTS_TOTAL, (rt::Const).val)
+    return ConstCallResult(rt, Bottom, concrete_result, EFFECTS_TOTAL, #=const_edge=#nothing)
 end
 
 # check if there is a cycle and duplicated inference of `mi`

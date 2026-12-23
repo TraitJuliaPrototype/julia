@@ -1259,9 +1259,16 @@ int jl_membership_could_mode(void) JL_NOTSAFEPOINT
     return ct != NULL && (ct->membership_world & MEMBERSHIP_COULD_BIT) != 0;
 }
 
+// How often code run by an evaluation at compile time asked for a membership on this thread, but not inference it
+// started: such an evaluation has no edge to what it asked (compiler §4.8). It does not yield.
+static __thread size_t membership_asked = 0;
+JL_DLLEXPORT size_t jl_membership_asked(void) JL_NOTSAFEPOINT { return membership_asked; }
+
 static size_t jl_membership_world(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
+    if (ct && ct->ptls->in_pure_callback)
+        membership_asked++;
     if (ct && (ct->membership_world & ~MEMBERSHIP_COULD_BIT))
         return ct->membership_world & ~MEMBERSHIP_COULD_BIT;
     return ct ? ct->world_age : 0;

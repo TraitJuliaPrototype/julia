@@ -2345,6 +2345,7 @@ JL_CALLABLE(jl_f__setsuper)
     jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(args[0]);
     JL_TYPECHK(_setsuper!, datatype, (jl_value_t*)dt);
     jl_set_datatype_super(dt, args[1]);
+    jl_add_super_bounds(dt);
     return jl_nothing;
 }
 
@@ -2576,7 +2577,6 @@ JL_CALLABLE(jl_f__typebody)
             dt->name->mayinlinealloc = mayinlinealloc;
         }
     }
-    jl_compute_open_bounds(dt);
     {
         JL_TRY {
             jl_reinstantiate_inner_types(dt);

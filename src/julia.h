@@ -573,7 +573,7 @@ typedef struct {
     uint8_t never_member:1;   // Core's kinds: can never receive a membership
     uint8_t erases:1;         // a set of Core's build that erases by default (compiler §4.1, §6.3): `Callable`
     uint8_t standin:1;        // an opaque stand-in of the library's check (compiler §7.1): a value of it is known by its set
-    uint8_t open_bounds:1;    // applying it can ask an open set: its own bounds or its supertype's (compiler §4.8)
+    uint8_t _unused2:1;
     _Atomic(uint8_t) cache_entry_count; // (approximate counter of TypeMapEntry for heuristics)
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
@@ -705,7 +705,9 @@ typedef struct _jl_datatype_t {
     uint32_t ismutationfree:1; // whether any mutable memory is reachable through this type (in the type or via fields)
     uint32_t isidentityfree:1; // whether this type or any object reachable through its fields has non-content-based identity
     uint32_t has_open_set:1; // whether an open set occurs structurally in this type, incl. via parameters, unions and type variables' bounds (lower and upper); when clear, no membership can ever affect a query about this type. A set is open from its declaration, so the bit is final when the type is built
-    uint32_t _unused_flags:15; // with the flags above and smalltag this fills the word (11+15+6)
+    uint32_t applies_open_bounds:1; // whether an application in this type can ask an open set: one of its bounds, or of a supertype's, names a set, or is another parameter that does (compiler §4.8)
+    uint32_t applies_param_bounds:1; // whether one of those bounds is another parameter or a lower bound: applied to a set, it asks the set
+    uint32_t _unused_flags:13; // with the flags above and smalltag this fills the word (13+13+6)
     uint32_t smalltag:6; // whether this type has a small-tag optimization
 } jl_datatype_t;
 

@@ -1756,7 +1756,7 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     # a constant result rests on the edges of what its bounds asked (`noted_apply_type`)
     isa(rt, Const) && return true
     # else a bound that asks an open set proves nothing: the answer changes with the world (compiler §4.8)
-    application_asks(headtype) && return false
+    application_asks(headtype, argtypes) && return false
     u = headtype
     # TODO: implement optimization for isvarargtype(u) and istuple occurrences (which are valid but are not UnionAll)
     for i = 2:length(argtypes)
@@ -1803,9 +1803,12 @@ end
 const _tvarnames = Symbol[:_A, :_B, :_C, :_D, :_E, :_F, :_G, :_H, :_I, :_J, :_K, :_L, :_M,
                           :_N, :_O, :_P, :_Q, :_R, :_S, :_T, :_U, :_V, :_W, :_X, :_Y, :_Z]
 
-# Whether an application of `head`, or of a type in it, can ask an open set: a bound of its parameters or of its
-# supertype's names one, or is a lower bound (compiler §4.8)
-application_asks(@nospecialize(head)) = isa(head, Type) && ccall(:jl_applies_open_bounds, Cint, (Any,), head) != 0
+# Whether an application of `head`, or of a type in it, can ask an open set (compiler §4.8): a bound of its parameters or
+# of its supertype's names one, or is another parameter or a lower bound where an argument names one (`Col{Q,V}` with
+# `V<:AbstractVector{<:E}`)
+application_asks(@nospecialize(head), argtypes::Vector{Any}) = isa(head, Type) &&
+    (ccall(:jl_applies_bounds, Cint, (Any, Cint), head, 0) != 0 ||
+     (ccall(:jl_applies_bounds, Cint, (Any, Cint), head, 1) != 0 && names_open_set(argtypes, 2)))
 
 # The answer of `apply_type(head, params...)` in the frame's world: `Const(T)`, or `Bottom` where it throws. An answer that a
 # bound at an open set decided is recorded as `isa`'s is (compiler §4.8): the failed bound's absence, each met bound's
@@ -2857,7 +2860,7 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         # so is an application whose bounds can ask one: whether it throws changes with the world
         if f === Core.apply_type && !nothrow && !isempty(argtypes)
             head = widenslotwrapper(argtypes[1])
-            application_asks(isa(head, Const) ? head.val : isType(head) ? head.parameters[1] : nothing) &&
+            application_asks(isa(head, Const) ? head.val : isType(head) ? head.parameters[1] : nothing, argtypes) &&
                 (consistent = ALWAYS_FALSE)
         end
         # so is a store's type test about a set that inference did not prove: whether it throws changes with the world
