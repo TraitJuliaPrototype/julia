@@ -11413,13 +11413,15 @@ static int ml_matches_dropped(jl_typemap_entry_t *ml, struct typemap_intersectio
         return 1;
     size_t nq = jl_nparams(qu), nm = jl_nparams(mu);
     int qva = nq > 0 && jl_is_vararg(jl_tparam(qu, nq - 1)), mva = nm > 0 && jl_is_vararg(jl_tparam(mu, nm - 1));
-    size_t n = nq > nm ? nq : nm;
-    if ((nq < nm && !qva) || (nm < nq && !mva))
-        return 1; // the arities differ: no membership makes them meet
+    if ((!qva && nq < nm - mva) || (!mva && nm < nq - qva))
+        return 1; // the arities differ: no membership makes them meet (a `Vararg` can hold nothing)
+    // the positions that both have: up to the end of one without a `Vararg`; `need` of them are in every call
+    size_t n = !qva ? nq : !mva ? nm : nq > nm ? nq : nm;
+    size_t need = nq - qva > nm - mva ? nq - qva : nm - mva;
     jl_value_t *qi = NULL, *mi = NULL;
     JL_GC_PUSH2(&qi, &mi);
     // first the positions that name no set: where they do not meet, the drop rests on no membership
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < need; i++) {
         qi = i < nq - qva ? jl_tparam(qu, i) : jl_unwrap_vararg(jl_tparam(qu, nq - 1));
         mi = i < nm - mva ? jl_tparam(mu, i) : jl_unwrap_vararg(jl_tparam(mu, nm - 1));
         if (qi == NULL || mi == NULL || jl_has_open_set_in(qi) || jl_has_open_set_in(mi))
