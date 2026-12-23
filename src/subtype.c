@@ -936,7 +936,16 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int param)
         return 1;
     if (!((bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(a, bb->ub, e, bb)))
         return 0;
-    jl_value_t *lb = simple_join(bb->lb, a);
+    // A variable that an invariant position fixed has that one value: what is under it through a membership adds nothing
+    // to it (`Vector{T}` at `Vector{X}` beside a `T` at a member of X: T is X, not `Union{X, S}`; compiler §4.9). A plain
+    // type's join drops what is under it by the declared types; a union with a set keeps its members.
+    jl_value_t *lb;
+    if (jl_has_open_set_in(bb->ub) && obviously_egal(bb->lb, bb->ub))
+        lb = bb->lb;
+    else if (jl_has_open_set_in(bb->ub) && obviously_egal(a, bb->ub))
+        lb = a;
+    else
+        lb = simple_join(bb->lb, a);
     JL_GC_PUSH1(&lb);
     if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, b, e))
         bb->lb = lb;
