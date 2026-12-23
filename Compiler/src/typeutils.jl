@@ -160,15 +160,17 @@ function tuple_meet_relied(a::DataType, b::DataType, sv::Union{Nothing,AbsIntSta
     end
     return true
 end
-# The worlds around `world` in which no method meets the absence signature `sig`: no membership of the
-# pair is in force (compiler §4.8).
-function absence_worlds(@nospecialize(sig), world::UInt)
+# The memberships in force at `world` that end the absence whose signature is `sig`, and the worlds around it that have
+# the same ones (compiler §4.8). A match at `Type{Union{}}` is no membership.
+function absence_lookup(@nospecialize(sig), world::UInt)
     min_valid = RefValue{UInt}(typemin(UInt))
     max_valid = RefValue{UInt}(typemax(UInt))
     ambig = RefValue{Int32}(0)
-    _methods_by_ftype(sig, nothing, -1, world, false, min_valid, max_valid, ambig)
-    return WorldRange(min_valid[], max_valid[])
+    met = _methods_by_ftype(sig, nothing, -1, world, false, min_valid, max_valid, ambig)::Vector{Any}
+    filter!(m -> ccall(:jl_absence_met_at_bottom, Cint, (Any,), (m::Core.MethodMatch).spec_types) == 0, met)
+    return met, WorldRange(min_valid[], max_valid[])
 end
+absence_worlds(@nospecialize(sig), world::UInt) = absence_lookup(sig, world)[2]
 # The edge of a negative the code relied on (W-141; compiler §4.8): the signature of `Core.implements` at
 # the pair, with no method. As a call that found no method, it holds a backedge at the method table
 # (`sig, Core.methodtable`) and is validated by a lookup (`0, sig`).
