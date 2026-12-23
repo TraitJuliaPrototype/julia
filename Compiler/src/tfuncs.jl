@@ -1919,6 +1919,9 @@ end
     if !istuple && !isa(headtype, UnionAll) && !isvarargtype(headtype)
         return Union{}
     end
+    # an intersection of types not all known: `All{X, Y, …}` is a normal form (compiler §4.9), as a union's, and no
+    # application of the type's one parameter (`All{X}` is `X`)
+    headtype === Core.All && largs > 1 && return Type
     uw = unwrap_unionall(headtype)
     uncertain = false
     canconst = true
