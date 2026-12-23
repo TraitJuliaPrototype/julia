@@ -1076,6 +1076,8 @@ JL_DLLEXPORT int jl_set_dispatch_fast_stop(int on);
 int jl_membership_could_mode(void) JL_NOTSAFEPOINT;
 int jl_set_making_fields(int on) JL_NOTSAFEPOINT;
 int jl_making_fields(void) JL_NOTSAFEPOINT;
+int jl_instance_holds(jl_value_t *t, jl_value_t **given, size_t n);
+int jl_asks_at_set(jl_value_t *inst, jl_typename_t *tn) JL_NOTSAFEPOINT;
 #define MOVE1_COULD  1  // dispatch's state and the guards of a widened cache entry computed by what could join
 #define MOVE1_ORDER  2  // an image's memberships in force before its methods are inserted
 #define MOVE1_SHADOW 4  // the walk's disagreements with "could join" logged (JULIA_MEMBERSHIP_SHADOW_LOG)
@@ -1597,6 +1599,7 @@ jl_method_t *jl_new_membership_method(jl_module_t *module, jl_value_t *sig); // 
 void jl_membership_method_retire(jl_method_t *m, size_t world); // W-141: a membership refused at an image's load
 JL_DLLEXPORT jl_value_t *jl_implements_functype(void); // W-141: typeof(Core.implements), or NULL
 int jl_is_implements_sig(jl_value_t *sig); // W-141
+JL_DLLEXPORT jl_value_t *jl_membership_method_sig(jl_value_t *member, jl_value_t *set_instance); // datatype.c
 JL_DLLEXPORT jl_value_t *jl_gf_invoke_lookup(jl_value_t *types, jl_value_t *mt, size_t world);
 
 jl_module_t *jl_new_module_(jl_sym_t *name, jl_module_t *parent, uint8_t default_using_core, uint8_t self_name);

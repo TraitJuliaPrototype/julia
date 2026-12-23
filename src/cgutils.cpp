@@ -1997,6 +1997,12 @@ static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, 
             else
                 known_isa = false;
         }
+        else if (msg.isTriviallyEmpty() && !jl_is_concrete_type(type) && jl_membership_flip_possible(x.typ, type)) {
+            // A membership changes the meet and nothing records it, and a meet may say more than holds (a type that a
+            // member's pattern brings to one set meets every set): an `isa` is asked of `type` itself, as inference narrows
+            // by it (`isa_condition`; compiler §4.8). (A `typeassert` keeps the meet, to which inference narrows its value.)
+            intersected_type = type;
+        }
     }
     if (intersected_type == (jl_value_t*)jl_typeofbottom_type->super)
         intersected_type = (jl_value_t*)jl_typeofbottom_type; // swap abstract Type{Union{}} for concrete typeof(Union{})

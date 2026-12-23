@@ -1462,7 +1462,8 @@ static jl_value_t *ambiguity_message(const char *head, jl_value_t *member, jl_va
 static jl_value_t *instance_body(jl_value_t *inst JL_PROPAGATES_ROOT, jl_value_t *pattern) JL_NOTSAFEPOINT;
 
 // The signature of a membership's method (W-141): `Tuple{typeof(implements), Type{X}, Type{S}}` under
-// the member pattern's variables; `Type{<:S}` for an abstract member, every type under which is a member.
+// the member pattern's variables; `Type{<:S}` for an abstract member and for a tuple that is not concrete, every type under
+// which is a member.
 static jl_value_t *membership_method_sig(jl_value_t *member, jl_value_t *set_instance)
 {
     jl_value_t *ft = jl_implements_functype();
@@ -1472,7 +1473,7 @@ static jl_value_t *membership_method_sig(jl_value_t *member, jl_value_t *set_ins
     jl_value_t *tvm = NULL, *px = NULL, *pm = NULL, *sig = NULL;
     JL_GC_PUSH4(&tvm, &px, &pm, &sig);
     px = jl_apply_type1((jl_value_t*)jl_type_type, instance_body(set_instance, member));
-    if (((jl_datatype_t*)pattern)->name->abstract)
+    if (((jl_datatype_t*)pattern)->name->abstract || (jl_is_tuple_type(pattern) && !jl_is_concrete_type(pattern)))
         tvm = (jl_value_t*)jl_new_typevar(jl_symbol("S"), jl_bottom_type, pattern);
     pm = jl_apply_type1((jl_value_t*)jl_type_type, tvm ? tvm : pattern);
     jl_value_t *params[3] = {ft, px, pm};

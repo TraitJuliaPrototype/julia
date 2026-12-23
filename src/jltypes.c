@@ -1548,7 +1548,8 @@ static __thread jl_array_t **noted_bounds = NULL;
 // Whether the types of a type's fields are being made (`inst_ftypes`). They are made once and kept, so they may not
 // rest on a membership: a bound there holds if a membership that can be declared makes it hold, and the application
 // asks it in its world (`ask_open_bounds`; compiler §4.8). One that no membership can meet fails, as in plain Julia.
-// (a bit of the task's query world, `jl_making_fields`: a handler restores it.)
+// (a bit of the task's query world, `jl_making_fields`: a handler restores it.) The types made in a meet are made the same
+// way (`meet_substitute`, subtype.c).
 
 // What an application on this thread is made for is not a finalizer's, which runs where a lock is given back or a handler
 // is left, also while a type's fields are made: it starts from nothing (`run_finalizers`), and the state is put back
@@ -2487,6 +2488,25 @@ jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n)
     ask_guarded(t, NULL, params, n);
     JL_GC_POP();
     return t;
+}
+
+// Whether the bounds that the instance of a membership's entry asks hold in the query's world, at the values `given` of the
+// entry's variables (which are types in their own right). The type cache holds the instance from its first making on, also
+// where they do not.
+int jl_instance_holds(jl_value_t *t, jl_value_t **given, size_t n)
+{
+    if (!jl_applies_bounds(t, 0))
+        return 1;
+    volatile int holds = 0;
+    JL_TRY {
+        ask_guarded(t, NULL, given, n);
+        holds = 1;
+    }
+    JL_CATCH {
+        if (!jl_typetagis(jl_current_exception(jl_current_task), jl_typeerror_type))
+            jl_rethrow();
+    }
+    return holds;
 }
 
 // The answer of `Core.apply_type(head, params...)` for inference: the type, `nothing` where it throws, and where a bound

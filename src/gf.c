@@ -5187,13 +5187,13 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
 // sets to walk: set_instance plus its superset closure, over the §1 entry lists
 // on each visited set's own TypeName: an entry (M, Y) naming a visited S with
 // S <: M witnesses S ⊆ M ⊆ Y, so Y joins the walk too. Lists are tiny and
-// jl_declare_membership refuses set-in-set cycles (§1); seen-through-`sets`
-// dedup and the caps are belts.
+// jl_declare_membership refuses set-in-set cycles (§1). Each entry's instance joins
+// once, so the walk ends, however long the chain of sets is.
 static void membership_superset_sets(jl_value_t *set_instance, size_t entry_min_world, jl_array_t *sets)
 {
     jl_array_ptr_1d_push(sets, set_instance);
     size_t i = 0;
-    while (i < jl_array_nrows(sets) && jl_array_nrows(sets) < 16) {
+    while (i < jl_array_nrows(sets)) {
         jl_value_t *S = jl_array_ptr_ref(sets, i++);
         jl_value_t *Suw = jl_unwrap_unionall(S);
         if (!jl_is_datatype(Suw))
@@ -6182,7 +6182,9 @@ JL_DLLEXPORT jl_value_t *jl_membership_replay_sigs(jl_value_t *member, jl_value_
 
 // The memberships through a pattern bounded by a set (compiler §5.5): an entry whose pattern's variable has a
 // bound that names one of `sets` (`Compiled{Z} where Z <: X`, the library's kept forms) puts under its own set
-// the pattern's types whose parameter is under the bound, which the membership being walked changes. Appends
+// the pattern's types whose parameter is under the bound, which the membership being walked changes. So does a pattern
+// with the set at a covariant place (`Tuple{X}`), and an entry whose instance asks a bound at one of `sets` for the
+// pattern's variable (`P{T} Vector{T} where T`, with `P{E<:X}`). Appends
 // [member, instance, ...] for each such entry live in `world` but the membership itself, and adds the sets each
 // entry's instance joins to `sets`, until a pass over the entries adds none: the entries are finite and each is
 // taken once, so the search ends with all of them, however many there are.
@@ -6205,20 +6207,20 @@ static void membership_bounded_patterns(jl_array_t *sets, size_t world, jl_value
                 jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref((jl_array_t*)list, i);
                 if (en->min_world > world || jl_atomic_load_relaxed(&en->max_world) < world)
                     continue;
-                if (!jl_is_unionall(en->member) || (en->member == member0 && en->instance == inst0))
+                int asks = jl_applies_bounds(en->instance, 0), bounded = 0;
+                if (!(asks || jl_has_open_set_in(en->member)) || (en->member == member0 && en->instance == inst0))
                     continue;
                 int seen = 0;
                 for (size_t k = 0; k + 1 < jl_array_nrows(out) && !seen; k += 2)
                     seen = jl_array_ptr_ref(out, k) == en->member && jl_array_ptr_ref(out, k + 1) == en->instance;
                 if (seen)
                     continue;
-                int bounded = 0;
-                for (jl_value_t *p = en->member; jl_is_unionall(p) && !bounded; p = ((jl_unionall_t*)p)->body) {
-                    jl_tvar_t *v = ((jl_unionall_t*)p)->var;
-                    for (size_t s = 0; s < jl_array_nrows(sets) && !bounded; s++) {
-                        jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
-                        bounded = jl_is_datatype(Yuw) && set_name_nested(v->ub, ((jl_datatype_t*)Yuw)->name, 1, 1);
-                    }
+                for (size_t s = 0; s < jl_array_nrows(sets) && !bounded; s++) {
+                    jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
+                    if (!jl_is_datatype(Yuw))
+                        continue;
+                    jl_typename_t *Yn = ((jl_datatype_t*)Yuw)->name;
+                    bounded = set_name_nested(en->member, Yn, 0, 0) || (asks && jl_asks_at_set(en->instance, Yn));
                 }
                 if (!bounded)
                     continue;
@@ -6449,6 +6451,25 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     JL_GC_POP();
 }
 
+// The absences a pattern bounded by a set ends (compiler §4.8, §5.5): "`Vector{S}` is not in `Q`", folded before `S` joined
+// the bound `R` of `Q Vector{T} where T<:R`, has its edge at the signature of the missing membership's method. The pattern's
+// method was inserted with the pattern, and meets that signature only from the element's membership on: what its insertion
+// would end in this world is ended here. Called in the entry's world.
+static void membership_end_absences(jl_value_t *pattern, jl_value_t *set_instance, size_t max_world)
+{
+    jl_value_t *sig = NULL, *isect = NULL, *isect2 = NULL;
+    JL_GC_PUSH3(&sig, &isect, &isect2);
+    sig = jl_membership_method_sig(pattern, set_instance);
+    if (sig != jl_nothing) {
+        jl_methcache_t *mc = jl_method_table->cache;
+        JL_LOCK(&mc->writelock);
+        struct _typename_invalidate_backedge env = {sig, sig, &isect, &isect2, NULL, 0, max_world, 0, NULL};
+        invalidate_missing_backedges(&env);
+        JL_UNLOCK(&mc->writelock);
+    }
+    JL_GC_POP();
+}
+
 // clear_only: the replays' targets are found as for the walk, and each target's fast path is cleared, with no replay
 static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world,
                                           int clear_only)
@@ -6464,6 +6485,10 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
     JL_GC_PUSHARGS(gc, 19);
     uint64_t walk_t0 = membership_replay_log() ? jl_hrtime() : 0;
 
+    // (at an image's activation for its own patterns at a set too: their methods were inserted before its memberships were in
+    // force)
+    if (!clear_only && (walk_derived || (activation_blob != ~(size_t)0 && jl_has_open_set_in(member))))
+        membership_end_absences(member, set_instance, max_world);
     jl_array_t *sets = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     membership_superset_sets(set_instance, entry_min_world, sets);
     // move 1 (compiler §5.5): at an image's activation, which sets of the closure are new with the image. Under the
@@ -6972,7 +6997,7 @@ static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, siz
     JL_GC_PUSHARGS(gc, 5); // 0 the sets under the member, 1 their methods, 2 the closure's methods, 3 ms, 4 pairs
     jl_array_t *below = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     jl_array_ptr_1d_push(below, (jl_value_t*)((jl_datatype_t*)jl_unwrap_unionall(member))->name);
-    for (size_t i = 0; i < jl_array_nrows(below) && jl_array_nrows(below) < 64; i++) {
+    for (size_t i = 0; i < jl_array_nrows(below); i++) {
         jl_genericmemory_t *tab = jl_set_entries;
         jl_array_t *list = tab ? (jl_array_t*)jl_eqtable_get(tab, jl_array_ptr_ref(below, i), NULL) : NULL;
         for (size_t j = 0; list != NULL && j < jl_array_nrows(list); j++) {

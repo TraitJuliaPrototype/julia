@@ -1230,7 +1230,8 @@ STATIC_INLINE jl_task_t *query_task(void) JL_NOTSAFEPOINT
 // methods an insertion meets, the guards of a cache entry at a widened signature), so that no later membership
 // changes that state. Setting the query world keeps the bit; the exception handlers restore both as one field.
 #define MEMBERSHIP_COULD_BIT ((size_t)1 << (8 * sizeof(size_t) - 1))
-// The next bit: the types of a type's fields are being made (`inst_ftypes`, compiler §4.8). It is here so that a handler
+// The next bit: a type is made that nobody applies: a type's field (`inst_ftypes`, compiler §4.8), or in a meet
+// (`meet_substitute`). It is here so that a handler
 // restores it, also after a stack overflow at any place, and a task starts without it.
 #define MEMBERSHIP_FIELDS_BIT (MEMBERSHIP_COULD_BIT >> 1)
 // The third: the order of two signatures is being asked (compiler §5.2). It reads the declared supertypes and the
@@ -1432,14 +1433,19 @@ static int subtype_entry_body(jl_value_t *x, jl_value_t *pat, jl_value_t *inst, 
 {
     if (!subtype(x, pat, e, param))
         return 0;
-    JL_GC_PUSH1(&inst);
+    jl_value_t **vals; // the values of the pinned variables, and the instance
+    JL_GC_PUSHARGS(vals, npat + 1);
+    vals[npat] = inst;
+    size_t n = 0;
     jl_varbinding_t *b = e->vars;
     for (int k = 0; k < npat && inst != NULL; k++, b = b->prev) {
         // a value outside the set's parameter bounds is no instance: no match
-        if (b->lb == b->ub || (jl_is_type(b->lb) && jl_is_type(b->ub) && obviously_egal(b->lb, b->ub)))
-            inst = jl_substitute_var_nothrow(inst, b->var, b->lb, 1);
+        if (b->lb == b->ub || (jl_is_type(b->lb) && jl_is_type(b->ub) && obviously_egal(b->lb, b->ub))) {
+            vals[n++] = b->lb;
+            vals[npat] = inst = jl_substitute_var_nothrow(inst, b->var, b->lb, 1);
+        }
     }
-    int ans = inst != NULL && subtype_entry_instance(inst, y, e, param);
+    int ans = inst != NULL && jl_instance_holds(inst, vals, n) && subtype_entry_instance(inst, y, e, param);
     JL_GC_POP();
     return ans;
 }
@@ -2000,7 +2006,7 @@ static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
 // the entries live in `world` on a TypeName reachable from t (through parameters, a variable's
 // bounds, supertypes and entries' instances) whose set reaches one of `targets`
 static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *targets,
-                                     arraylist_t *out, arraylist_t *seen)
+                                     arraylist_t *out, arraylist_t *seen) JL_NOTSAFEPOINT
 {
     if (t == NULL)
         return;
@@ -2050,23 +2056,88 @@ static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *t
     }
 }
 
+// The sets at which the bounds of the applications in `t` ask (`P{T}` with `P{E<:X}`: `X`), and those it names there: in its
+// parameters, its supertypes and the fields of its declaration, as `ask_open_bounds` (jltypes.c) asks them. The types whose
+// parameters it applies on the way go to `seen` (a field `Foo{Vector{T}}` asks of `Vector`).
+static void asked_sets_in(jl_value_t *t, arraylist_t *out, arraylist_t *seen) JL_NOTSAFEPOINT
+{
+    if (t == NULL || !jl_applies_bounds(t, 0))
+        return;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        asked_sets_in(((jl_unionall_t*)t)->var->lb, out, seen);
+        asked_sets_in(((jl_unionall_t*)t)->var->ub, out, seen);
+    }
+    if (jl_is_uniontype(t)) {
+        asked_sets_in(((jl_uniontype_t*)t)->a, out, seen);
+        asked_sets_in(((jl_uniontype_t*)t)->b, out, seen);
+        return;
+    }
+    if (jl_is_vararg(t)) {
+        asked_sets_in(((jl_vararg_t*)t)->T, out, seen);
+        return;
+    }
+    if (!jl_is_datatype(t))
+        return;
+    for (size_t i = 0; i < seen->len; i++)
+        if (seen->items[i] == (void*)t)
+            return;
+    arraylist_push(seen, t);
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    open_sets_in(dt->name->wrapper, out);
+    open_sets_in(t, out);
+    for (size_t i = 0; i < jl_nparams(dt); i++)
+        asked_sets_in(jl_tparam(dt, i), out, seen);
+    asked_sets_in((jl_value_t*)dt->super, out, seen);
+    // (the declaration's own: a set that comes in by a parameter is named in `t`, and what is written is finite)
+    jl_svec_t *fields = dt->name == jl_tuple_typename ? NULL : ((jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper))->types;
+    for (size_t i = 0; fields != NULL && i < jl_svec_len(fields); i++)
+        asked_sets_in(jl_svecref(fields, i), out, seen);
+}
+
+// Whether the instance of an entry asks a bound at the set `tn`
+int jl_asks_at_set(jl_value_t *inst, jl_typename_t *tn) JL_NOTSAFEPOINT
+{
+    arraylist_t asked, seen;
+    arraylist_new(&asked, 0);
+    arraylist_new(&seen, 0);
+    asked_sets_in(inst, &asked, &seen);
+    int found = 0;
+    for (size_t i = 0; i < asked.len && !found; i++)
+        found = asked.items[i] == (void*)tn;
+    arraylist_free(&asked);
+    arraylist_free(&seen);
+    return found;
+}
+
 // The entries a positive answer `S <: X` may rest on in `world` (compiler §3.1, §4.8): each
 // entry live there, on a TypeName reachable from S or X, whose set reaches an open set that S or
 // X names. A lower bound turns the question around: in `Ref{Y} <: Ref{T} where T >: Z` the walk
 // asks `Z <: Y`, the member in X and the set in S; so both sides are read, both bounds of each
 // variable. Inference records them in the code's record when it folds the answer, and bounds the
-// code's worlds by theirs. Empty where neither side reaches one.
+// code's worlds by theirs. Empty where neither side reaches one. An entry whose pattern is bounded by a set holds for S
+// by others, at that set: `Vector{S} <: Q` by `Q Vector{T} where T<:R` rests on `S` in `R` too, at any depth. So does one whose
+// instance asks a bound, in a field too (`Co{Node{T}} W{T}`).
 JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X, size_t world)
 {
-    arraylist_t targets, out, seen;
+    arraylist_t targets, out, seen, asked;
     arraylist_new(&targets, 0);
     arraylist_new(&out, 0);
     arraylist_new(&seen, 0);
+    arraylist_new(&asked, 0);
     open_sets_in(X, &targets);
     open_sets_in(S, &targets);
-    if (targets.len > 0) {
+    for (size_t n = 0, na = 0; n < targets.len || na < asked.len; ) {
+        n = targets.len;
+        na = asked.len;
+        out.len = seen.len = 0;
         membership_entries_visit(S, world, &targets, &out, &seen);
         membership_entries_visit(X, world, &targets, &out, &seen);
+        for (size_t i = 0; i < na; i++)
+            membership_entries_visit((jl_value_t*)asked.items[i], world, &targets, &out, &seen);
+        for (size_t i = 0; i < out.len; i++) {
+            open_sets_in(((jl_membership_t*)out.items[i])->member, &targets);
+            asked_sets_in(((jl_membership_t*)out.items[i])->instance, &targets, &asked);
+        }
     }
     jl_svec_t *r = jl_alloc_svec_uninit(out.len);
     for (size_t i = 0; i < out.len; i++)
@@ -2074,6 +2145,7 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     arraylist_free(&targets);
     arraylist_free(&out);
     arraylist_free(&seen);
+    arraylist_free(&asked);
     return (jl_value_t*)r;
 }
 
@@ -4226,6 +4298,17 @@ static int var_occurs_inside(jl_value_t *v, jl_tvar_t *var, int inside, int want
     return 0;
 }
 
+// Substitute a variable's value in a meet. The meet rests on no membership a bound of a type in it would ask (compiler
+// §4.8): `Tuple{Type{T},Foo{T}} where T` meets `Tuple{Type{S},Any}` at `Foo{S}` whether or not `S` is in the bound's set
+// now, and whether or not `Foo{S}` exists already. A method lookup keeps no edge to a method whose meet is empty.
+static jl_value_t *meet_substitute(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow)
+{
+    int last = jl_set_making_fields(1);
+    jl_value_t *res = jl_substitute_var_nothrow(t, var, val, nothrow);
+    jl_set_making_fields(last);
+    return res;
+}
+
 static jl_value_t *omit_bad_union(jl_value_t *u, jl_tvar_t *t)
 {
     if (!jl_has_typevar(u, t))
@@ -4249,7 +4332,7 @@ static jl_value_t *omit_bad_union(jl_value_t *u, jl_tvar_t *t)
                 res = jl_bottom_type;
             }
             else if (obviously_egal(var->lb, ub)) {
-                res = jl_substitute_var_nothrow(body, var, ub, 2);
+                res = meet_substitute(body, var, ub, 2);
                 if (res == NULL)
                     res = jl_bottom_type;
             }
@@ -4437,7 +4520,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             }
             if (varval) {
                 JL_TRY {
-                    *btemp->lb = jl_substitute_var(ilb, vb->var, varval);
+                    *btemp->lb = meet_substitute(ilb, vb->var, varval, 0);
                 }
                 JL_CATCH {
                     res = jl_bottom_type;
@@ -4461,7 +4544,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 }
             }
             if (varval) {
-                iub = jl_substitute_var_nothrow(iub, vb->var, varval, 2);
+                iub = meet_substitute(iub, vb->var, varval, 2);
                 if (iub == NULL)
                     res = jl_bottom_type;
                 else
@@ -4633,12 +4716,12 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
         if (varval) {
             // you can construct `T{x} where x` even if T's parameter is actually
             // limited. in that case we might get an invalid instantiation here.
-            res = jl_substitute_var_nothrow(res, vb->var, varval, 2);
+            res = meet_substitute(res, vb->var, varval, 2);
             // simplify chains of UnionAlls where bounds become equal
             while (res != NULL && jl_is_unionall(res) && obviously_egal(((jl_unionall_t*)res)->var->lb,
                                                          ((jl_unionall_t*)res)->var->ub)) {
                 jl_unionall_t * ures = (jl_unionall_t *)res;
-                res = jl_substitute_var_nothrow(ures->body, ures->var, ures->var->lb, 2);
+                res = meet_substitute(ures->body, ures->var, ures->var->lb, 2);
             }
             if (res == NULL)
                 res = jl_bottom_type;
@@ -5112,7 +5195,7 @@ static jl_value_t *membership_instance(jl_value_t *x, jl_membership_t *en)
             env[n] = ((jl_unionall_t*)env[n])->body;
         env[n] = jl_substitute_var_nothrow(env[n], v, env[k], 1);
     }
-    jl_value_t *inst = env[n];
+    jl_value_t *inst = env[n] != NULL && jl_instance_holds(env[n], env, n) ? env[n] : NULL;
     JL_GC_POP();
     return inst;
 }
