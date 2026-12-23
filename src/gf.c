@@ -5555,11 +5555,11 @@ static jl_value_t *membership_subst_sig(jl_method_t *m, jl_array_t *sets,
         nnested += did;
     }
     // The member in one place: the types the membership adds under the signature. With the set in
-    // several places, a new call has the member in any one of them, which one signature does not say;
+    // several places, a new call has the member in any one of them (`f(::X, ::X)` at `(M, S)`), which one signature does not say;
     // nor does it at a bound the signature sets. There the replay is at the method's own signature:
     // what the membership adds is under it, and the method's own instances stay (a membership adds
     // no method and takes no type from under a signature; the walk passes over the replayed method).
-    if (whole || (nnested > 0 && nreplaced > 1)) {
+    if (whole || nreplaced > 1) {
         *clean = 3;
         JL_GC_POP();
         return msig;
