@@ -6308,6 +6308,7 @@ static int membership_entry_satisfied(jl_value_t *member, jl_value_t *set_instan
     return r;
 }
 
+static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, size_t world);
 JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *set_instance,
                                               size_t entry_min_world)
 {
@@ -6401,6 +6402,12 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
         walk_member_new = top_new || satisfied;
     }
     walk_member_new = top_new;
+    // a set that joins a set reverses an order made before: `Union{X, A}` came before the set Z by its closed part A, and Z
+    // comes before it once Z is in X. The insertions recorded the order of then (finding 495): the pairs of methods at the
+    // two sides are updated as at a removal
+    jl_value_t *muw = jl_unwrap_unionall(member);
+    if (jl_is_datatype(muw) && ((jl_datatype_t*)muw)->name->open_set)
+        membership_removal_unorder(member, sets, entry_min_world - 1);
     jl_membership_log(member, set_instance, entry_min_world - 1, jl_array_nrows(derived) / 2);
     shadow_cur_member = NULL;
     shadow_cur_set = NULL;
