@@ -2345,7 +2345,7 @@ JL_CALLABLE(jl_f__setsuper)
     jl_datatype_t *dt = (jl_datatype_t*)jl_unwrap_unionall(args[0]);
     JL_TYPECHK(_setsuper!, datatype, (jl_value_t*)dt);
     jl_set_datatype_super(dt, args[1]);
-    jl_add_super_bounds(dt);
+    jl_add_declared_bounds(dt);
     return jl_nothing;
 }
 
@@ -2586,6 +2586,7 @@ JL_CALLABLE(jl_f__typebody)
             jl_rethrow();
         }
     }
+    jl_add_declared_bounds(dt);
     if (jl_is_structtype(dt))
         jl_compute_field_offsets(dt);
 have_type:
