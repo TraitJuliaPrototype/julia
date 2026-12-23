@@ -543,6 +543,12 @@ STATIC_INLINE int member_queue_active(void)
     return (l != NULL && jl_array_nrows(l) > 0) || jl_atomic_load_acquire(&member_checks_running) > 0;
 }
 
+// the same, for inference: whether a caller's backedges are needed in every world (Compiler, member_answers_open)
+JL_DLLEXPORT int jl_member_answers_open(void) JL_NOTSAFEPOINT
+{
+    return member_queue_active();
+}
+
 // whether the code a call has found must not run (compiler §10.4): once every note made before is answered, code a failed
 // check has ended is dispatched again. Without a wait the test is of the code's own worlds: its note may have been
 // answered between the call's lookup and here, and the reads above then see the ending too.
@@ -2333,7 +2339,8 @@ JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, 
         // code that rests on code a member's failed check ended in every world is ended in every world too (compiler
         // §10.4), whatever world it was validated in: the check's walk over backedges skips code not yet promoted, and
         // a task in an older world would run it. Under this lock the two orders are covered: a failure before this
-        // point is seen in the edges here, one after it reaches this code by the backedges stored before.
+        // point is seen in the edges here, one after it reaches this code by the backedges stored before (in whatever
+        // world the code is valid, while an answer is open: Compiler, member_answers_open).
         int changed = 1;
         while (changed) {
             changed = 0;
