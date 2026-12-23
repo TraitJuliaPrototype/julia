@@ -416,8 +416,6 @@ struct CompileMode
     overlay::Union{Nothing,MethodTable}
     # the owner of the code (§2.3): `nothing` (Julia's), `:plain_rt`, the check's state
     owner::Any
-    # a `--trim` process before its output's compile notes the instances its output compile infers again (§7.6)
-    notes::Bool
     # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`, §7.6)
     report::Bool
     # the world the build's verifier runs in (the build's script sets it), or `typemax(UInt)`: the latest
@@ -428,15 +426,15 @@ function CompileMode(m::CompileMode; kind::Symbol = m.kind, policy::Symbol = m.p
                      record::Symbol = m.record, @nospecialize(root = m.root), @nospecialize(hook = m.hook),
                      assumed::Vector{Any} = m.assumed, modular::Bool = m.modular, unopt::Bool = m.unopt,
                      program::Vector{Any} = m.program, overlay::Union{Nothing,MethodTable} = m.overlay,
-                     @nospecialize(owner = m.owner), notes::Bool = m.notes, report::Bool = m.report,
+                     @nospecialize(owner = m.owner), report::Bool = m.report,
                      verify_world::UInt = m.verify_world)
     return CompileMode(kind, policy, members_final, methods_final, joins, declarations, record, root, hook, assumed,
-                       modular, unopt, program, overlay, owner, notes, report, verify_world)
+                       modular, unopt, program, overlay, owner, report, verify_world)
 end
 
 "A session's inference (compiler §2.3): the method's policy, Julia's joins, records for code in a fully typed mode."
 const SESSION = CompileMode(:session, :method, false, :none, :julia, :fully_typed, :fully_typed, nothing, nothing, Any[],
-                            false, false, Any[], nothing, nothing, false, false, typemax(UInt))
+                            false, false, Any[], nothing, nothing, false, typemax(UInt))
 "`return_type`'s run-time answers (compiler §1.4): every method plainly, under an owner of its own; no record."
 const RETURN_TYPE = CompileMode(SESSION; kind = :return_type, policy = :plain, record = :none, owner = :plain_rt)
 """
@@ -486,12 +484,11 @@ mutable struct ClosedTables
     saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
     candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
     operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
-    inferred::IdSet{CodeInstance}            # the code a build inferred by its own rules
 end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
-                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(), IdSet{CodeInstance}())
+                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}())
 const SESSION_TABLES = ClosedTables()
 
 """
@@ -573,11 +570,6 @@ function closed_tables()
     s = CLOSED_ACTIVE[]
     s isa ClosedCheck && return s.tables
     s isa ClosedBuild && return s.tables
-    # a `--trim` process before its output's compile notes into its build's tables: the instances its output compile
-    # infers again (§7.6)
-    b = CLOSED_BUILD_STATE[]
-    b === nothing || return b.tables
-    JLOptions().trim != 0 && return closed_build_state().tables
     return SESSION_TABLES
 end
 
@@ -611,16 +603,15 @@ struct NativeInterpreter <: AbstractInterpreter
 end
 
 # The mode a new interpreter takes where none is given: a session's, or the build's where a build's output compile is in
-# progress (compiler §7.6: every inference of the process then follows its rules); in a `--trim` process before it, a
-# session's that notes the instances the output compile infers again
+# progress (compiler §7.6). The code the build's process runs is a session's: no build is in progress while it is
+# inferred (`typeinf_ext_toplevel` at `SOURCE_MODE_ABI`)
 function default_mode(plainrt::Bool)
     s = CLOSED_ACTIVE[]
     if s isa ClosedBuild && s.output
         m = s.mode
         return plainrt ? CompileMode(m; policy = :plain, owner = :plain_rt) : m
     end
-    m = plainrt ? RETURN_TYPE : SESSION
-    return JLOptions().trim != 0 ? CompileMode(m; notes = true) : m
+    return plainrt ? RETURN_TYPE : SESSION
 end
 
 function NativeInterpreter(world::UInt = get_world_counter();
@@ -662,14 +653,20 @@ cache_owner(interp::NativeInterpreter) = interp.mode.owner
 # plain, 1 facts, -1 the policy the runtime reaches a method with
 code_policy(::AbstractInterpreter) = Cint(-1)
 code_policy(interp::NativeInterpreter) = interp.mode.policy === :plain ? Cint(-1) : Cint(interp.facts)
+# the same, as the runtime's cache and the engine are asked for it: what a closed build infers for its output is code of
+# its own kind, never the code its process runs (compiler §7.6; `JL_POLICY_FOR_OUTPUT`)
+const POLICY_FOR_OUTPUT = Cint(4)
+cache_policy(interp::AbstractInterpreter, policy::Cint = code_policy(interp)) = policy
+cache_policy(interp::NativeInterpreter, policy::Cint = code_policy(interp)) =
+    interp.mode.owner === nothing && interp.mode.methods_final !== :none ? policy + POLICY_FOR_OUTPUT : policy
 "A CodeInstance records the policy it is compiled in, before it is published (compiler §2.3)."
 function set_code_policy!(ci::CodeInstance, interp::AbstractInterpreter)
-    p = code_policy(interp)
+    p = cache_policy(interp)
     p >= 0 && ccall(:jl_ci_set_policy, Cvoid, (Any, Cint), ci, p)
     return ci
 end
 
-engine_reserve(interp::AbstractInterpreter, mi::MethodInstance) = engine_reserve(mi, cache_owner(interp), code_policy(interp))
+engine_reserve(interp::AbstractInterpreter, mi::MethodInstance) = engine_reserve(mi, cache_owner(interp), cache_policy(interp))
 engine_reserve(mi::MethodInstance, @nospecialize owner) = ccall(:jl_engine_reserve, Any, (Any, Any), mi, owner)::CodeInstance
 engine_reserve(mi::MethodInstance, @nospecialize(owner), policy::Cint) =
     ccall(:jl_engine_reserve_policy, Any, (Any, Any, Cint), mi, owner, policy)::CodeInstance
@@ -756,7 +753,7 @@ ipo_lattice(::AbstractInterpreter) = InferenceLattice(IPOResultLattice.instance)
 optimizer_lattice(::AbstractInterpreter) = SimpleInferenceLattice.instance
 
 function code_cache(interp::AbstractInterpreter)
-  cache = InternalCodeCache(cache_owner(interp), code_policy(interp))
+  cache = InternalCodeCache(cache_owner(interp), cache_policy(interp))
   worlds = WorldRange(get_inference_world(interp))
   return WorldView(cache, worlds)
 end

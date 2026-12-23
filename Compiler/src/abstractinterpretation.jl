@@ -671,16 +671,11 @@ const MAX_CLOSED_MEMBERS = 1024
 A closed build (compiler §7.6): `--trim`, once the build compiles its output. The members of every set are
 those the build has. The rules apply to what the build compiles for its output, from the start of
 `compile_and_emit_native`: code the build runs while it loads its program (a package's precompile workload, an
-`__init__`, a constant's initializer) is compiled as in a session.
+`__init__`, a constant's initializer), and every code its process runs after that (the compiler's own, the verifier's,
+the library's checks), is compiled as in a session. The two kinds lie side by side in a method instance's cache, told
+apart by a bit of the code's policy (`ci_for_output`): neither is ever taken for the other.
 """
 closed_build() = (b = CLOSED_ACTIVE[]; b isa ClosedBuild && b.output)
-# (the code a closed build inferred by its own rules, from the start of its output's compile, is its tables' `inferred`;
-# a lookup in the build ends any other code of Julia's own owner in the build's worlds, `get(::WorldView{InternalCodeCache})`)
-function closed_end_session_code!(ci::CodeInstance, world::UInt)
-    # (its callers are code of a session's rules too, each ended where the build looks it up: no backedge is followed)
-    ci.max_world >= world && setfield!(ci, :max_world, world - 1, :release)
-    return nothing
-end
 # a closed build's joins (`issimpleenoughtype`): in the build, and while the build's check runs in a session. Read where
 # no interpreter is at hand (the lattice's join, `specialize_method`): the mode of the check or build in progress
 function closed_joins()
@@ -708,12 +703,8 @@ specialize_method(match::MethodMatch; kwargs...) =
 # (the interpreter's mode: its methods are final, all or the checked module's own)
 closed_build(::AbstractInterpreter) = closed_build()
 closed_build(interp::NativeInterpreter) = interp.mode.methods_final !== :none
-# A build's process notes, from its start, the instances its output compile infers again by the closed rules
-# (`note_closed_operation!`): code inferred while the build loads its program is inferred as in a session. (An
-# interpreter of another kind has no mode: it reads the process's option.)
-closed_process() = JLOptions().trim != 0
-closed_process(::AbstractInterpreter) = closed_process()
-closed_process(interp::NativeInterpreter) = interp.mode.notes || closed_build(interp)
+# Whether an interpreter notes the instances a build's or a check's further rounds infer again (`note_closed_operation!`)
+closed_process(interp::AbstractInterpreter) = closed_build(interp)
 # A package's check (compiler §2.7): its sets gain members in the programs that use it, so a set with no member is
 # no "no method" fact: an operation's call there is typed by its declared result and the code after it is checked
 closed_package(::AbstractInterpreter) = false
@@ -1735,8 +1726,11 @@ function closed_build_reinfer!(world::UInt, stale::Union{Nothing,IdSet{Any}} = n
         ci = mi.cache
         while true
             # (also code that begins in the build's world: a round's own, inferred with fewer members)
-            ci.owner === owner && ci.min_world <= world && closed_end_code!(ci, world)
-            (stale === nothing || ci.owner !== owner) || push!(stale, ci)
+            # (a build's: its output's alone, not the code its process runs)
+            if ci.owner === owner && (owner !== nothing || ci_for_output(ci))
+                ci.min_world <= world && closed_end_code!(ci, world)
+                stale === nothing || push!(stale, ci)
+            end
             isdefined(ci, :next) || break
             ci = ci.next
         end

@@ -224,6 +224,8 @@ mi_policy_facts_at(mi::MethodInstance, facts::Bool) =
     ccall(:jl_mi_policy_at, Cint, (Any, Cint), mi, facts ? REACH_FACTS : REACH_PLAIN) != 0
 "The policy a CodeInstance of Julia's own owner was compiled in (`JL_CI_FLAGS_FACTS`)."
 ci_policy_facts(ci::CodeInstance) = (getfield(ci, :flags, :monotonic)::UInt8 & 0x20) !== 0x00
+"Whether a CodeInstance was inferred for a closed build's output (`JL_CI_FLAGS_OUTPUT`; compiler §7.6)."
+ci_for_output(ci::CodeInstance) = (getfield(ci, :flags, :monotonic)::UInt8 & 0x80) !== 0x00
 
 """
 The native interpreter of the other policy, in the same world and with the same parameters; one
@@ -363,7 +365,7 @@ function name_callee_code(interp::AbstractInterpreter, caller::MethodInstance, e
         e = edges[i]
         e isa MethodInstance || continue
         (e === caller || !(e.def isa Method) || is_membership_mi(e)) && continue
-        cache = WorldView(InternalCodeCache(cache_owner(interp), Cint(mi_policy_facts_at(e, interp.facts))), worlds)
+        cache = WorldView(InternalCodeCache(cache_owner(interp), cache_policy(interp, Cint(mi_policy_facts_at(e, interp.facts)))), worlds)
         ci = get(cache, e, nothing)
         ci isa CodeInstance || continue
         out === nothing && (out = Any[edges...])

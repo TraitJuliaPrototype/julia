@@ -9,7 +9,8 @@ ranges. This struct abstracts over access to this cache.
 """
 struct InternalCodeCache
     owner::Any # `jl_egal` is used for comparison
-    # the policy of the code (compiler §2.3): 0 plain, 1 facts, -1 the one the runtime reaches it with
+    # the policy of the code (compiler §2.3): 0 plain, 1 facts, -1 the one the runtime reaches it with; each plus
+    # `POLICY_FOR_OUTPUT` for a closed build's output (§7.6)
     policy::Cint
 end
 InternalCodeCache(@nospecialize owner) = InternalCodeCache(owner, Cint(-1))
@@ -24,9 +25,9 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
     elseif isa(m, Method)
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
     end
+    # (a closed build's output and the code its process runs never mix, compiler §7.6)
+    @assert cache.owner !== nothing || ci_for_output(ci) === (cache.policy >= POLICY_FOR_OUTPUT - 1)
     ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
-    # code a closed build infers by its own rules (compiler §7.6)
-    cache.owner === nothing && closed_build() && push!(closed_tables().inferred, ci)
     return cache
 end
 
@@ -81,14 +82,7 @@ function get(wvc::WorldView{InternalCodeCache}, mi::MethodInstance, default)
     if r === nothing
         return default
     end
-    r = r::CodeInstance
-    # A closed build infers its output by its own rules (compiler §7.6): code inferred by a session's rules (an
-    # image's, or code compiled while the build loaded its program) ends in the build's worlds, and is inferred again
-    if wvc.cache.owner === nothing && closed_build() && !(r in closed_tables().inferred)
-        closed_end_session_code!(r, first(wvc.worlds))
-        return get(wvc, mi, default)
-    end
-    return r
+    return r::CodeInstance
 end
 
 function getindex(wvc::WorldView{InternalCodeCache}, mi::MethodInstance)

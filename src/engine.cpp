@@ -64,12 +64,12 @@ static SmallVector<InferKey, 0> Awaiting; // (this could be merged into ptls als
 extern "C" {
 #endif
 
-// the policy a reservation is for: the one asked for, for Julia's own owner only
+// the policy a reservation is for, as a mask: the one asked for, for Julia's own owner only
 static int reserve_facts(jl_method_instance_t *m, jl_value_t *owner, int facts) JL_NOTSAFEPOINT
 {
     if (owner != jl_nothing)
         return 0;
-    return facts < 0 ? jl_mi_policy_at(m, JL_REACH_RUNTIME) : facts != 0;
+    return jl_policy_mask(m, facts);
 }
 
 jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner)
@@ -77,14 +77,16 @@ jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner
     return jl_engine_reserve_policy(m, owner, -1);
 }
 
-// `facts` is 0 plain, 1 facts, or -1 for the policy the runtime reaches `m` with
+// `facts` is 0 plain, 1 facts, or -1 for the policy the runtime reaches `m` with; plus JL_POLICY_FOR_OUTPUT for the
+// code of a closed build's output, which is reserved apart from the code the process runs
 JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve_policy(jl_method_instance_t *m, jl_value_t *owner, int facts)
 {
     jl_task_t *ct = jl_current_task;
     ct->ptls->engine_nqueued++; // disables finalizers until inference is finished on this method graph
+    int asked = facts;
     facts = reserve_facts(m, owner, facts);
     jl_code_instance_t *ci = jl_new_codeinst_uninit(m, owner); // allocate a placeholder
-    jl_ci_set_policy(ci, facts);
+    jl_ci_set_policy(ci, asked);
     JL_GC_PUSH1(&ci);
     auto tid = jl_atomic_load_relaxed(&ct->tid);
     if (([tid, m, owner, ci, facts] () -> bool { // necessary scope block / lambda for unique_lock
@@ -191,7 +193,7 @@ void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src)
 {
     jl_task_t *ct = jl_current_task;
     std::unique_lock lock(engine_lock);
-    int facts = ci->owner == jl_nothing && (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FACTS) != 0;
+    int facts = ci->owner == jl_nothing ? jl_ci_policy(ci) : 0;
     auto record = Reservations.find(InferKey{jl_get_ci_mi(ci), ci->owner, facts});
     if (record == Reservations.end() || record->second.ci != ci)
         return;

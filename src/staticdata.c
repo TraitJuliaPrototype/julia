@@ -633,6 +633,22 @@ static int codeinst_may_be_runnable(jl_code_instance_t *ci, int incremental) {
     return jl_atomic_load_relaxed(&ci->min_world) <= jl_typeinf_world && jl_typeinf_world <= max_world;
 }
 
+// What a trimmed image keeps of the method instance's code from `ci` on (compiler §7.6): where the instance has code of
+// the build's output, the code of the same policy that the build's process ran is left out.
+static jl_code_instance_t *trimmed_kept_code(jl_method_instance_t *mi, jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    for (; ci != NULL; ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (ci->owner != jl_nothing || (jl_ci_policy(ci) & JL_CODE_OUTPUT))
+            return ci;
+        jl_code_instance_t *out = jl_atomic_load_relaxed(&mi->cache);
+        while (out != NULL && (out->owner != jl_nothing || jl_ci_policy(out) != (jl_ci_policy(ci) | JL_CODE_OUTPUT)))
+            out = jl_atomic_load_relaxed(&out->next);
+        if (out == NULL)
+            return ci;
+    }
+    return NULL;
+}
+
 // Anything that requires uniquing or fixing during deserialization needs to be "toplevel"
 // in serialization (i.e., have its own entry in `serialization_order`). Consequently,
 // objects that act as containers for other potentially-"problematic" objects must add such "children"
@@ -691,6 +707,11 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             // them wrong and segfault. The jl_code_for_staged function should
             // prevent this from happening, so we do not need to detect that user
             // error now.
+        }
+        if (jl_options.trim) {
+            jl_code_instance_t *first = jl_atomic_load_relaxed(&mi->cache), *kept = trimmed_kept_code(mi, first);
+            if (kept != first)
+                record_field_change((jl_value_t**)&mi->cache, (jl_value_t*)kept);
         }
         // don't recurse into all backedges memory (yet)
         jl_value_t *backedges = get_replaceable_field((jl_value_t**)&mi->backedges, 1);
@@ -776,6 +797,11 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
     if (jl_is_code_instance(v)) {
         jl_code_instance_t *ci = (jl_code_instance_t*)v;
         jl_method_instance_t *mi = jl_get_ci_mi(ci);
+        if (jl_options.trim) {
+            jl_code_instance_t *next = jl_atomic_load_relaxed(&ci->next), *kept = trimmed_kept_code(mi, next);
+            if (kept != next)
+                record_field_change((jl_value_t**)&ci->next, (jl_value_t*)kept);
+        }
         if (s->incremental) {
             // make sure we don't serialize other reachable cache entries of foreign methods
             // Should this now be:

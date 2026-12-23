@@ -6569,7 +6569,11 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
 
     if (closure_method->source) {
         mi = jl_specializations_get_linfo(closure_method, sigtype, jl_emptysvec);
-        ci = (jl_code_instance_t*)jl_rettype_inferred_addr(mi, ctx.min_world, ctx.max_world);
+        // (in a closed build's output, the output's code, compiler §7.6)
+        if (ctx.codeinst != NULL && (jl_atomic_load_relaxed(&ctx.codeinst->flags) & JL_CI_FLAGS_OUTPUT))
+            ci = (jl_code_instance_t*)jl_rettype_inferred_policy(jl_nothing, mi, ctx.min_world, ctx.max_world, JL_POLICY_FOR_OUTPUT - 1);
+        else
+            ci = (jl_code_instance_t*)jl_rettype_inferred_addr(mi, ctx.min_world, ctx.max_world);
     }
     else {
         mi = (jl_method_instance_t*)jl_atomic_load_relaxed(&closure_method->specializations);

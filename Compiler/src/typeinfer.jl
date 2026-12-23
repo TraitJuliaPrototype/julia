@@ -112,7 +112,7 @@ function equivalent_cached_ci(callee::CodeInstance, world::UInt)
     c = head
     while true
         if c !== callee && isdefined(c, :inferred) && c.def === callee.def && c.owner === callee.owner &&
-                (c.owner !== nothing || ci_policy_facts(c) == ci_policy_facts(callee)) &&
+                (c.owner !== nothing || (ci_policy_facts(c) == ci_policy_facts(callee) && ci_for_output(c) == ci_for_output(callee))) &&
                 c.rettype === callee.rettype &&
                 c.min_world <= world <= c.max_world
             ci_has_invoke(c) && return c
@@ -1928,16 +1928,26 @@ end
 # reaches `mi`
 function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8, trim_mode::UInt8, facts::Bool)
     inf_params = InferenceParams(; force_enable_inference = trim_mode != TRIM_NO)
-    interp = NativeInterpreter(world; inf_params, facts)
-    return typeinf_ext_toplevel(interp, mi, source_mode)
+    active = CLOSED_ACTIVE[]
+    (active === nothing || source_mode != SOURCE_MODE_ABI) &&
+        return typeinf_ext_toplevel(NativeInterpreter(world; inf_params, facts), mi, source_mode)
+    # The runtime asks for code to run: a session's, whatever build or check is in progress (compiler §7.6). The rules of
+    # a build are its output's: the compiler, the verifier and the library's checks run in the build's process too.
+    CLOSED_ACTIVE[] = nothing
+    try
+        return typeinf_ext_toplevel(NativeInterpreter(world; inf_params, facts), mi, source_mode)
+    finally
+        CLOSED_ACTIVE[] = active
+    end
 end
 
-# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`.
-function holds_plain_code(mi::MethodInstance, world::UInt)
+# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`, of the kind `interp` makes.
+function holds_plain_code(interp::AbstractInterpreter, mi::MethodInstance, world::UInt)
+    output = cache_policy(interp) >= POLICY_FOR_OUTPUT - 1
     isdefined(mi, :cache) || return false
     ci = mi.cache
     while true
-        if ci.owner === nothing && !ci_policy_facts(ci) && ci.min_world <= world <= ci.max_world
+        if ci.owner === nothing && !ci_policy_facts(ci) && ci_for_output(ci) === output && ci.min_world <= world <= ci.max_world
             return true
         end
         isdefined(ci, :next) || return false
@@ -1975,7 +1985,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 ci isa CodeInstance && push!(workqueue, ci)
                 # and plainly too where plain code (the compiler's, under `all`) reached it in this process:
                 # an image keeps machine code for each policy of code it holds
-                if facts && holds_plain_code(item, world)
+                if facts && holds_plain_code(interp, item, world)
                     ci = typeinf_ext(interp_for_policy(interp, false), item, SOURCE_MODE_GET_SOURCE)
                     ci isa CodeInstance && push!(workqueue, ci)
                 end
@@ -2426,14 +2436,12 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         interp = NativeInterpreter(get_world_counter(); inf_params)
     )
 
-    # a closed build (compiler §7.6): code that met an operation's call at a set before every member
-    # was declared is inferred again
+    # a closed build (compiler §7.6): its output is inferred by its rules, none of it before this
     if trim_mode != TRIM_NO
         latest = UInt(0)        # (the compiler's own world has no `maximum`)
         for w in worlds
             w > latest && (latest = w)
         end
-        latest > 0 && closed_build_reinfer!(latest)
         closed_used_reset!()
         # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`), a setting of its mode
         b = closed_build_state()
