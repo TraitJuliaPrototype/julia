@@ -10435,20 +10435,23 @@ static void member_wait_yield(void)
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
     jl_value_t *y = jl_get_global_value(jl_base_module, jl_symbol("yield"), ct->world_age);
     if (y != NULL) {
+        // An interrupt inside `yield` can leave the task half queued: every later `yield` of it then throws. So it is held, and
+        // thrown here, where the task has changed nothing; so is what `yield` throws itself, which a loop would repeat for ever.
         JL_GC_PUSH1(&y);
+        JL_SIGATOMIC_BEGIN();
         JL_TRY {
             jl_apply(&y, 1);
         }
         JL_CATCH {
-            if (jl_is_interrupt(jl_current_exception(ct))) // (the task that waits has changed nothing)
-                jl_rethrow();
-            jl_cpu_pause();
+            JL_SIGATOMIC_END();
+            jl_rethrow();
         }
         JL_GC_POP();
+        ct->world_age = last_age;
+        JL_SIGATOMIC_END();
+        return;
     }
-    else {
-        jl_cpu_pause();
-    }
+    jl_cpu_pause();
     ct->world_age = last_age;
 }
 
