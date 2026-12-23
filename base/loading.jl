@@ -1459,17 +1459,29 @@ function register_restored_modules(sv::SimpleVector, pkg::PkgId, path::String)
     get!(PkgOrigin, pkgorigins, pkg).cachepath = path
 
     inits = sv[2]::Vector{Any}
-    if !isempty(inits)
-        unlock(require_lock) # temporarily _unlock_ during these callbacks
-        try
-            for (i, mod) in pairs(inits)
-                run_module_init(mod, i)
-            end
-        finally
-            lock(require_lock)
-        end
-    end
+    isempty(inits) || run_restored_inits(inits)
     return restored
+end
+
+# The modules whose `__init__` an interrupt cut short, or kept from running: the next load runs them first (`__require_prelocked`).
+const interrupted_inits = Vector{Any}()
+
+function run_restored_inits(inits::Vector{Any})
+    assert_havelock(require_lock)
+    unlock(require_lock) # temporarily _unlock_ during these callbacks
+    done = 0; cut = false
+    try
+        for (i, mod) in pairs(inits)
+            run_module_init(mod, i)
+            done = i
+        end
+    catch err
+        cut = err isa InterruptException || (err isa InitError && err.error isa InterruptException)
+        rethrow()
+    finally
+        lock(require_lock)
+        cut && append!(interrupted_inits, inits[done+1:end])
+    end
 end
 
 function run_module_init(mod::Module, i::Int=1)
@@ -2750,6 +2762,7 @@ disable_parallel_precompile::Bool = false
 # Returns `nothing` or the new(ish) module
 function __require_prelocked(pkg::PkgId, env)
     assert_havelock(require_lock)
+    isempty(interrupted_inits) || run_restored_inits(splice!(interrupted_inits, 1:length(interrupted_inits)))
 
     # perform the search operation to select the module file require intends to load
     path = locate_package(pkg, env)

@@ -785,6 +785,9 @@ JL_DLLEXPORT jl_value_t *jl_call_in_typeinf_world(jl_value_t **args, int nargs)
     size_t last_mq = jl_set_membership_query_world(jl_membership_query_world() ? jl_membership_query_world() : last_age);
     int last_pure = ct->ptls->in_pure_callback;
     ct->ptls->in_pure_callback = 0;
+    // The leases are the thread's (src/engine.cpp), so the task stays on it: a check's hook that inference reaches may yield.
+    int8_t last_sticky = ct->sticky;
+    ct->sticky = 1;
     jl_value_t *ret = NULL;
     JL_GC_PUSH1(&ret);
     JL_SIGATOMIC_BEGIN();
@@ -794,10 +797,12 @@ JL_DLLEXPORT jl_value_t *jl_call_in_typeinf_world(jl_value_t **args, int nargs)
     }
     JL_CATCH {
         jl_engine_end_leases(leases);
+        ct->sticky = last_sticky;
         ct->ptls->in_pure_callback = last_pure;
         JL_SIGATOMIC_END(); // (a pending interrupt is thrown here, in the exception's place; so each handler outside runs once)
         jl_rethrow();
     }
+    ct->sticky = last_sticky;
     ct->ptls->in_pure_callback = last_pure;
     ct->world_age = last_age;
     jl_set_membership_query_world(last_mq);
