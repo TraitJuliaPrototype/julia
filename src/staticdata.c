@@ -4686,6 +4686,8 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             // allow users to start running in this updated world
             if (new_methods || new_memberships)
                 jl_atomic_store_release(&jl_world_counter, world);
+            for (size_t i = 0; new_memberships && i + 1 < jl_array_nrows(ext_memberships); i += 2) // (as at a declaration)
+                jl_member_states_reopen(((jl_membership_t*)jl_array_ptr_ref(ext_memberships, i + 1))->member);
             // now permit more methods to be added again
             JL_UNLOCK(&world_counter_lock);
             // move 1's shadow log: the activation's walks resolved in the world the counter has reached

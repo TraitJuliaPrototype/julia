@@ -999,6 +999,7 @@ void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_me
         jl_membership_t *en = (jl_membership_t*)jl_array_ptr_ref(list, i + 1);
         if (jl_atomic_load_relaxed(&en->max_world) != ~(uint64_t)0)
             continue;
+        jl_member_states_reopen(en->member);
         size_t idx = external_blob_index((jl_value_t*)en);
         int image = idx < n_linkage_blobs();
         int mode1 = jl_membership_move1();
@@ -1660,8 +1661,10 @@ JL_DLLEXPORT jl_value_t *jl_declare_membership(jl_value_t *member, jl_value_t *s
     jl_membership_dispatch_walk(member, set_instance, min_world);
     jl_deep_ending_pop(pushed);
     jl_membership_ambiguity_report(member, set_instance, min_world);
+    jl_member_states_reopen(member);
     jl_set_membership_query_world(mq);
     jl_atomic_store_release(&jl_world_counter, min_world);
+    jl_member_states_reopen(member); // (a check begun since the first call ran in the world before: its failure goes too)
     JL_UNLOCK(&world_counter_lock);
     // move 1's shadow log: the walk's candidates resolved in the world the counter has reached
     if (jl_membership_move1() & MOVE1_SHADOW)

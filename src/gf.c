@@ -512,26 +512,46 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
 
 jl_mutex_t jl_typeinf_lock;
 JL_DLLEXPORT int jl_member_queue_drain(void);
-static _Atomic(int) member_checks_running = 0;     // the checks in progress (compiler §10.4)
-static _Atomic(int) member_inferring = 0;          // the tasks between their outermost inference and its drain
+// No code that rests on an unanswered member runs (compiler §10.4). Inference notes each such use in jl_member_pending
+// before the code that rests on it is published. From then until it is answered (the member passed, or the code is
+// ended) a note is in the list, or its answer is under way, counted here: a drain that holds it, from before it takes it
+// from the list until it is answered; or a check in progress at a first use, from before its state is "in progress" until
+// it has drained the notes that waited for it. So the list read empty and then the count read zero say that every note
+// made before is answered, whoever made it: a compile, an ask of the hook, reflection. Each task that is about to run
+// code, outside inference and a check, waits for that, and drains the list itself where no answer is under way
+// (member_wait_queue). A member with a kept answer that is asked again counts nothing: its answer stands.
+static _Atomic(int) member_checks_running = 0;
+static _Atomic(int) member_asks = 0;               // the hook's calls under way: the entries of jl_member_check_tasks
+static _Atomic(size_t) member_failed_notes = 0;    // the noted uses failed so far, and the ended code inference took
+static _Atomic(size_t) member_declarations = 0;    // the memberships come into force so far (jl_member_states_reopen)
 static void member_check_enter(jl_value_t *T, jl_value_t *X);
-static void member_check_leave(void);
+static void member_check_leave(jl_value_t *T, jl_value_t *X);
 static int member_in_check(void);
 static int member_check_innermost(jl_task_t *ct, jl_value_t **T, jl_value_t **X) JL_NOTSAFEPOINT;
 static int member_wait_queue(void);
 static int member_code_ended(jl_code_instance_t *ci);
+// whether a member's failed check has ended code in every world (compiler §10.4); set under world_counter_lock
+static _Atomic(int) member_ended_any = 0;
 static void member_end_resting_code(jl_code_instance_t *ci);
 static void member_ended_at_fill(jl_code_instance_t *ci);
 extern jl_array_t *jl_member_pending;
-// whether code may rest on a member whose check has not ended (compiler §10.4): a check is in progress, or a task that
-// is between its outermost inference and the drain of its queue has noted a member. A member noted by inference that no
-// drain follows (the library's own `infer_return_type`) waits for the next drain and makes no one wait.
+// whether code may rest on a member that has no answer (above). The list is read before the count: a drain raises the
+// count and then takes the notes, so a reader that finds them taken finds the drain counted.
 STATIC_INLINE int member_queue_active(void)
 {
-    if (jl_atomic_load_acquire(&member_checks_running) > 0)
-        return 1;
-    jl_array_t *l = jl_member_pending;
-    return jl_atomic_load_acquire(&member_inferring) > 0 && l != NULL && jl_array_nrows(l) > 0;
+    jl_array_t *l = jl_atomic_load_acquire((_Atomic(jl_array_t*)*)&jl_member_pending);
+    return (l != NULL && jl_array_nrows(l) > 0) || jl_atomic_load_acquire(&member_checks_running) > 0;
+}
+
+// whether the code a call has found must not run (compiler §10.4): once every note made before is answered, code a failed
+// check has ended is dispatched again. Without a wait the test is of the code's own worlds: its note may have been
+// answered between the call's lookup and here, and the reads above then see the ending too.
+STATIC_INLINE int member_code_dropped(jl_code_instance_t *m)
+{
+    if (__unlikely(member_queue_active()) && member_wait_queue())
+        return jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m);
+    return __unlikely(jl_atomic_load_relaxed(&member_ended_any)) &&
+           jl_atomic_load_relaxed(&m->max_world) < jl_atomic_load_relaxed(&m->min_world);
 }
 
 // run type inference on lambda "mi" for given argument types.
@@ -603,8 +623,7 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     // increase that limit, we'll need to
     // allocate another bit for the counter.
     int outermost = (ct->reentrant_timing & 0b1110) == 0;
-    if (outermost)
-        jl_atomic_fetch_add(&member_inferring, 1);
+    size_t failed_notes = jl_atomic_load_acquire(&member_failed_notes);
     ct->reentrant_timing += 0b10;
     JL_LOCK(&jl_typeinf_lock);
     JL_TRY {
@@ -655,13 +674,32 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
     int again = 0;
     if (outermost) {
         again = jl_member_queue_drain() > 0;
-        jl_atomic_fetch_add(&member_inferring, -1);
-        again |= member_wait_queue(); // checks in progress on another thread: looked up again once they end
+        if (member_wait_queue()) // answers under way on another task, or notes left: looked up again once each is answered
+            again = 1;
     }
-    // code that rests on code a failed check ended (compiler §10.4) is ended too before it is looked up again: inferred
-    // while the check ran, it took the ended code's answer, and a cache that still holds it would return it
-    if (again && ci != NULL && member_code_ended(ci))
+    // the compile hands out no code that rests on code a failed check ended (compiler §10.4), whichever drain failed
+    // it, this one or an earlier one: inferred before the failure (the drain follows inference), the code took the
+    // ended code's answer, and inference emitted it with its callees to the JIT (add_codeinsts_to_jit!). It is ended
+    // in every world, and the compile infers again; a cache that still held it would return it.
+    // Top-level code keeps no edges (Julia stores none for a block), so what it folded is not recorded: it is ended
+    // where any noted use failed since its inference began, whichever task's drain failed it. Every note its code rests
+    // on was made before the wait above found the list empty and the count at zero, so each is answered, and a failure was
+    // counted in member_failed_notes before its drain left the count; a note failed before the block's inference began
+    // is counted where that inference takes the code it ended (jl_member_ended_code_taken). A block is inferred once,
+    // from a source its inference consumes, so its ended code is returned, and the block is inferred again from a copy
+    // of its source (jl_toplevel_eval_flex).
+    int toplevel = !jl_is_method(mi->def.method);
+    if (toplevel)
+        again = jl_atomic_load_acquire(&member_failed_notes) != failed_notes;
+    if (ci != NULL && ((toplevel && again) ||
+                       ((again || jl_atomic_load_relaxed(&member_ended_any)) && member_code_ended(ci)))) {
         member_end_resting_code(ci);
+        // inferred again only where the ending took: the next inference then finds no code to return
+        if (jl_atomic_load_relaxed(&ci->max_world) < jl_atomic_load_relaxed(&ci->min_world))
+            again = 1;
+    }
+    if (toplevel)
+        again = 0;
     JL_GC_POP();
     JL_GC_POP();
     if (again)
@@ -1906,6 +1944,55 @@ static inline jl_typemap_entry_t *lookup_leafcache(jl_genericmemory_t *leafcache
 }
 static jl_value_t *box_constructor_set(jl_value_t *tt);
 static int member_cache_allowed(jl_tupletype_t *tt, jl_method_t *m, jl_svec_t *sparams);
+// The entry of a call `tt` at a method whose signature `sig` names a set (compiler §10.4): the call's own types at each
+// position whose declared type names a set, Julia's compileable types (`wide`) at the others. NULL where that is the
+// call's own types throughout, or where `wide` folds into a vararg a tail whose declared type names a set.
+static jl_value_t *member_cache_sig(jl_tupletype_t *tt, jl_tupletype_t *wide, jl_value_t *sig)
+{
+    jl_value_t *sigu = jl_unwrap_unionall(sig);
+    if (!jl_is_datatype(sigu))
+        return NULL;
+    size_t nd = jl_nparams(sigu), nt = jl_nparams(tt), nw = jl_nparams(wide);
+    int sigva = nd > 0 && jl_is_vararg(jl_tparam(sigu, nd - 1));
+    jl_svec_t *p = NULL;
+    jl_value_t *res = NULL;
+    JL_GC_PUSH2(&p, &res);
+    int changed = 0, wider = 0, ok = 1;
+    for (size_t i = 0; i < nw && ok; i++) {
+        jl_value_t *w = jl_tparam(wide, i);
+        jl_value_t *d = sigva && i + 1 >= nd ? jl_tparam(sigu, nd - 1) : i < nd ? jl_tparam(sigu, i) : NULL;
+        if (d == NULL) {
+            ok = 0;
+            break;
+        }
+        int atset = jl_has_open_set_in(d);
+        if (jl_is_vararg(w)) {          // a tail folded into a vararg: wider only where no set types it
+            ok = !atset;
+            wider = 1;
+            continue;
+        }
+        jl_value_t *t = i < nt ? jl_tparam(tt, i) : NULL;
+        if (t == NULL || jl_is_vararg(t)) {
+            ok = 0;
+            break;
+        }
+        if (jl_egal(t, w))
+            continue;
+        if (atset) {
+            if (p == NULL)
+                p = jl_svec_copy(wide->parameters);
+            jl_svecset(p, i, t);
+            changed = 1;
+        }
+        else {
+            wider = 1;
+        }
+    }
+    if (ok && wider)
+        res = changed ? jl_apply_tuple_type(p, 1) : (jl_value_t*)wide;
+    JL_GC_POP();
+    return res;
+}
 jl_method_instance_t *cache_method(
         jl_methtable_t *mt, jl_methcache_t *mc, _Atomic(jl_typemap_t*) *cache, jl_value_t *parent JL_PROPAGATES_ROOT,
         jl_tupletype_t *tt, // the original tupletype of the signature
@@ -1960,7 +2047,8 @@ jl_method_instance_t *cache_method(
     jl_value_t *temp2 = NULL;
     jl_value_t *temp3 = NULL;
     jl_svec_t *newparams = NULL;
-    JL_GC_PUSH5(&temp, &temp2, &temp3, &newmeth, &newparams);
+    jl_value_t *cachesig = NULL;
+    JL_GC_PUSH6(&temp, &temp2, &temp3, &newmeth, &newparams, &cachesig);
 
     // Consider if we can cache with the preferred compile signature
     // so that we can minimize the number of required cache entries.
@@ -1997,15 +2085,22 @@ jl_method_instance_t *cache_method(
         cache_with_orig = 1;
     if (jl_member_hook != NULL && (jl_has_open_set_in(definition->sig) || box_constructor_set((jl_value_t*)tt) != NULL)) {
         // the cache invariant (compiler §10.4; member_cache_allowed): no entry is made for a call whose match rests on a
-        // member whose check has not passed, and an entry of a method at a set (or of the box's constructor) is the
-        // call's own types, never wider: a member's first use is served by no other member's entry. The instance is the
-        // compileable signature's all the same.
+        // member whose check has not passed, and an entry of a method at a set is the call's own types at each of the
+        // set's positions (the box's constructor: at every position): a member's first use is served by no other
+        // member's entry. A position whose declared type names no set is as wide as Julia makes it, with Julia's
+        // guards; the match's static parameters are the call's (jl_compilation_sig's condition), so the entry serves
+        // only calls whose pairs are this call's. The instance is the compileable signature's all the same.
         if (!member_cache_allowed(tt, definition, sparams)) {
             JL_GC_POP();
             if (mc) JL_UNLOCK(&mc->writelock);
             return newmeth;
         }
-        cache_with_orig = 1;
+        if (!cache_with_orig && box_constructor_set((jl_value_t*)tt) == NULL)
+            cachesig = member_cache_sig(tt, compilationsig, definition->sig);
+        if (cachesig == NULL)
+            cache_with_orig = 1;
+        else
+            compilationsig = (jl_tupletype_t*)cachesig;
     }
 
     // Capture world counter at start to detect races
@@ -2177,8 +2272,10 @@ jl_method_instance_t *cache_method(
         JL_UNLOCK(&mc->writelock);
 
         // Only set METHOD_SIG_LATEST_ONLY on method instance if method does NOT have the bit, no guards required, and min_valid == primary_world
+        // (the bit answers for the instance's own signature: not from a lookup at an entry's narrower one, compiler §10.4)
         int should_set_dispatch_status = !(jl_atomic_load_relaxed(&definition->dispatch_status) & METHOD_SIG_LATEST_ONLY) &&
             (!cache_with_orig && jl_svec_len(guardsigs) == 0) &&
+            (cachesig == NULL || jl_egal(cachesig, newmeth->specTypes)) &&
             min_valid == jl_atomic_load_relaxed(&definition->primary_world) &&
             !(jl_atomic_load_relaxed(&newmeth->dispatch_status) & METHOD_SIG_LATEST_ONLY);
 
@@ -2202,8 +2299,6 @@ jl_method_instance_t *cache_method(
     return newmeth;
 }
 
-// whether a member's failed check has ended code in every world (compiler §10.4); set under world_counter_lock
-static _Atomic(int) member_ended_any = 0;
 JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, size_t validated_world)
 {
     size_t current_world = jl_atomic_load_relaxed(&jl_world_counter);
@@ -7685,8 +7780,7 @@ jl_value_t *jl_fptr_const_return(jl_value_t *f, jl_value_t **args, uint32_t narg
 {
     // code inferred with a member's check pending or in progress (compiler §10.4): its constant is the answer only
     // once the check has passed; code the check ended meanwhile is dispatched again
-    if (__unlikely(member_queue_active()) && member_wait_queue() &&
-        (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
+    if (member_code_dropped(m)) {
         if (member_code_ended(m))
             member_end_resting_code(m);    // (ended, so that the call compiles again rather than finding it)
         return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
@@ -7717,7 +7811,7 @@ jl_value_t *jl_fptr_wait_for_compiled(jl_value_t *f, jl_value_t **args, uint32_t
         // the first run of code emitted lazily: code inferred on another thread with a member's check pending or in
         // progress runs only once the check has ended, and code the check ended meanwhile is dispatched again
         // (compiler §10.4)
-        if (member_wait_queue() && (jl_atomic_load_acquire(&m->max_world) < jl_current_task->world_age || member_code_ended(m))) {
+        if (member_code_dropped(m)) {
             if (member_code_ended(m))
                 member_end_resting_code(m);
             return jl_invoke(f, args, nargs, jl_get_ci_mi(m));
@@ -8982,6 +9076,29 @@ jl_array_t *jl_member_failed_users JL_GLOBALLY_ROOTED = NULL;
 jl_array_t *jl_member_failures JL_GLOBALLY_ROOTED = NULL;
 jl_mutex_t jl_member_state_lock;
 
+// whether this task is asking the hook about the pair (jl_member_check_tasks), with the lock held
+static int member_asked_here(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOINT
+{
+    if (jl_atomic_load_relaxed(&member_asks) == 0 || jl_member_check_tasks == NULL)
+        return 0;
+    jl_array_t *l = jl_member_check_tasks;
+    for (size_t i = 0; i + 2 < jl_array_nrows(l); i += 3)
+        if (jl_array_ptr_ref(l, i) == (jl_value_t*)jl_current_task && jl_array_ptr_ref(l, i + 1) == T &&
+            jl_array_ptr_ref(l, i + 2) == X)
+            return 1;
+    return 0;
+}
+
+// Inference took code that a failed check had ended (Compiler, update_valid_age!): the failure may be older than that
+// inference, and a block, which keeps no edges, is ended where the count has moved since its own began (jl_type_infer_policy)
+JL_DLLEXPORT void jl_member_ended_code_taken(void)
+{
+    jl_atomic_fetch_add(&member_failed_notes, 1);
+}
+
+// The answer kept, with the lock held. A failed member that is asked again keeps its failure meanwhile, for every task
+// but the one that asks: there it is in progress, since the library may check it again (a declaration made after the
+// failure), and the check's own code uses its member as a first check's does.
 static jl_value_t *member_state_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOINT
 {
     if (jl_member_states == NULL)
@@ -8991,8 +9108,10 @@ static jl_value_t *member_state_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPOIN
         return NULL;
     jl_array_t *a = (jl_array_t*)v;
     for (size_t i = 0; i + 1 < jl_array_nrows(a); i += 2)
-        if (jl_array_ptr_ref(a, i) == X)
-            return jl_array_ptr_ref(a, i + 1);
+        if (jl_array_ptr_ref(a, i) == X) {
+            jl_value_t *st = jl_array_ptr_ref(a, i + 1);
+            return st == jl_false && member_asked_here(T, X) ? jl_nothing : st;
+        }
     return NULL;
 }
 
@@ -9072,12 +9191,15 @@ static jl_value_t *member_failure_get(jl_value_t *T, jl_value_t *X) JL_NOTSAFEPO
     return NULL;
 }
 // a check's failure: its state and its exception
-static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc)
+// `asked`: `member_declarations` as the check began. A membership that has come into force since may be the member's: the
+// failure is raised, not kept, and the next use asks again
+static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc, size_t asked)
 {
     JL_GC_PUSH1(&exc);
     JL_LOCK(&jl_member_state_lock);
-    member_state_put(T, X, jl_false);
-    if (exc != NULL)
+    int keep = asked == jl_atomic_load_relaxed(&member_declarations);
+    member_state_put(T, X, keep ? jl_false : NULL);
+    if (exc != NULL && keep)
         member_failure_put(T, X, exc);
     JL_UNLOCK(&jl_member_state_lock);
     JL_GC_POP();
@@ -9086,8 +9208,8 @@ static void member_state_fail(jl_value_t *T, jl_value_t *X, jl_value_t *exc)
 // with the lock held
 static void member_triple_push(jl_array_t **list, jl_value_t *T, jl_value_t *X, jl_value_t *mi)
 {
-    if (*list == NULL)
-        *list = jl_alloc_vec_any(0);
+    if (*list == NULL) // (a reader without the lock reads the queue's list: member_queue_active)
+        jl_atomic_store_release((_Atomic(jl_array_t*)*)list, jl_alloc_vec_any(0));
     jl_array_t *l = *list;
     for (size_t i = 0; i + 2 < jl_array_nrows(l); i += 3)
         if (jl_array_ptr_ref(l, i) == T && jl_array_ptr_ref(l, i + 1) == X && jl_array_ptr_ref(l, i + 2) == mi)
@@ -9655,7 +9777,7 @@ static void member_note_pair(jl_value_t *a, jl_value_t *X, jl_value_t *caller, j
     if (st == jl_false) {
         *failed = 1;
         if (jl_is_method_instance(caller_mi))
-            member_triple_push(&jl_member_failed_users, a, X, caller_mi);
+            member_triple_push(&jl_member_failed_users, a, X, caller);
     }
     else if (st == NULL && more_complex != NULL && !member_chain_get(a, X, &t0, &x0) &&
              member_check_innermost(ct, &nT, &nX)) {
@@ -9830,8 +9952,12 @@ static void member_end_resting_code(jl_code_instance_t *ci)
     jl_atomic_fetch_or(&ci->flags, JL_CI_FLAGS_MEMBER_ENDED);
     jl_fence();
     size_t mn = jl_atomic_load_relaxed(&ci->min_world);
-    if (jl_atomic_load_relaxed(&ci->max_world) >= mn)
-        invalidate_code_instance(ci, mn - 1, 1);
+    if (mn > 0 && jl_atomic_load_relaxed(&ci->max_world) >= mn) {
+        if (jl_is_method(jl_get_ci_mi(ci)->def.method))
+            invalidate_code_instance(ci, mn - 1, 1);
+        else    // top-level code (a block compiled as a thunk): no method and no backedges, so its own range ends here
+            jl_atomic_store_release(&ci->max_world, mn - 1);
+    }
     JL_UNLOCK(&world_counter_lock);
 }
 
@@ -9863,16 +9989,17 @@ static void member_failed_user(jl_value_t *T, jl_value_t *X, jl_value_t *user)
         member_end_resting_code((jl_code_instance_t*)user);
         user = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)user);
     }
-    if (!jl_is_method_instance(user))
-        return;
-    JL_LOCK(&jl_member_state_lock);
-    member_triple_push(&jl_member_failed_users, T, X, user);
-    JL_UNLOCK(&jl_member_state_lock);
-    member_invalidate_user(user);
+    if (jl_is_method_instance(user)) {
+        JL_LOCK(&jl_member_state_lock);
+        member_triple_push(&jl_member_failed_users, T, X, user);
+        JL_UNLOCK(&jl_member_state_lock);
+        member_invalidate_user(user);
+    }
+    jl_atomic_fetch_add(&member_failed_notes, 1); // (once the code is ended: jl_type_infer_policy)
 }
 
-// A check that failed has passed: the code compiled with its use left to dispatch is invalidated, so
-// that it is compiled again with the use resolved.
+// A check that failed has passed, or its member is unanswered again: the code compiled with its use left to dispatch is
+// invalidated, so that it is compiled again with the use resolved.
 static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
 {
     jl_array_t *l = jl_member_failed_users, *users = NULL;
@@ -9896,16 +10023,45 @@ static void member_passed_after_failure(jl_value_t *T, jl_value_t *X)
     if (k < n)
         jl_array_del_end(l, n - k);
     JL_UNLOCK(&jl_member_state_lock);
-    for (size_t i = 0; i < jl_array_nrows(users); i++)
-        member_invalidate_user(jl_array_ptr_ref(users, i));
+    for (size_t i = 0; i < jl_array_nrows(users); i++) {
+        jl_value_t *user = jl_array_ptr_ref(users, i);
+        if (jl_is_code_instance(user)) { // (by itself too: another task's inference may not have cached it yet)
+            member_end_resting_code((jl_code_instance_t*)user);
+            user = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)user);
+        }
+        member_invalidate_user(user);
+    }
     JL_GC_POP();
 }
 
-// The compile queue (compiler §10.4): when inference has returned, and before the code it resolved
-// runs, the hook is asked for each member noted. It runs in the latest world with no lock held. A
-// failure is kept; the code that noted the pair is invalidated, and its next inference leaves the
-// use to dispatch. A pair whose check is in progress waits for it. Returns the number of uses that
-// failed.
+// A membership comes into force (compiler §10.4): each member it declares whose check has failed is unanswered again, as
+// one never used, and the code compiled with its use left to dispatch is ended. The next use checks it; its check would
+// otherwise read that code, find a result left open, and fail for good. Under world_counter_lock, twice: before the
+// counter advances to the entry's world, so that no check in that world reads the failure or the code, and right after,
+// since a check begun between the two ran in the world before and would keep its failure.
+void jl_member_states_reopen(jl_value_t *member)
+{
+    jl_array_t *l = NULL, *pairs = NULL;
+    JL_GC_PUSH2(&l, &pairs);
+    JL_LOCK(&jl_member_state_lock);
+    jl_atomic_fetch_add(&member_declarations, 1);
+    l = jl_member_failures;
+    for (size_t i = 0; l != NULL && i + 2 < jl_array_nrows(l); i += 3) {
+        jl_value_t *T = jl_array_ptr_ref(l, i), *X = jl_array_ptr_ref(l, i + 1);
+        if (member_state_get(T, X) != jl_false || !jl_is_type(T) || !jl_subtype(T, member))
+            continue;
+        if (pairs == NULL)
+            pairs = jl_alloc_vec_any(0);
+        jl_array_ptr_1d_push(pairs, T);
+        jl_array_ptr_1d_push(pairs, X);
+        member_state_put(T, X, NULL);
+    }
+    JL_UNLOCK(&jl_member_state_lock);
+    for (size_t i = 0; pairs != NULL && i + 1 < jl_array_nrows(pairs); i += 2)
+        member_passed_after_failure(jl_array_ptr_ref(pairs, i), jl_array_ptr_ref(pairs, i + 1));
+    JL_GC_POP();
+}
+
 // The member hook's call `hook(T, X)` (args[0..2]). It runs only where the task holds no runtime lock (compiler §10.4;
 // member_hook_at_method, jl_member_queue_drain), outside a pure callback's restriction on reflection, in the latest
 // world the caller set: a check inside a generated function's expansion that no lock encloses is asked as anywhere else;
@@ -9932,84 +10088,149 @@ static int member_hook_apply_(jl_value_t **args, int rethrow, jl_value_t **exc)
     return ok;
 }
 
-JL_DLLEXPORT int jl_member_queue_drain(void)
+// The notes taken from the queue, with the lock held: every one but those at a member whose check is in progress, which
+// stay in the list until it ends. The count is raised first where `*counted` says it is not: a reader without the lock
+// reads the list, then the count (member_queue_active).
+static jl_array_t *member_notes_take(volatile int *counted)
 {
-    if (jl_member_pending == NULL || jl_array_nrows(jl_member_pending) == 0)
-        return 0;
+    jl_array_t *l = jl_member_pending, *take = NULL, *rest = NULL;
+    size_t n = l == NULL ? 0 : jl_array_nrows(l), waiting = 0;
+    for (size_t i = 0; i + 2 < n; i += 3)
+        waiting += member_state_get(jl_array_ptr_ref(l, i), jl_array_ptr_ref(l, i + 1)) == jl_nothing;
+    if (waiting * 3 >= n)
+        return NULL;
+    JL_GC_PUSH3(&l, &take, &rest);
+    take = l;
+    if (waiting > 0) {
+        take = jl_alloc_vec_any(0);
+        for (size_t i = 0; i + 2 < n; i += 3) {
+            jl_value_t *T = jl_array_ptr_ref(l, i), *X = jl_array_ptr_ref(l, i + 1);
+            jl_array_t **to = member_state_get(T, X) == jl_nothing ? &rest : &take;
+            if (*to == NULL)
+                *to = jl_alloc_vec_any(0);
+            jl_array_ptr_1d_push(*to, T);
+            jl_array_ptr_1d_push(*to, X);
+            jl_array_ptr_1d_push(*to, jl_array_ptr_ref(l, i + 2));
+        }
+    }
+    if (!*counted)
+        jl_atomic_fetch_add(&member_checks_running, 1);
+    *counted = 1;
+    jl_atomic_store_release((_Atomic(jl_array_t*)*)&jl_member_pending, rest);
+    JL_GC_POP();
+    return take;
+}
+
+// The compile queue (compiler §10.4): when inference has returned, and before the code it resolved
+// runs, the hook is asked for each member noted. It runs in the latest world with no lock held. A
+// failure is kept; the code that noted the pair is invalidated, and its next inference leaves the
+// use to dispatch. A pair whose check is in progress waits for it. Returns the number of uses that
+// failed. It answers every note, whoever made it: another task's inference may be under way, whose code is ended before
+// it is filled (member_ended_at_fill).
+// The drain is counted in member_checks_running from before it takes the notes until it is done with them, so no task
+// finds the queue at rest while a note is in a drain's hands. With `held` the caller has raised the count, for a check
+// of its own whose waiting notes this drain answers. A throw outside the hook (an interrupt) keeps the check it cut short
+// as failed, which dispatch asks again, puts back the notes not answered, and leaves the count; a second interrupt,
+// thrown at a lock's release inside that handler, does not (finding 437).
+static int member_queue_drain(int held)
+{
     // the hook runs Julia code: not in a finalizer, and not where the task holds a runtime lock (inside inference: a
     // generated function's expansion, a constant's evaluation), where the queue keeps its notes for the next drain, the
     // outermost inference's after its lock (compiler §10.4). Elsewhere, inside a generated function's expansion too, it
     // runs outside a pure callback's restriction on reflection (member_hook_apply_): a check does not fail for where it ran.
-    jl_ptls_t ptls = jl_current_task->ptls;
-    if (ptls->in_finalizer || ptls->locks.len != 0)
-        return 0;
-    jl_array_t *list = NULL;
-    JL_LOCK(&jl_member_state_lock);
-    list = jl_member_pending;
-    jl_member_pending = NULL;
-    JL_UNLOCK(&jl_member_state_lock);
-    if (list == NULL)
-        return 0;
-    jl_value_t **roots;
-    JL_GC_PUSHARGS(roots, 6);
-    roots[0] = (jl_value_t*)list;
-    int nfail = 0, ran = 0;
     jl_task_t *ct = jl_current_task;
-    for (size_t i = 0; i + 2 < jl_array_nrows(list); i += 3) {
-        jl_value_t *T = jl_array_ptr_ref(list, i), *X = jl_array_ptr_ref(list, i + 1);
-        roots[4] = jl_array_ptr_ref(list, i + 2);
-        jl_value_t *hook = jl_member_hook;
-        JL_LOCK(&jl_member_state_lock);
-        jl_value_t *st = member_state_get(T, X);
-        if (st == jl_nothing)
-            member_triple_push(&jl_member_pending, T, X, roots[4]);
-        else if (st == NULL && hook != NULL)
-            member_state_put(T, X, jl_nothing);
-        JL_UNLOCK(&jl_member_state_lock);
-        if (st == jl_true || st == jl_nothing || (st == NULL && hook == NULL))
-            continue;
-        if (st == jl_false) {
-            member_failed_user(T, X, roots[4]);
-            nfail++;
-            continue;
+    if (ct->ptls->in_finalizer || ct->ptls->locks.len != 0) {
+        if (held)
+            jl_atomic_fetch_add(&member_checks_running, -1);
+        return 0;
+    }
+    int nfail = 0;
+    volatile int counted = held, asking = 0;
+    volatile size_t i = 0, asked = 0;
+    size_t last_age = ct->world_age;
+    jl_value_t **roots; // the list; the hook's call (the hook, the member type, the set); the note's user; the exception
+    JL_GC_PUSHARGS(roots, 6);
+    JL_TRY {
+        int ran = 1;
+        while (ran) { // (again where a check ran: the uses that waited for it)
+            ran = 0;
+            i = 0;
+            JL_LOCK(&jl_member_state_lock);
+            jl_array_t *list = member_notes_take(&counted);
+            roots[0] = (jl_value_t*)list;
+            JL_UNLOCK(&jl_member_state_lock);
+            for (; list != NULL && i + 2 < jl_array_nrows(list); i += 3) {
+                jl_value_t *T = jl_array_ptr_ref(list, i), *X = jl_array_ptr_ref(list, i + 1);
+                roots[1] = jl_member_hook;
+                roots[2] = T;
+                roots[3] = X;
+                roots[4] = jl_array_ptr_ref(list, i + 2);
+                JL_LOCK(&jl_member_state_lock);
+                jl_value_t *st = member_state_get(T, X);
+                if (st == jl_nothing) { // (begun at dispatch since: that check drains once it ends, before it leaves the count)
+                    member_triple_push(&jl_member_pending, T, X, roots[4]);
+                }
+                else if (st == NULL && roots[1] != NULL) {
+                    asking = 1;
+                    asked = jl_atomic_load_relaxed(&member_declarations);
+                    member_state_put(T, X, jl_nothing);
+                }
+                JL_UNLOCK(&jl_member_state_lock);
+                if (st == jl_false) {
+                    member_failed_user(T, X, roots[4]);
+                    nfail++;
+                }
+                if (!asking)
+                    continue;
+                ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+                member_check_enter(T, X);
+                roots[5] = NULL;
+                jl_atomic_fetch_add_relaxed(&mc_by_queue, 1);
+                int ok = member_hook_apply_(&roots[1], 0, &roots[5]);
+                jl_atomic_fetch_add_relaxed(ok ? &mc_passed : &mc_failed, 1);
+                ct->world_age = last_age;
+                ran = 1;
+                // the check ends only once its answer and the code it ends are in place (compiler §10.4): a task waiting
+                // for it wakes when the drain leaves the count, and would otherwise run code the failure is about to end
+                if (ok) {
+                    member_state_set(T, X, jl_true);
+                }
+                else {
+                    member_state_fail(T, X, roots[5], asked);
+                    member_hook_uncache_member(T); // the entries the check's own matching made
+                    member_failed_user(T, X, roots[4]);
+                    nfail++;
+                }
+                member_check_leave(T, X);
+                asking = 0;
+            }
         }
-        roots[1] = hook;
-        roots[2] = T;
-        roots[3] = X;
-        size_t last_age = ct->world_age;
-        ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-        int ok = 1;
-        member_check_enter(T, X);
-        roots[5] = NULL;
-        jl_atomic_fetch_add_relaxed(&mc_by_queue, 1);
-        ok = member_hook_apply_(&roots[1], 0, &roots[5]);
-        jl_atomic_fetch_add_relaxed(ok ? &mc_passed : &mc_failed, 1);
+    }
+    JL_CATCH {
         ct->world_age = last_age;
-        ran = 1;
-        // the check ends only once its answer and the code it ends are in place (compiler §10.4): a task waiting for it
-        // wakes when it leaves, and would otherwise run code the failure is about to end
-        if (ok)
-            member_state_set(T, X, jl_true);
-        else
-            member_state_fail(T, X, roots[5]);
-        if (!ok) {
-            member_hook_uncache_member(T); // the entries the check's own matching made
-            member_failed_user(T, X, roots[4]);
-            nfail++;
+        if (asking) {
+            member_state_fail(roots[2], roots[3], jl_current_exception(ct), asked);
+            member_check_leave(roots[2], roots[3]);
         }
-        member_check_leave();
+        jl_array_t *list = (jl_array_t*)roots[0];
+        JL_LOCK(&jl_member_state_lock);
+        for (; list != NULL && i + 2 < jl_array_nrows(list); i += 3)
+            member_triple_push(&jl_member_pending, jl_array_ptr_ref(list, i), jl_array_ptr_ref(list, i + 1), jl_array_ptr_ref(list, i + 2));
+        JL_UNLOCK(&jl_member_state_lock);
+        if (counted)
+            jl_atomic_fetch_add(&member_checks_running, -1);
+        jl_rethrow();
     }
     JL_GC_POP();
-    if (ran)
-        nfail += jl_member_queue_drain(); // the uses that waited for a check that ran here
+    if (counted)
+        jl_atomic_fetch_add(&member_checks_running, -1);
     return nfail;
 }
+JL_DLLEXPORT int jl_member_queue_drain(void)
+{
+    return jl_member_hook == NULL ? 0 : member_queue_drain(0);
+}
 
-// Code compiled while a member's check is in progress on another thread runs only once the check has ended
-// (compiler §10.4): the thread waits while a check runs, or while another task holds noted members it has yet to drain. The code may
-// rest on such a member through any instance inferred with it (an inlined caller too), so the wait is for the queue,
-// not for one instance. A thread inside a member's check does not wait: code compiled inside a check uses its member
-// without waiting for it. Returns 1 where it waited, so that the code is looked up again.
 // The tasks inside a member's check, one entry per nesting: a check may yield (a sleep, I/O), and its task may resume
 // on another thread, so being inside a check belongs to the task, not to the thread. Code compiled inside a check uses
 // its member without waiting for it; every other task waits while a check is in progress. Each entry is the task, the
@@ -10024,28 +10245,29 @@ static void member_check_enter(jl_value_t *T, jl_value_t *X)
     jl_array_ptr_1d_push(jl_member_check_tasks, (jl_value_t*)ct);
     jl_array_ptr_1d_push(jl_member_check_tasks, T);
     jl_array_ptr_1d_push(jl_member_check_tasks, X);
+    jl_atomic_fetch_add(&member_asks, 1);
     JL_UNLOCK(&jl_member_state_lock);
-    jl_atomic_fetch_add(&member_checks_running, 1);
 }
-static void member_check_leave(void)
+static void member_check_leave(jl_value_t *T, jl_value_t *X)
 {
     jl_task_t *ct = jl_current_task;
     JL_LOCK(&jl_member_state_lock);
     size_t n = jl_member_check_tasks == NULL ? 0 : jl_array_nrows(jl_member_check_tasks);
     for (size_t i = n; i >= 3; i -= 3) {
-        if (jl_array_ptr_ref(jl_member_check_tasks, i - 3) == (jl_value_t*)ct) {
+        if (jl_array_ptr_ref(jl_member_check_tasks, i - 3) == (jl_value_t*)ct && jl_array_ptr_ref(jl_member_check_tasks, i - 2) == T &&
+            jl_array_ptr_ref(jl_member_check_tasks, i - 1) == X) {
             for (size_t j = i; j < n; j++)
                 jl_array_ptr_set(jl_member_check_tasks, j - 3, jl_array_ptr_ref(jl_member_check_tasks, j));
             jl_array_del_end(jl_member_check_tasks, 3);
+            jl_atomic_fetch_add(&member_asks, -1);
             break;
         }
     }
     JL_UNLOCK(&jl_member_state_lock);
-    jl_atomic_fetch_add(&member_checks_running, -1);
 }
 static int member_in_check(void)
 {
-    if (jl_atomic_load_acquire(&member_checks_running) == 0)
+    if (jl_atomic_load_acquire(&member_asks) == 0)
         return 0;
     jl_task_t *ct = jl_current_task;
     int in = 0;
@@ -10059,7 +10281,7 @@ static int member_in_check(void)
 // The innermost check in progress on the task, with the lock held: its member type and set; 0 where none
 static int member_check_innermost(jl_task_t *ct, jl_value_t **T, jl_value_t **X) JL_NOTSAFEPOINT
 {
-    if (jl_atomic_load_acquire(&member_checks_running) == 0)
+    if (jl_atomic_load_acquire(&member_asks) == 0)
         return 0;
     size_t n = jl_member_check_tasks == NULL ? 0 : jl_array_nrows(jl_member_check_tasks);
     for (size_t i = n; i >= 3; i -= 3) {
@@ -10127,16 +10349,23 @@ static int member_code_ended(jl_code_instance_t *ci)
     return 0;
 }
 
+// Before code runs: until every note made before is answered (compiler §10.4; member_checks_running). The code may rest on
+// an unanswered member through any instance inferred with it (an inlined caller too), so the wait is for the queue, not
+// for one instance. While an answer is under way the task waits. Where none is, no task need come to drain what is left
+// in the list (notes made by an ask of the hook, or by reflection), so it is drained here. A task inside a member's check
+// does not wait: code compiled inside a check uses its member without waiting for it. Returns 1 where the queue was not at
+// rest, so that the code is looked up again.
 static int member_wait_queue(void)
 {
-    if (!member_may_wait() || member_in_check())
+    if (!member_queue_active() || !member_may_wait() || member_in_check())
         return 0;
-    int waited = 0;
-    while (member_queue_active()) {   // the queue is drained by the task that noted it, never here
-        waited = 1;
+    for (;;) {
+        if (jl_atomic_load_acquire(&member_checks_running) == 0)
+            member_queue_drain(0);
+        if (!member_queue_active())
+            return 1;
         member_wait_yield();
     }
-    return waited;
 }
 
 // At dispatch, before the instance lookup of a call that a method at a set serves: for each
@@ -10231,42 +10460,52 @@ static void member_hook_at_pair(jl_tupletype_t *tt, jl_value_t **roots)
     }
     size_t last_age = ct->world_age;
     ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
-    // the check's state (above): a member that passed is asked again and stays; a check
-    // reached again while it runs leaves the state to the one that runs
-    JL_LOCK(&jl_member_state_lock);
-    jl_value_t *st = member_state_get(roots[2], roots[3]);
-    if (st == NULL || st == jl_false)
-        member_state_put(roots[2], roots[3], jl_nothing);
-    JL_UNLOCK(&jl_member_state_lock);
-    member_check_enter(roots[2], roots[3]);
-    int first = st == NULL || st == jl_false; // no answer kept, or a failure asked again: a check at a first use
-    if (first)
-        jl_atomic_fetch_add_relaxed(&mc_at_dispatch, 1);
+    // the check's state (above): with no answer kept, a check in progress, counted from before its state says so until the
+    // notes that waited for it are drained. A member with an answer is asked again (a later declaration or method can
+    // change it) and keeps its answer meanwhile: no other task waits for that, and inference reads a failure as one
+    // (member_state_get). A check reached again while it runs leaves the state to the one that runs.
+    jl_value_t *volatile st = jl_nothing;
+    volatile int counted = 0;
+    volatile size_t asked = 0;
     JL_TRY {
+        JL_LOCK(&jl_member_state_lock);
+        asked = jl_atomic_load_relaxed(&member_declarations);
+        st = member_state_get(roots[2], roots[3]);
+        if (st == NULL) {
+            jl_atomic_fetch_add(&member_checks_running, 1);
+            counted = 1;
+            member_state_put(roots[2], roots[3], jl_nothing);
+        }
+        JL_UNLOCK(&jl_member_state_lock);
+        member_check_enter(roots[2], roots[3]);
+        if (st == NULL || st == jl_false) // a first use, or a failure asked again
+            jl_atomic_fetch_add_relaxed(&mc_at_dispatch, 1);
         member_hook_apply_(&roots[1], 1, NULL);
+        if (st == NULL || st == jl_false) {
+            jl_atomic_fetch_add_relaxed(&mc_passed, 1);
+            member_state_set(roots[2], roots[3], jl_true);
+            if (st == jl_false)
+                member_passed_after_failure(roots[2], roots[3]);
+        }
+        member_check_leave(roots[2], roots[3]);
     }
     JL_CATCH {
-        if (first)
+        if (st == NULL || st == jl_false)
             jl_atomic_fetch_add_relaxed(&mc_failed, 1);
         if (st != jl_nothing)
-            member_state_fail(roots[2], roots[3], jl_current_exception(ct));
-        member_hook_uncache(tt);
-        member_hook_uncache_member(roots[2]);
-        member_check_leave(); // (once the failure is in place: see jl_member_queue_drain)
+            member_state_fail(roots[2], roots[3], jl_current_exception(ct), asked);
+        if (st != jl_false) { // (a member that has failed has no entry: the cache invariant, member_cache_allowed)
+            member_hook_uncache(tt);
+            member_hook_uncache_member(roots[2]);
+        }
+        member_check_leave(roots[2], roots[3]);
         ct->world_age = last_age;
-        jl_member_queue_drain();
+        member_queue_drain(counted); // (once the failure is in place; it leaves the count)
         jl_rethrow();
     }
     ct->world_age = last_age;
-    if (st == NULL || st == jl_false) {
-        jl_atomic_fetch_add_relaxed(&mc_passed, 1);
-        member_state_set(roots[2], roots[3], jl_true);
-        if (st == jl_false)
-            member_passed_after_failure(roots[2], roots[3]);
-    }
-    member_check_leave(); // (once the answer is in place: see jl_member_queue_drain)
     if (st == NULL || st == jl_false)
-        jl_member_queue_drain();
+        member_queue_drain(counted);
 }
 
 // the member hook for the call `tt` at `method`, the method dispatch selected or the one `invoke` names
@@ -11514,7 +11753,11 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
         if (((jl_datatype_t*)unw)->isdispatchtuple) {
             jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
             jl_typemap_entry_t *entry = lookup_leafcache(leafcache, (jl_value_t*)type, world);
-            if (entry) {
+            // the bounds, read once: a member's failed check may end the entry in every world at any moment, on another
+            // task (compiler §10.4). Its range then says nothing of the match, which the full lookup below bounds
+            size_t min_world = entry ? jl_atomic_load_relaxed(&entry->min_world) : 1;
+            size_t max_world = entry ? jl_atomic_load_relaxed(&entry->max_world) : 0;
+            if (min_world <= world && world <= max_world) {
                 // leafcache found a match, construct the MethodMatch by computing the effective
                 // types + sparams and the world bounds
                 jl_method_instance_t *mi = entry->func.linfo;
@@ -11535,8 +11778,6 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
                     env.match.env, meth, FULLY_COVERS);
                 env.t = (jl_value_t*)jl_alloc_vec_any(1);
                 jl_array_ptr_set(env.t, 0, env.matc);
-                size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
-                size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
                 if (*min_valid < min_world)
                     *min_valid = min_world;
                 if (*max_valid > max_world)
@@ -11555,9 +11796,9 @@ static jl_value_t *ml_matches_i(jl_methtable_t *mt, jl_methcache_t *mc,
                 jl_method_instance_t *mi = entry->func.linfo;
                 jl_method_t *meth = mi->def.method;
                 size_t min_world = jl_atomic_load_relaxed(&entry->min_world);
+                size_t max_world = jl_atomic_load_relaxed(&entry->max_world); // (an ended entry: as above)
                 // only return this if it appears min_would is fully computed, otherwise do the full lookup to compute min_world exactly
-                if (min_world == jl_atomic_load_relaxed(&meth->primary_world)) {
-                    size_t max_world = jl_atomic_load_relaxed(&entry->max_world);
+                if (min_world == jl_atomic_load_relaxed(&meth->primary_world) && world <= max_world) {
                     if (!jl_is_unionall(meth->sig) && ((jl_datatype_t*)unw)->isdispatchtuple) {
                         env.match.env = jl_emptysvec;
                         env.match.ti = unw;

@@ -510,6 +510,7 @@ JL_DLLEXPORT void jl_deep_ending_pop(int pushed);
 JL_DLLEXPORT void jl_membership_method_end(jl_method_t *m, size_t world);
 JL_DLLEXPORT void jl_membership_removal_walk(jl_value_t *member, jl_value_t *set_instance, size_t world);
 JL_DLLEXPORT void jl_member_states_forget(jl_value_t *member, jl_typename_t *setname);
+void jl_member_states_reopen(jl_value_t *member);
 JL_DLLEXPORT extern arraylist_t jl_linkage_blobs; // external linkage: sysimg/pkgimages
 JL_DLLEXPORT extern arraylist_t jl_image_relocs;  // external linkage: sysimg/pkgimages
 JL_DLLEXPORT extern arraylist_t jl_top_mods;  // external linkage: sysimg/pkgimages

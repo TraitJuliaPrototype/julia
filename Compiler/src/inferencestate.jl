@@ -878,11 +878,13 @@ function IRInterpretationState(interp::AbstractInterpreter,
     else
         isa(src, CodeInfo) || return nothing
     end
+    worlds = world_range(codeinst)
+    ended_in_every_world(codeinst, worlds) && return nothing # (since inference found it: nothing to interpret)
     spec_info = SpecInfo(src)
     ir = inflate_ir(src, mi)
     argtypes = va_process_argtypes(optimizer_lattice(interp), argtypes, src.nargs, src.isva)
     return IRInterpretationState(interp, spec_info, ir, mi, argtypes, world,
-                                 codeinst.min_world, codeinst.max_world)
+                                 min_world(worlds), max_world(worlds))
 end
 
 # AbsIntState
@@ -994,6 +996,23 @@ function update_valid_age!(sv::AbsIntState, valid_worlds::WorldRange)
     sv.world = intersect(sv.world, valid_worlds)
     return sv.world.valid_worlds
 end
+
+# The worlds of `code`, whose answer the frame takes and which it names as an edge. Where a member's failed check, on
+# another task, has ended the code since inference found it (compiler §10.4), the frame's worlds stay as they are: the
+# frame's own code is ended by that edge before it is handed out (`jl_promote_cis_to_current`, `codeinst_as_edge`).
+function update_valid_age!(sv::AbsIntState, code::CodeInstance)
+    worlds = world_range(code)
+    if ended_in_every_world(code, worlds)
+        ccall(:jl_member_ended_code_taken, Cvoid, ()) # (a top-level block keeps no edges: it is ended by this count)
+        return sv.world.valid_worlds
+    end
+    return update_valid_age!(sv, worlds)
+end
+
+# Whether filled code, its worlds read as `worlds`, was ended in every world: only a member's failed check does that, and
+# it leaves the empty range before the code's first world. Code not yet filled has an empty range too, and is not ended.
+ended_in_every_world(code::CodeInstance, worlds::WorldRange) =
+    max_world(worlds) < min_world(worlds) && isdefined(code, :inferred) && max_world(worlds) == min_world(worlds) - 1
 
 """
     AbsIntStackUnwind(sv::AbsIntState)
