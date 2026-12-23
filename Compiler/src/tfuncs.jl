@@ -856,10 +856,11 @@ end
 end
 add_tfunc(typeof, 1, 1, typeof_tfunc, 1)
 
-@nospecs function typeassert_tfunc(𝕃::AbstractLattice, v, t)
+@nospecs typeassert_tfunc(𝕃::AbstractLattice, v, t) = typeassert_tfunc(𝕃, v, t, nothing, false)
+@nospecs function typeassert_tfunc(𝕃::AbstractLattice, v, t, sv::Union{Nothing,AbsIntState}, closed::Bool)
     t = instanceof_tfunc(t, true)[1]
     t === Any && return v
-    return tmeet(𝕃, v, t)
+    return relied_meet(𝕃, v, t, sv, closed)
 end
 add_tfunc(typeassert, 2, 2, typeassert_tfunc, 4)
 
@@ -1460,7 +1461,7 @@ end
         return Future{CallMeta}(callinfo, interp, sv) do callinfo, interp, sv
             TF = TF.contents
             RT = RT.contents
-            TF2 = tmeet(ipo_lattice(interp), callinfo.rt, widenconst(TF))
+            TF2 = relied_meet(ipo_lattice(interp), callinfo.rt, widenconst(TF), sv, closed_program(interp))
             if TF2 === Bottom
                 RT = Bottom
             elseif isconcretetype(RT) && has_nontrivial_extended_info(𝕃ᵢ, TF2) # isconcrete condition required to form a PartialStruct
@@ -3056,6 +3057,10 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
     if (f === isa || f === (<:)) && length(argtypes) == 2
         # a positive answer through a membership entry folds with the frame's record (compiler §4.8)
         return (f === isa ? isa_tfunc : subtype_tfunc)(𝕃ᵢ, argtypes[1], argtypes[2], sv)
+    end
+    if f === typeassert && length(argtypes) == 2
+        # what the assertion leaves out of a value's type is recorded as `isa`'s negatives are (compiler §4.8)
+        return typeassert_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], sv, closed_program(interp))
     end
     return tf[3](𝕃ᵢ, argtypes...)
 end

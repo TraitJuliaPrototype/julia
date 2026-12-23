@@ -1945,7 +1945,7 @@ static Value *emit_exactly_isa(jl_codectx_t &ctx, const jl_cgval_t &arg, jl_data
 }
 
 static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x,
-                                        jl_value_t *type, const Twine &msg);
+                                        jl_value_t *type, const Twine &msg, jl_value_t *relied = nullptr);
 
 static void emit_isa_union(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type,
                            SmallVectorImpl<std::pair<std::pair<BasicBlock*,BasicBlock*>,Value*>> &bbs)
@@ -1965,7 +1965,9 @@ static void emit_isa_union(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *t
 }
 
 // Should agree with `_can_optimize_isa` above
-static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type, const Twine &msg)
+// `relied`: the type to which inference narrowed the tested value, or null
+static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type, const Twine &msg,
+                                        jl_value_t *relied)
 {
     ++EmittedIsa;
     // TODO: The subtype check below suffers from incorrectness issues due to broken
@@ -1997,10 +1999,12 @@ static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, 
             else
                 known_isa = false;
         }
-        else if (msg.isTriviallyEmpty() && !jl_is_concrete_type(type) && jl_membership_flip_possible(x.typ, type)) {
+        else if (!jl_is_concrete_type(type) && !(relied && jl_subtype(relied, intersected_type)) &&
+                 jl_membership_flip_possible(x.typ, type)) {
             // A membership changes the meet and nothing records it, and a meet may say more than holds (a type that a
-            // member's pattern brings to one set meets every set): an `isa` is asked of `type` itself, as inference narrows
-            // by it (`isa_condition`; compiler §4.8). (A `typeassert` keeps the meet, to which inference narrows its value.)
+            // member's pattern brings to one set meets every set): the test is asked of `type` itself, as inference narrows
+            // by it (`isa_condition`; compiler §4.8). A `typeassert` whose value inference narrowed to the meet keeps it:
+            // what it leaves out is recorded (`relied_meet`).
             intersected_type = type;
         }
     }
@@ -2106,11 +2110,12 @@ static Value *emit_isa_and_defined(jl_codectx_t &ctx, const jl_cgval_t &val, jl_
 }
 
 
-static void emit_typecheck(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type, const Twine &msg)
+static void emit_typecheck(jl_codectx_t &ctx, const jl_cgval_t &x, jl_value_t *type, const Twine &msg,
+                           jl_value_t *relied = nullptr)
 {
     Value *istype;
     bool handled_msg;
-    std::tie(istype, handled_msg) = emit_isa(ctx, x, type, msg);
+    std::tie(istype, handled_msg) = emit_isa(ctx, x, type, msg, relied);
     if (!handled_msg) {
         ++EmittedTypechecks;
         BasicBlock *failBB = BasicBlock::Create(ctx.builder.getContext(), "fail", ctx.f);
