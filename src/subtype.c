@@ -936,7 +936,16 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int param)
         return 1;
     if (!((bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(a, bb->ub, e, bb)))
         return 0;
-    jl_value_t *lb = simple_join(bb->lb, a);
+    // A variable that an invariant position fixed has that one value: what is under it through a membership adds nothing
+    // to it (`Vector{T}` at `Vector{X}` beside a `T` at a member of X: T is X, not `Union{X, S}`; compiler §4.9). A plain
+    // type's join drops what is under it by the declared types; a union with a set keeps its members.
+    jl_value_t *lb;
+    if (jl_has_open_set_in(bb->ub) && obviously_egal(bb->lb, bb->ub))
+        lb = bb->lb;
+    else if (jl_has_open_set_in(bb->ub) && obviously_egal(a, bb->ub))
+        lb = a;
+    else
+        lb = simple_join(bb->lb, a);
     JL_GC_PUSH1(&lb);
     if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, b, e))
         bb->lb = lb;
@@ -2029,15 +2038,19 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     return (jl_value_t*)r;
 }
 
-// Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9): no
-// membership entry is live in world 1, since each is declared in a later one.
+// Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9) and for what must hold
+// whatever joins or leaves a set (compiler §5.5): no membership entry is live in world 1, since each is declared in a
+// later one. The could-join mode is off for the question: it asks what could join, this what holds without a membership.
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 {
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
         return jl_subtype(a, b);
+    int could = jl_set_membership_could(0);
     size_t last = jl_set_membership_query_world(1);
     int r = jl_subtype(a, b);
     jl_set_membership_query_world(last);
+    if (could)
+        jl_set_membership_could(1);
     return r;
 }
 
@@ -2886,13 +2899,20 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, v, e))
         vb->lb = lb;
     JL_GC_POP();
-    if (vb->ub == x)
+    int fixes = jl_has_open_set_in(x) && (!e->intersection || !reachable_var(x, v, e));
+    if (vb->ub == x) {
+        if (fixes)
+            vb->lb = x;
         return 1;
+    }
     if (!subtype_ccheck(vb->lb, x, e, vb))
         return 0;
     // skip `simple_meet` here as we have proven `x <: vb->ub`
     if (!e->intersection || !reachable_var(x, v, e))
         vb->ub = x;
+    // the variable is `x`: a lower bound met before, under `x` through a membership, adds nothing to it (as in `var_gt`)
+    if (fixes)
+        vb->lb = x;
     return 1;
 }
 
