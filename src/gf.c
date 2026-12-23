@@ -7033,6 +7033,17 @@ static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, siz
     if (jl_array_nrows(pairs) > 0) {
         jl_methcache_t *mc = jl_method_table->cache;
         JL_LOCK(&mc->writelock);
+        // the callers that found no single method where the two meet: the new order may name one
+        jl_value_t *isect = NULL, *isect2 = NULL;
+        JL_GC_PUSH2(&isect, &isect2);
+        for (size_t k = 0; k + 1 < jl_array_nrows(pairs); k += 2) {
+            gc[3] = jl_type_intersection((jl_value_t*)((jl_method_t*)jl_array_ptr_ref(pairs, k))->sig,
+                                         (jl_value_t*)((jl_method_t*)jl_array_ptr_ref(pairs, k + 1))->sig);
+            struct _typename_invalidate_backedge typename_env = {gc[3], gc[3], &isect, &isect2, NULL, 0, world, 0, NULL};
+            if (gc[3] != jl_bottom_type)
+                invalidate_missing_backedges(&typename_env);
+        }
+        JL_GC_POP();
         for (size_t k = 0; k < jl_array_nrows(pairs); k++) {
             jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(pairs, k);
             struct invalidate_mt_env env;
