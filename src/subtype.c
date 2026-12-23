@@ -1480,15 +1480,17 @@ static int subtype_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, in
     // inside an invariant parameter's equality a membership is no answer (compiler §4.5)
     if (e->noentry)
         return 0;
-    // in the could-join mode x is under every set it could join (compiler §4.7)
-    if (jl_membership_could_mode())
-        return jl_could_join((jl_value_t*)x, y);
     if (membership_order_mode()) {
-        // the order of two signatures reads the sets' own entries alone (compiler §5.2)
+        // the order of two signatures reads the sets' own entries alone (compiler §5.2); in the could-join mode too, a
+        // closed type is under every set
         while (x != jl_any_type && !x->name->open_set)
             x = x->super;
         if (x == jl_any_type)
-            return 0;
+            return jl_membership_could_mode();
+    }
+    // in the could-join mode x is under every set it could join (compiler §4.7)
+    else if (jl_membership_could_mode()) {
+        return jl_could_join((jl_value_t*)x, y);
     }
     size_t world = jl_membership_world();
     jl_value_t *yu = jl_unwrap_unionall(y);
@@ -7182,8 +7184,16 @@ static int sets_morespecific(jl_value_t *a, jl_value_t *b, int subtyping)
         r = type_morespecific_(a, b, a, b, 0, NULL);
     else if (jl_subtype(b, a)) // two signatures equal through a supertrait: the one narrower as declared
         r = jl_subtype(a, b) && jl_subtype_declared(a, b) && !jl_subtype_declared(b, a);
-    else
-        r = jl_subtype(a, b) || type_morespecific_(a, b, a, b, 0, NULL);
+    else if (jl_subtype(a, b))
+        r = 1;
+    else {
+        // as wholes, with a closed type under every set: the comparison by arguments misses this where variables bound
+        // one another
+        set_membership_bit(MEMBERSHIP_COULD_BIT, 1);
+        int under = jl_subtype(a, b), over = jl_subtype(b, a);
+        set_membership_bit(MEMBERSHIP_COULD_BIT, 0);
+        r = under != over ? under : type_morespecific_(a, b, a, b, 0, NULL);
+    }
     set_membership_bit(MEMBERSHIP_ORDER_BIT, order);
     set_membership_bit(MEMBERSHIP_COULD_BIT, could);
     return r;
