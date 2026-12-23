@@ -1076,6 +1076,8 @@ JL_DLLEXPORT int jl_set_dispatch_fast_stop(int on);
 int jl_membership_could_mode(void) JL_NOTSAFEPOINT;
 int jl_set_making_fields(int on) JL_NOTSAFEPOINT;
 int jl_making_fields(void) JL_NOTSAFEPOINT;
+int jl_set_membership_order(int on) JL_NOTSAFEPOINT;
+int jl_membership_order_mode(void) JL_NOTSAFEPOINT;
 #define MOVE1_COULD  1  // dispatch's state and the guards of a widened cache entry computed by what could join
 #define MOVE1_ORDER  2  // an image's memberships in force before its methods are inserted
 #define MOVE1_SHADOW 4  // the walk's disagreements with "could join" logged (JULIA_MEMBERSHIP_SHADOW_LOG)
