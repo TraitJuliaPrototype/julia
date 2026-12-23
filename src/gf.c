@@ -6984,6 +6984,58 @@ static void membership_unorder_one(jl_method_t *m, jl_method_t *other, size_t wo
     JL_GC_POP();
 }
 
+// Whether a type names one of the sets `names` (typenames), or is deeper than the walk looks.
+static int names_a_set_of(jl_value_t *v, jl_array_t *names, int depth) JL_NOTSAFEPOINT
+{
+    if (depth > 8)
+        return 1;
+    v = jl_unwrap_unionall(v);
+    if (jl_is_vararg(v))
+        return jl_unwrap_vararg(v) && names_a_set_of(jl_unwrap_vararg(v), names, depth + 1);
+    if (jl_is_typevar(v))
+        return names_a_set_of(((jl_tvar_t*)v)->ub, names, depth + 1);
+    if (jl_is_uniontype(v)) // a union's nesting is no depth
+        return names_a_set_of(((jl_uniontype_t*)v)->a, names, depth) || names_a_set_of(((jl_uniontype_t*)v)->b, names, depth);
+    if (!jl_is_datatype(v))
+        return 0;
+    if (((jl_datatype_t*)v)->name->open_set && in_list(names, (jl_value_t*)((jl_datatype_t*)v)->name))
+        return 1;
+    for (size_t i = 0; i < jl_nparams(v); i++)
+        if (names_a_set_of(jl_tparam(v, i), names, depth + 1))
+            return 1;
+    return 0;
+}
+
+// The methods at one of the sets `names`, added to `out`: those the index lists under the set, and those that name it
+// in a variable's lower bound (`index_lower_bound_method`), where the order reads the same membership.
+static void methods_at_sets(jl_array_t *names, jl_array_t *out)
+{
+    jl_array_t *ms = NULL;
+    JL_GC_PUSH1(&ms);
+    for (size_t i = 0; i < jl_array_nrows(names); i++) {
+        ms = jl_methods_at_set((jl_typename_t*)jl_array_ptr_ref(names, i));
+        for (size_t k = 0; k < jl_array_nrows(ms); k++)
+            if (!in_list(out, jl_array_ptr_ref(ms, k)))
+                jl_array_ptr_1d_push(out, jl_array_ptr_ref(ms, k));
+    }
+    ms = jl_methods_at_set((jl_typename_t*)jl_nothing);
+    for (size_t k = 0; k < jl_array_nrows(ms); k++) {
+        jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(ms, k);
+        if (in_list(out, (jl_value_t*)m))
+            continue;
+        arraylist_t lbs;
+        arraylist_new(&lbs, 0);
+        jl_sig_lower_bounds((jl_value_t*)m->sig, &lbs, 0);
+        int at = sig_places_past_depth((jl_value_t*)m->sig, 0);
+        for (size_t j = 0; j < lbs.len && !at; j++)
+            at = names_a_set_of((jl_value_t*)lbs.items[j], names, 0);
+        arraylist_free(&lbs);
+        if (at)
+            jl_array_ptr_1d_push(out, (jl_value_t*)m);
+    }
+    JL_GC_POP();
+}
+
 // A set-in-set membership taken back (compiler §5.5): the member set, and each set under it, is no longer under the
 // sets of the closure, so a method at one side and one at the other, ordered by subtyping between sets while the
 // membership held (§5.2), can be unordered now. Each such pair of methods of one function (their signatures meeting
@@ -6994,7 +7046,7 @@ static void membership_unorder_one(jl_method_t *m, jl_method_t *other, size_t wo
 static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, size_t world)
 {
     jl_value_t **gc;
-    JL_GC_PUSHARGS(gc, 5); // 0 the sets under the member, 1 their methods, 2 the closure's methods, 3 ms, 4 pairs
+    JL_GC_PUSHARGS(gc, 5); // 0 the sets under the member, 1 their methods, 2 the closure's methods, 3 scratch, 4 pairs
     jl_array_t *below = (jl_array_t*)(gc[0] = (jl_value_t*)jl_alloc_vec_any(0));
     jl_array_ptr_1d_push(below, (jl_value_t*)((jl_datatype_t*)jl_unwrap_unionall(member))->name);
     for (size_t i = 0; i < jl_array_nrows(below); i++) {
@@ -7011,22 +7063,15 @@ static void membership_removal_unorder(jl_value_t *member, jl_array_t *sets, siz
         }
     }
     jl_array_t *lo = (jl_array_t*)(gc[1] = (jl_value_t*)jl_alloc_vec_any(0));
-    for (size_t i = 0; i < jl_array_nrows(below); i++) {
-        jl_array_t *ms = (jl_array_t*)(gc[3] = (jl_value_t*)jl_methods_at_set((jl_typename_t*)jl_array_ptr_ref(below, i)));
-        for (size_t k = 0; k < jl_array_nrows(ms); k++)
-            if (!in_list(lo, jl_array_ptr_ref(ms, k)))
-                jl_array_ptr_1d_push(lo, jl_array_ptr_ref(ms, k));
-    }
-    jl_array_t *hi = (jl_array_t*)(gc[2] = (jl_value_t*)jl_alloc_vec_any(0));
+    methods_at_sets(below, lo);
+    jl_array_t *above = (jl_array_t*)(gc[3] = (jl_value_t*)jl_alloc_vec_any(0));
     for (size_t s = 0; s < jl_array_nrows(sets); s++) {
         jl_value_t *Yuw = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
-        if (!jl_is_datatype(Yuw))
-            continue;
-        jl_array_t *ms = (jl_array_t*)(gc[3] = (jl_value_t*)jl_methods_at_set(((jl_datatype_t*)Yuw)->name));
-        for (size_t k = 0; k < jl_array_nrows(ms); k++)
-            if (!in_list(hi, jl_array_ptr_ref(ms, k)))
-                jl_array_ptr_1d_push(hi, jl_array_ptr_ref(ms, k));
+        if (jl_is_datatype(Yuw))
+            jl_array_ptr_1d_push(above, (jl_value_t*)((jl_datatype_t*)Yuw)->name);
     }
+    jl_array_t *hi = (jl_array_t*)(gc[2] = (jl_value_t*)jl_alloc_vec_any(0));
+    methods_at_sets(above, hi);
     gc[3] = NULL;
     // the pairs, found in the could-join mode; updated after it, in the query's world
     jl_array_t *pairs = (jl_array_t*)(gc[4] = (jl_value_t*)jl_alloc_vec_any(0));

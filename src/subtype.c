@@ -1494,12 +1494,13 @@ static int subtype_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, in
         return 0;
     if (jl_membership_order_mode()) {
         // the order of two signatures reads the sets' own entries alone (compiler §5.2); in the could-join mode too, a
-        // closed type (not `Any`) is under every set
-        int closed = x != jl_any_type;
+        // closed type (not `Any`) is under every set, also one declared under another set (`struct S <: X`)
+        if (x != jl_any_type && !x->name->open_set && jl_membership_could_mode())
+            return 1;
         while (x != jl_any_type && !x->name->open_set)
             x = x->super;
         if (x == jl_any_type)
-            return closed && jl_membership_could_mode();
+            return 0;
     }
     // in the could-join mode x is under every set it could join (compiler §4.7)
     else if (jl_membership_could_mode()) {
