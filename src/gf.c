@@ -645,8 +645,8 @@ jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world,
         ct->reentrant_timing -= 0b10;           \
         ct->ptls->in_pure_callback = last_pure; \
     } while (0)
+    JL_LOCK(&jl_typeinf_lock); // (before the depth, which no handler restores: a forced interrupt can leave this wait)
     ct->reentrant_timing += 0b10;
-    JL_LOCK(&jl_typeinf_lock);
     size_t leases = jl_engine_leases();
     JL_TRY {
         ci = (jl_code_instance_t*)jl_apply(fargs, 6);
@@ -10091,7 +10091,17 @@ static void member_ended_at_fill(jl_code_instance_t *ci)
     if (!jl_atomic_load(&member_ended_any))
         return;
     JL_LOCK(&world_counter_lock);
-    if (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_MEMBER_ENDED) {
+    // Code that rests on ended code ends here too, before the cache can hand it to another task: that task's code would take
+    // its answer, and the promotion that ends this code later walks no backedges. (An edge not filled yet, of the same
+    // cycle, has the placeholder's empty worlds and no `inferred`: the promotion of the whole cycle reads it.)
+    int ended = (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_MEMBER_ENDED) != 0;
+    jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+    for (size_t j = 0; !ended && edges != NULL && j < jl_svec_len(edges); j++) {
+        jl_code_instance_t *e = (jl_code_instance_t*)jl_svecref(edges, j);
+        ended = jl_is_code_instance(e) && jl_atomic_load_acquire(&e->inferred) != NULL &&
+                jl_atomic_load_relaxed(&e->max_world) < jl_atomic_load_relaxed(&e->min_world);
+    }
+    if (ended) {
         size_t mn = jl_atomic_load_relaxed(&ci->min_world);
         if (jl_atomic_load_relaxed(&ci->max_world) >= mn)
             jl_atomic_store_release(&ci->max_world, mn - 1);
