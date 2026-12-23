@@ -683,18 +683,28 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
 {
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[0];
     bt_context_t signal_context;
-    // This also makes sure `sleep` is aborted.
-    if (jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
-        thread0_exit_signo = signo;
-        ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
-        memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
-        jl_atomic_store_release(&ptls2->signal_request, 3);
-        jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
+    // The exit hooks run on top of whatever thread 0 is doing. While it holds interrupts its state is half done (a compile, a check,
+    // a restore: the rule at `member_checks_running`, gf.c), and a hook that compiles would wait for that state for ever. So the exit
+    // waits for the hold's end as an interrupt does, for 3 s at most; a second signal ends the process at once (`thread0_exit_count`).
+    uint64_t limit = jl_hrtime() + (uint64_t)3e9;
+    while (1) {
+        while (ptls2 != NULL && ptls2->defer_signal && jl_hrtime() < limit)
+            uv_sleep(1);
+        // This also makes sure `sleep` is aborted.
+        if (!jl_thread_suspend_and_get_state(0, 30, &signal_context)) {
+            // thread 0 is gone? just do the exit ourself
+            jl_raise(signo);
+            return;
+        }
+        if (!ptls2->defer_signal || jl_hrtime() >= limit)
+            break;
+        jl_thread_resume(0); // (it holds again: resume normally)
     }
-    else {
-        // thread 0 is gone? just do the exit ourself
-        jl_raise(signo);
-    }
+    thread0_exit_signo = signo;
+    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
+    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
+    jl_atomic_store_release(&ptls2->signal_request, 3);
+    jl_thread_resume(0); // resume with message 3 (call jl_exit_thread0_cb)
 }
 
 // request:
