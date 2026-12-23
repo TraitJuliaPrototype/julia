@@ -7215,8 +7215,9 @@ static int type_morespecific_(jl_value_t *a, jl_value_t *b, jl_value_t *a0, jl_v
             if (ub->name->open_set && a != (jl_value_t*)jl_any_type && !ua->name->open_set)
                 return 1; // closed (non-Any) beats open (compiler §5.2)
             if (ua->name->open_set && ub->name->open_set)
-                // a set below another, by its entries (the chains were walked above)
-                return ua->name != ub->name && jl_typename_reaches(ua->name, ub->name, jl_membership_world());
+                // a set below another was found by subtyping before this (`parts_cover`): two families of sets are
+                // not ordered by their names, `X{Float64}` is under `Y{Float64}` only where an entry says so
+                return 0;
         }
         return 0;
     }
