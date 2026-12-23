@@ -2054,9 +2054,12 @@ JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
     return r;
 }
 
-// Equality inside an invariant parameter: by the declared types (compiler §4.5, §4.9).
+// The equality of two types as values: inside an invariant parameter, in the type cache and where a type is made. By the
+// declared types alone (compiler §4.5, §4.9): a membership absorbs nothing, and the could-join mode, where every two sets
+// are each under the other, is no question about identity. `Tuple{Union{X, Y}}` is not `Tuple{X}`, whoever is in the sets.
 int jl_types_equal_declared(jl_value_t *a, jl_value_t *b)
 {
+    // (memberships only add equalities: the usual question first, so that types without a set pay nothing for a "no")
     if (!jl_types_equal(a, b))
         return 0;
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
