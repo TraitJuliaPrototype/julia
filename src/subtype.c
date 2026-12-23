@@ -2022,15 +2022,19 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     return (jl_value_t*)r;
 }
 
-// Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9): no
-// membership entry is live in world 1, since each is declared in a later one.
+// Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9) and for what must hold
+// whatever joins or leaves a set (compiler §5.5): no membership entry is live in world 1, since each is declared in a
+// later one. The could-join mode is off for the question: it asks what could join, this what holds without a membership.
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 {
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
         return jl_subtype(a, b);
+    int could = jl_set_membership_could(0);
     size_t last = jl_set_membership_query_world(1);
     int r = jl_subtype(a, b);
     jl_set_membership_query_world(last);
+    if (could)
+        jl_set_membership_could(1);
     return r;
 }
 
