@@ -769,6 +769,11 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         end
     end
 
+    if iszero(me.cache_mode & CACHE_MODE_GLOBAL) && !istoplevel
+        check = cache_owner(interp)
+        check isa ClosedCheck && push!(check.uncached, svec(me.linfo, me.edges))
+    end
+
     maybe_validate_code(me.linfo, me.src, "inferred")
 
     # finish populating inference results into the CodeInstance if possible, and maybe cache that globally for use elsewhere

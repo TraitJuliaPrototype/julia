@@ -527,10 +527,15 @@ mutable struct ClosedCheck
     # what the caller reads of the next call's check while its tables hold (a report's causes): `reader(errors, parents,
     # interp)`, or `nothing`; its result is the call's fifth
     reader::Any
+    # the frames of the check's inference that got no code of their own, inferred at a call's constants or below a recursion
+    # whose types were limited: `svec(instance, edges)`. With them the check's code says all that a question's inference went
+    # through, and so whether code kept from another question hid a recursion from it
+    uncached::Vector{Any}
     function ClosedCheck(unopt::Bool)
         c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
         c.reader = nothing
+        c.uncached = Any[]
         return c
     end
 end
