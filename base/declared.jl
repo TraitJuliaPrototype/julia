@@ -418,15 +418,14 @@ function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
         forward || continue
         length(op) >= 6 && op[6] !== nothing && continue
         mark = (entries[k]::Core.SimpleVector)[5]::Int
-        rcv = _receiver_position(args, xname)
-        any(i -> i != rcv && mark & (1 << i) != 0, 1:length(args)) && continue      # a second argument typed `Self`
+        any(i -> mark & (1 << i) != 0, 2:length(args)) && continue      # a second argument typed `Self`
         any(a -> a[2] === :TypeSelf, args) && continue                  # an operation at the type
-        fargs = Any[]
-        cargs = Any[]
-        for i in 1:length(args)
+        fargs = Any[:(a::$K{<:$X})]
+        cargs = Any[:(getfield(a, :object))]
+        for i in 2:length(args)
             an, at = args[i]
-            push!(fargs, i == rcv ? :($an::$K{<:$X}) : :($an::$(ty(at))))
-            push!(cargs, i == rcv ? :(getfield($an, :object)) : an)
+            push!(fargs, :($an::$(ty(at))))
+            push!(cargs, an)
         end
         fhead = f isa Type ? :(::Type{$f}) : :(::typeof($f))
         @eval function ($fhead)($(fargs...))
@@ -440,7 +439,7 @@ end
 
 _base_trait!(Additive, (), ((:+, +, ((:a, :Additive), (:b, :Self)), :Self, true),
                             (:-, -, ((:a, :Additive), (:b, :Self)), :Self, true),
-                            (:-, -, ((:a, :Additive),), :Self, true),
+                            (:-, -, ((:a, :Additive),), :Self, false),
                             (:zero, zero, ((:a, :Additive),), :Self, true),
                             (:zero, zero, ((:t, :TypeSelf),), :Self, true)))
 Core.@latestworld
@@ -462,11 +461,13 @@ Core.@latestworld
 # set has a default that is a method at the set: plain code at an abstract number (`max(::Integer, ::Integer)`) would ask
 # whether its arguments may be members, and each trait a package declares under the set would end that answer. A member
 # that lacks an operation gets it at its own type, from the library's `@implement`.
-_with_int(X::Symbol, fs, result::Symbol) =
-    ((op for f in fs for op in ((nameof(f), f, ((:a, X), (:n, :Int)), result, false),
+# No kept form of either set has a method for a new operation here: the library defines them (`BaseTraits`), so that a program that
+# loads none dispatches and infers over Base's own methods alone (`hasmethod(+, Tuple{Int, Any})` is a constant).
+_with_int(X::Symbol, fs, result::Symbol, forward::Bool = false) =
+    ((op for f in fs for op in ((nameof(f), f, ((:a, X), (:n, :Int)), result, forward),
                                 (nameof(f), f, ((:n, :Int), (:a, X)), result, false)))...,)
 _base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable),
-             (_with_int(:IntegerLike, (+, -, *), :IntegerLike)...,
+             (_with_int(:IntegerLike, (+, -, *), :IntegerLike, true)...,
               _with_int(:IntegerLike, (<, <=), :Bool)...,
               (:<, <, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
@@ -474,63 +475,42 @@ _base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable),
               (:iszero, iszero, ((:a, :IntegerLike),), :Bool, false),
               (:Int, Int, ((:a, :IntegerLike),), :Int, true)))
 Core.@latestworld
-# (`clamp` and `iszero` have a method of Base's at every type, which serves a box too)
 _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
              ((:/, /, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               _with_int(:FloatLike, (+, -, *), :Self)...,
-              (:/, /, ((:a, :FloatLike), (:n, :Int)), :Self, true),
-              (:/, /, ((:n, :Int), (:a, :FloatLike)), :Self, true),
-              (:inv, inv, ((:a, :FloatLike),), :Self, true),
+              (:/, /, ((:a, :FloatLike), (:n, :Int)), :Self, false),
+              (:/, /, ((:n, :Int), (:a, :FloatLike)), :Self, false),
+              (:inv, inv, ((:a, :FloatLike),), :Self, false),
               (:<, <, ((:a, :FloatLike), (:b, :Self)), :Bool, true),
               (:<=, <=, ((:a, :FloatLike), (:b, :Self)), :Bool, true),
               _with_int(:FloatLike, (<, <=), :Bool)...,
               (:iszero, iszero, ((:a, :FloatLike),), :Bool, false),
               (:isnan, isnan, ((:a, :FloatLike),), :Bool, true),
-              (:isfinite, isfinite, ((:a, :FloatLike),), :Bool, true),
-              (:isinf, isinf, ((:a, :FloatLike),), :Bool, true),
+              (:isfinite, isfinite, ((:a, :FloatLike),), :Bool, false),
+              (:isinf, isinf, ((:a, :FloatLike),), :Bool, false),
               (:eps, eps, ((:a, :FloatLike),), :Self, true),
               (:eps, eps, ((:t, :TypeSelf),), :Self, true),
               (:typemax, typemax, ((:a, :FloatLike),), :Self, false),
               (:typemax, typemax, ((:t, :TypeSelf),), :Self, true),
-              (:abs, abs, ((:a, :FloatLike),), :Self, false),
-              (:sign, sign, ((:a, :FloatLike),), :Self, true),
+              (:abs, abs, ((:a, :FloatLike),), :Self, true),
+              (:sign, sign, ((:a, :FloatLike),), :Self, false),
               (:sqrt, sqrt, ((:a, :FloatLike),), :Self, true),
               (:hypot, hypot, ((:a, :FloatLike), (:b, :Self)), :Self, true),
-              (:float, float, ((:a, :FloatLike),), :Self, true),
+              (:float, float, ((:a, :FloatLike),), :Self, false),
               (:oftype, oftype, ((:a, :FloatLike), (:x, :Float64)), :Self, true),
               (:max, max, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               (:min, min, ((:a, :FloatLike), (:b, :Self)), :Self, true),
-              (:max, max, ((:a, :FloatLike), (:n, :Int)), :Self, true),
-              (:min, min, ((:a, :FloatLike), (:n, :Int)), :Self, true),
+              (:max, max, ((:a, :FloatLike), (:n, :Int)), :Self, false),
+              (:min, min, ((:a, :FloatLike), (:n, :Int)), :Self, false),
               (:clamp, clamp, ((:a, :FloatLike), (:lo, :Self), (:hi, :Self)), :Self, true,
                which(clamp, Tuple{Any, Any, Any})),
               (:clamp, clamp, ((:a, :FloatLike), (:lo, :Int), (:hi, :Int)), :Self, false),
-              (:abs2, abs2, ((:a, :FloatLike),), :Self, true),
-              (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, true)))
+              (:abs2, abs2, ((:a, :FloatLike),), :Self, false),
+              (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, false)))
 Core.@latestworld
 _base_trait!(Elementary, (FloatLike,),
-             (((nameof(f), f, ((:a, :Elementary),), :Self, true) for f in (exp, expm1, log, log1p, log10, sin, cos, tanh))...,))
+             (((nameof(f), f, ((:a, :Elementary),), :Self, false) for f in (exp, expm1, log, log1p, log10, sin, cos, tanh))...,))
 Core.@latestworld
-# the operations both sets state, at their kept forms: one method for both (as `typemax`'s, below)
-for K in (Core.Dynamic, Core.Compiled)
-    for f in (+, -, *, <, <=)
-        @eval function (::typeof($f))(a::$K{<:Union{IntegerLike, FloatLike}}, n::Int)
-            $(Expr(:meta, :no_forwarder))
-            $(Expr(:meta, :kept_forwarding))
-            $f(getfield(a, :object), n)
-        end
-        @eval function (::typeof($f))(n::Int, a::$K{<:Union{IntegerLike, FloatLike}})
-            $(Expr(:meta, :no_forwarder))
-            $(Expr(:meta, :kept_forwarding))
-            $f(n, getfield(a, :object))
-        end
-    end
-    @eval function abs(a::$K{<:Union{IntegerLike, FloatLike}})
-        $(Expr(:meta, :no_forwarder))
-        $(Expr(:meta, :kept_forwarding))
-        abs(getfield(a, :object))
-    end
-end
 # `typemax` at a kept form of `Bounded` or `FloatLike`, one method for both (as `isequal` for `Equatable` and `Comparable`)
 for K in (Core.Dynamic, Core.Compiled)
     @eval function typemax(a::$K{<:Union{Bounded, FloatLike}})
