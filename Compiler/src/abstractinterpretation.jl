@@ -914,12 +914,12 @@ function closed_caught_type(interp::AbstractInterpreter, @nospecialize(exct), sv
     (closed_program(interp) && closed_by_use(Exception) && !closed_keeps_type(exct)) || return exct
     note_closed_operation!(sv)
     others = closed_candidates(ClosedRaised)::Vector{Any}
-    closed_tables().candidate_counts[ClosedRaised] = length(others)
+    closed_read_members!(sv, ClosedRaised, others)
     any(x -> x === Any, others) && return exct
     isempty(others) && return exct === Any ? Exception : typeintersect(exct, Exception)
     c = closed_candidates(Exception)
     (c === nothing || length(c) + length(others) > MAX_CLOSED_SPLITS) && return exct
-    closed_tables().candidate_counts[Exception] = length(c)
+    closed_read_members!(sv, Exception, c)
     return typeintersect(exct, Union{c..., others...})
 end
 # A place a build names by its site, not by its type (compiler §7.6): an instance's argument (`k ≥ 1`) or result
@@ -1079,6 +1079,7 @@ end
 function closed_used_reset!(t::ClosedTables = closed_tables())
     t.no_member = false
     t.no_member_met = false
+    empty!(t.no_member_read)
     empty!(t.used_types)
     empty!(t.used_at)
     empty!(t.flows)
@@ -1313,14 +1314,29 @@ end
 closed_type_value(@nospecialize(m)) = isType(m) && !has_free_typevars(m)
 # the number of members each closed split was inferred with, by the set type it splits at: where a later
 # round adds one, the build infers the noted instances again (`closed_candidates_grew`)
-function closed_candidates_grew(changed::Bool = false)
+function closed_candidates_grew()
     grew = false
     for (X, n) in closed_tables().candidate_counts
         c = closed_candidates(X)
         c === nothing && continue
-        (changed ? length(c) != n : length(c) > n) && (grew = true)
+        length(c) > n && (grew = true)
     end
     return grew
+end
+# The instances of a check whose inference read a set that has other members now (`closed_read_members!`). Members only join
+# within a check; between two calls of a check kept, an edit may also take one's place
+function closed_outgrown()
+    out = IdSet{MethodInstance}()
+    for (mi, read) in closed_tables().members_read
+        for (X, old) in read
+            c = closed_candidates(X)
+            (c === nothing || c === old) && continue
+            (length(c) == length(old) && all(@nospecialize(T) -> any(@nospecialize(S) -> S === T, old), c)) && continue
+            push!(out, mi)
+            break
+        end
+    end
+    return out
 end
 # after the last round: each set still growing is saturated (compiler §7.6); whether one was
 function closed_saturate_grown!()
@@ -1374,7 +1390,7 @@ end
 # the union of the members' wrappers. The union is `Union{}` where the set has no member of the
 # argument's type: the call raises `MethodError`. `nothing` where the argument is neither, or its members
 # are past the bound, or, in the rounds before "no member" is a fact, it has none yet.
-function closed_member_type(argtypes::Vector{Any}, i::Int)
+function closed_member_type(argtypes::Vector{Any}, i::Int, sv::AbsIntState)
     a = argtypes[i]
     isvarargtype(a) && return nothing
     T = widenconst(a)
@@ -1384,7 +1400,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         # is no wrapper's object (the constructor unwraps both), so neither gives a branch
         wcands = closed_candidates(W)
         wcands === nothing && return nothing
-        closed_tables().candidate_counts[W] = length(wcands)
+        closed_read_members!(sv, W, wcands)
         wm = get(closed_tables().wrapper_unions, W, nothing)
         if wm === nothing
             ws = Any[]
@@ -1397,7 +1413,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         end
         WU, nw = wm::Tuple{Any,Int}
         nw <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(W, nw, :bound); return nothing)
-        nw == 0 && !closed_tables().no_member && (closed_tables().no_member_met = true; return nothing)
+        nw == 0 && !closed_tables().no_member && (closed_meets_no_member!(sv); return nothing)
         return (WU, nw, nothing)
     end
     (isconcretetype(T) || has_free_typevars(T)) && return nothing
@@ -1409,7 +1425,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     cands = closed_candidates(T)
     cands === nothing && return nothing
     # (the count before the test: a set with no member yet gains them in a later round)
-    closed_tables().candidate_counts[T] = length(cands)
+    closed_read_members!(sv, T, cands)
     um = get(closed_tables().member_unions, T, nothing)
     if um === nothing
         cs = Any[]
@@ -1421,7 +1437,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     end
     U, n = um::Tuple{Any,Int}
     n <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(T, n, :bound); return nothing)
-    n == 0 && !closed_tables().no_member && (closed_tables().no_member_met = true; return nothing)
+    n == 0 && !closed_tables().no_member && (closed_meets_no_member!(sv); return nothing)
     return (U, n, (family || closed_contract_type(u)) ? nothing : closed_wrapper_of(T))
 end
 
@@ -1755,14 +1771,14 @@ function closed_member_split(interp::AbstractInterpreter, @nospecialize(func), a
     for i = 2:min(length(argtypes), 33)
         (bits & (UInt32(1) << (i - 2))) != 0 || continue
         isvarargtype(argtypes[i]) && break
-        bsplit = closed_member_type(argtypes, i)
+        bsplit = closed_member_type(argtypes, i, sv)
         bsplit === nothing && continue
         bU, n, b = bsplit::Tuple{Type,Int,Any}
         if bU !== Union{} && closed_box_object(arginfo, i, sv)
             bU = closed_drop_boxes(bU)
             n = length(uniontypes(bU))
             # (no member but a box, in the rounds before "no member" is a fact: the argument as it is)
-            bU === Union{} && !closed_tables().no_member && (closed_tables().no_member_met = true; continue)
+            bU === Union{} && !closed_tables().no_member && (closed_meets_no_member!(sv); continue)
         end
         bU === Union{} && return Future(closed_no_member(Union{}))
         # (the first argument split takes all its members; each further one only while the product stays
@@ -1810,14 +1826,38 @@ end
 # its code holds the result, and a check that keeps its code infers it again only so (`closed_holding_frame`).
 function note_closed_operation!(sv::AbsIntState)
     note_reads_program!(sv, :members)
+    closed_note_holders!(mi -> push!(closed_tables().operation_instances, mi), sv)
+    return nothing
+end
+function closed_note_holders!(note!, sv::AbsIntState)
     frame = sv
     while true
         mi = frame_instance(frame)
-        mi isa MethodInstance && push!(closed_tables().operation_instances, mi)
+        mi isa MethodInstance && note!(mi)
         (frame isa InferenceState && is_cached(frame)) && break
         frame = frame_parent(frame)
         frame === nothing && break
     end
+    return nothing
+end
+# The members `cands` of the set `X` are read by `sv`'s inference (compiler §7.6): a build's round compares each set's number of
+# members (`closed_candidates_grew`); a check infers an instance again only where a set it read has other members since
+# (`closed_outgrown`). The first members read count: another frame of the instance may read more later, while its code holds these.
+function closed_read_members!(sv::AbsIntState, @nospecialize(X), cands::Vector{Any})
+    t = closed_tables()
+    t.candidate_counts[X] = length(cands)
+    closed_active() isa ClosedCheck || return nothing
+    closed_note_holders!(sv) do mi
+        read = get!(() -> IdDict{Any,Vector{Any}}(), t.members_read, mi)
+        haskey(read, X) || (read[X] = cands)
+    end
+    return nothing
+end
+# `sv`'s inference met a split with no member, before "no member" is a fact: it is inferred again once it is one
+function closed_meets_no_member!(sv::AbsIntState)
+    t = closed_tables()
+    t.no_member_met = true
+    closed_active() isa ClosedCheck && closed_note_holders!(mi -> push!(t.no_member_read, mi), sv)
     return nothing
 end
 # A program's check leaves its code to the checks after it, of this program and of others, where the code holds for every
@@ -1895,7 +1935,7 @@ end
 # `MAX_OPERATION_SPLITS` candidates of its set or type that are of that type (at an intersection, the
 # first component's candidates that are members of all). The candidates are read without an edge: a
 # member registered later reaches the fallback.
-function operation_split_type(@nospecialize(atype), closed_rules::Bool, package::Bool = false)
+function operation_split_type(@nospecialize(atype), closed_rules::Bool, package::Bool, sv::AbsIntState)
     tt = unwrap_unionall(atype)::DataType
     # asserted: at an argument typed `Type{Tuple{…}}` (a specialization of the image) the field infers `Any`
     ps = getfield(tt, :parameters)::SimpleVector
@@ -1920,7 +1960,7 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool, package:
             cands = closed_candidates(p)
             if cands !== nothing
                 closed = true
-                closed_tables().candidate_counts[p] = length(cands)
+                closed_read_members!(sv, p, cands)
             end
         end
         cands === nothing && (cands = ccall(:jl_candidates_of, Any, (Any,), X)::Vector{Any})
@@ -1937,7 +1977,7 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool, package:
         if n == 0
             closed || return nothing
             package && return (i, U, closed)
-            closed_tables().no_member || (closed_tables().no_member_met = true; return nothing)
+            closed_tables().no_member || (closed_meets_no_member!(sv); return nothing)
         end
         n <= (closed ? MAX_CLOSED_MEMBERS : MAX_CLOSED_SPLITS) || return nothing
         return (i, U, closed)
@@ -1999,7 +2039,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # trusted where the result is `Any`)
         opeffects = drt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
         package = closed_package(interp)
-        split = operation_split_type(atype, closed_build(interp), package)
+        split = operation_split_type(atype, closed_build(interp), package, sv)
         # (a package's check: a call it does not split is one a program's build branches over the members it has, as a
         # call at a set with no member yet, below: its dynamic call resolved there, traits §14.3)
         split === nothing && return Future(CallMeta(drt, Any, opeffects, DeclaredResultInfo(drt, false, package)))
@@ -2011,7 +2051,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             U = closed_drop_boxes(U)
             # (no member but a box, in the rounds before "no member" is a fact: the call as it is)
             if U === Union{} && !closed_tables().no_member
-                closed_tables().no_member_met = true
+                closed_meets_no_member!(sv)
                 return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt, false, package)))
             end
         end
@@ -2172,6 +2212,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # a closed split over a set's members (compiler §7.6): whether every branch returns the wrapper of a
     # member, `closed_bound`
     inbound = RefValue(true)
+    # (in a box: the closure below would be compiled again for each type it captures)
+    boundbox = RefValue{Any}(closed_bound)
 
     # split the for loop off into a function, so that we can pause and restart it at will
     function infercalls(interp, sv)
@@ -2275,7 +2317,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     this_rt = this_conditional
                 end
 
-                closed_bound === nothing || widenconst(ignorelimited(this_rt)) <: closed_bound || (inbound[] = false)
+                boundbox[] === nothing || widenconst(ignorelimited(this_rt)) <: boundbox[] || (inbound[] = false)
                 state.rettype = state.rettype ⊔ₚ this_rt
                 state.exctype = state.exctype ⊔ₚ this_exct
                 if has_conditional(𝕃ₚ, sv) && this_conditional !== Bottom && is_lattice_bool(𝕃ₚ, state.rettype) && arginfo.fargs !== nothing
@@ -2338,8 +2380,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # a closed split whose branches each return the wrapper of a member of `X`: the join of more
             # wrappers than a union keeps is the wrapper of a value known only by `X`, never `Compiled`
             # (compiler §7.6), and a call that takes it branches over the members again
-            if closed_bound !== nothing && inbound[] && state.rettype isa Type && !(state.rettype <: closed_bound)
-                state.rettype = typeintersect(state.rettype, closed_bound)
+            if boundbox[] !== nothing && inbound[] && state.rettype isa Type && !(state.rettype <: boundbox[])
+                state.rettype = typeintersect(state.rettype, boundbox[])
             end
             state.rettype = from_interprocedural!(interp, state.rettype, sv, arginfo, state.conditionals)
             if call_result_unused(si) && !(state.rettype === Bottom)
@@ -5401,7 +5443,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         Future(CallMeta(S, Any, callable_effects(interp, S, ft, arginfo.argtypes), CallableCallInfo(S, nothing, true)))
     cands = closed_candidates(ft)
     cands === nothing && return nothing
-    closed_tables().candidate_counts[ft] = length(cands)
+    closed_read_members!(sv, ft, cands)
     U = Union{}
     n = 0
     for C in cands
@@ -5416,7 +5458,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         # (traits §14); with no signature, the call as it is
         closed_package(interp) && return S === nothing ? nothing :
             Future(CallMeta(S, Any, callable_effects(interp, S, ft, arginfo.argtypes), CallableCallInfo(S, nothing, true)))
-        closed_tables().no_member || (closed_tables().no_member_met = true; return nothing)
+        closed_tables().no_member || (closed_meets_no_member!(sv); return nothing)
         return Future(closed_no_member(S === nothing ? Any : S))
     end
     newargs = copy(arginfo.argtypes)

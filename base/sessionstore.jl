@@ -426,7 +426,8 @@ function entry_source(name::String, pkgs::Vector{PkgId}, stmts::Vector{String})
     return String(take!(io))
 end
 
-function write_list(dir::String, key::String)
+# (`source`: what makes the entry's source; the checks' store of the trait library writes lists of its own)
+function write_list(dir::String, key::String; source = entry_source)
     pkgs = read_keys(joinpath(dir, key * ".keys"))
     pkgs === nothing && return
     stmts = fold!(dir, key)
@@ -444,7 +445,7 @@ function write_list(dir::String, key::String)
     name = "__SessionStore_" * key
     pkg = PkgId(storeuuid(key), name)
     src = joinpath(dir, base * ".jl")
-    atomic_write(src, entry_source(name, pkgs, stmts))
+    atomic_write(src, source(name, pkgs, stmts))
     concrete = Pair{PkgId,UInt128}[]
     for id in pkgs
         push!(concrete, id => module_build_id(Base.loaded_modules[id]))

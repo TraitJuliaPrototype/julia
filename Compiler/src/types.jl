@@ -484,6 +484,10 @@ mutable struct ClosedTables
     saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
     candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
     operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
+    # each instance whose inference read members, with the sets it read and the first members it read of each
+    # (`closed_read_members!`); and those that met a split with no member before "no member" is a fact
+    members_read::IdDict{MethodInstance,IdDict{Any,Vector{Any}}}
+    no_member_read::IdSet{MethodInstance}
     # the abstract types whose members are their members by use (`closed_by_use!`), each with the types of the values the
     # runtime itself makes of it; empty in a build that did not ask
     by_use::Vector{Pair{Any,Vector{Any}}}
@@ -491,7 +495,8 @@ end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
-                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
+                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(),
+                              IdDict{MethodInstance,IdDict{Any,Vector{Any}}}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
 const SESSION_TABLES = ClosedTables()
 
 """
@@ -500,13 +505,12 @@ The state of one closed build's check in a session (compiler §2.7, §7.6), and 
 """
 mutable struct ClosedCheck
     # the instances whose inference met an operation's call or a split, so read the program's members (where the
-    # frame's result is not cached, its nearest caller's whose result is): inferred again at each further round,
-    # and, in a check kept between calls (`closed_check(...; keep)`), at each call (open issue 258)
+    # frame's result is not cached, its nearest caller's whose result is): the notes of those that still hold are
+    # replayed at each call of a check kept between calls (`closed_check(...; keep)`)
     opinsts::IdSet{MethodInstance}
     # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
-    # replayed while its code holds; and the members each split was inferred with, by set type
+    # replayed while its code holds
     results::IdDict{MethodInstance,Vector{Any}}
-    counts::IdDict{Any,Int}
     # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
     # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
     codes::Vector{Any}
@@ -533,14 +537,17 @@ mutable struct ClosedCheck
     # the instances whose inference used what holds for this program alone, and the results of such frames that are not
     # cached (`note_reads_program!`): their code, and what rests on it, is not kept (`closed_keep!`)
     reads::IdSet{Any}
-    # for a report of the rule: each of them with why, or `nothing`
+    # the code instances the check left to every program, in the order they were made: its caller takes them
+    made::Vector{Any}
+    # for a report of the rule: each of `reads` with why, or `nothing`
     noted::Union{Nothing,Vector{Any}}
     function ClosedCheck(unopt::Bool)
-        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
+        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
         c.reader = nothing
         c.kept = nothing
         c.reads = IdSet{Any}()
+        c.made = Any[]
         c.noted = nothing
         return c
     end

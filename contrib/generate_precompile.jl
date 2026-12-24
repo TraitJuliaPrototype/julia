@@ -210,6 +210,37 @@ end
 # interactive startup uses this
 write(IOBuffer(), "")
 
+# A program's check (compiler §7.6), which a session asks for before a build: a call over a set's members, one of a function
+# known by its signature alone, a caught error
+module __CheckedProgram
+    struct Entry; name::String; x::Base.FloatLike; f::Core.Callable; end
+    apply(f::Core.Callable{Tuple{Float64},Float64}, x::Float64) = f(x)
+    label(x::Base.FloatLike) = string(x + x, " ", isnan(x))
+    pick(xs::Vector{Any}, i) = try xs[i]::Int catch e; e isa BoundsError ? 0 : rethrow() end
+    function main(args::Vector{String})
+        es = Entry[]
+        for a in args
+            v = parse(Float64, a)
+            push!(es, Entry(a, v > 1 ? v : Float32(v), v > 2 ? sin : cos))
+        end
+        d = Dict{String,Vector{Float64}}()
+        for e in es
+            println(e.name, ": ", label(e.x), " ", (e.name, 1))
+            push!(get!(() -> Float64[], d, e.name), apply(e.f, 1.0))
+        end
+        for (k, v) in sort!(collect(d); by = first); println(k, " ", v, " ", v[1]::Any); end
+        return pick(Any[1, 2], length(args))
+    end
+end
+let CC = Base.Compiler, m = only(Base._methods(__CheckedProgram.main, (Vector{String},), -1, Base.get_world_counter()))
+    keep = CC.ClosedCheck(nothing)
+    CC.closed_errors!(keep.tables)
+    for _ in 1:2
+        CC.closed_check(Any[CC.specialize_method(m)], Base.get_world_counter(); keep, beside = Any[])
+    end
+    CC.closed_drop!(keep, Base.get_world_counter())
+end
+
 # precompile @time report generation and printing
 @time @eval Base.Experimental.@force_compile
 """

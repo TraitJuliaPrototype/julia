@@ -2650,6 +2650,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
                     end
                 else
                     delete!(owner.results, mi)
+                    delete!(closed_tables().members_read, mi)
                 end
             end
         end
@@ -2661,11 +2662,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         end
         rounds = 0
         while true
-            empty!(closed_tables().candidate_counts)
-            # (a round infers again the code that read the members: what its records reach is decided again)
+            # (a round infers again code that read the members: what its records reach is decided again)
             empty!(owner.below)
-            # a kept check's first round compares the members with those its splits were inferred with
-            keep === nothing || rounds > 0 || merge!(closed_tables().candidate_counts, owner.counts)
             codeinfos = []
             interp = NativeInterpreter(world; inf_params, closed = owner)
             latest_queue = CompilationQueue(; interp)
@@ -2680,27 +2678,41 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
             ccall(:jl_member_queue_drain, Cint, ())
-            # in a kept check's first round, members that differ from its splits' (an edit)
-            changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
+            # the check's code holds from round to round (its trees are kept), and in a kept check from call to call: an
+            # instance is inferred again, with its callers, where a set it read has other members now
+            again = rounds < 16 ? closed_outgrown() : IdSet{MethodInstance}()
             # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
-            (rounds < 16 && (changed || closed_candidates_grew())) ||
+            if isempty(again)
                 (owner.mode.methods_final !== :own && closed_no_member_round(rounds)) || break
-            rounds += 1
-            # the check's code holds from round to round (its trees are kept): every instance whose inference read the
-            # members, in this round or an earlier one, is inferred again, with its callers
-            union!(closed_tables().operation_instances, owner.opinsts)
-            if keep !== nothing
-                for mi in closed_tables().operation_instances
-                    delete!(owner.results, mi)
-                end
+                union!(again, closed_tables().no_member_read)
+                empty!(closed_tables().no_member_read)
             end
+            rounds += 1
+            empty!(closed_tables().operation_instances)
+            union!(closed_tables().operation_instances, again)
             stale = IdSet{Any}()
             closed_build_reinfer!(world, stale, owner)
             closed_invalidate_callers!(codeinfos, stale, world, owner)
+            # (what they read and noted is read again)
+            for mi in again
+                delete!(closed_tables().members_read, mi)
+                delete!(owner.results, mi)
+            end
+            for ci in stale
+                mi = get_ci_mi(ci::CodeInstance)
+                delete!(closed_tables().members_read, mi)
+                delete!(owner.results, mi)
+            end
         end
         # each set type a split was made at, with its members of that type
         members = Pair{Any,Vector{Any}}[]
-        for (X, _) in closed_tables().candidate_counts
+        sets = IdSet{Any}()
+        for (_, read) in closed_tables().members_read
+            for (X, _) in read
+                push!(sets, X)
+            end
+        end
+        for X in sets
             c = closed_candidates(X)
             c === nothing && continue
             mx = Any[]
@@ -2709,7 +2721,6 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             end
             push!(members, Pair{Any,Vector{Any}}(X, mx))
         end
-        keep === nothing || merge!(owner.counts, closed_tables().candidate_counts)
         # the records written while a target had no code yet, decided again over the finished inference (compiler §3.4)
         owner.mode.record === :none || record_decide_check!(owner, codeinfos)
         errors, parents = Core._call_in_world(owner.mode.verify_world, TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
@@ -2822,6 +2833,9 @@ function closed_keep!(owner::ClosedCheck)
             src isa CodeInfo && def isa Method && (@atomic :release x.inferred = ccall(:jl_compress_ir, String, (Any, Any), def, src))
             ccall(:jl_push_newly_inferred, Cvoid, (Any,), x)
         end
+    end
+    for ci in owner.codes
+        (ci::CodeInstance).owner === kept && push!(owner.made, ci)
     end
     filter!(@nospecialize(ci) -> (ci::CodeInstance).owner === owner, owner.codes)
     return nothing
