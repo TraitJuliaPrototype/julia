@@ -595,7 +595,7 @@ struct NativeInterpreter <: AbstractInterpreter
 
     # method table to lookup for during inference on this world age: the session's, or with the mode's overlay laid
     # over it (a check's or a build's replacements of Base's methods, compiler §7.6)
-    method_table::Union{CachedMethodTable{InternalMethodTable},CachedMethodTable{OverlayMethodTable}}
+    method_table::Union{CachedMethodTable{InternalMethodTable},CachedMethodTable{BuildMethodTable}}
 
     # Cache of inference results for this particular interpreter
     inf_cache::Vector{InferenceResult}
@@ -649,7 +649,7 @@ function NativeInterpreter(world::UInt = get_world_counter();
 end
 mode_method_table(world::UInt, mode::CompileMode) =
     (ov = mode.overlay; ov === nothing ? CachedMethodTable(InternalMethodTable(world)) :
-                                         CachedMethodTable(OverlayMethodTable(world, ov)))
+                                         CachedMethodTable(BuildMethodTable(world, ov)))
 
 # Quickly and easily satisfy the AbstractInterpreter API contract
 InferenceParams(interp::NativeInterpreter) = interp.inf_params

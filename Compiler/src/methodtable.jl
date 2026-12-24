@@ -49,6 +49,19 @@ struct OverlayMethodTable <: MethodTableView
     mt::MethodTable
 end
 
+"""
+    struct BuildMethodTable <: MethodTableView
+
+The methods a closed build has (compiler §7.6), as the check that answers for it sees them: the session's, with the
+definitions `mt` that the build's script makes over them. As in the build's one table, a definition replaces the method
+of its own signature, and between the others the more specific one is taken: a definition for any value (`show(io, x)`)
+hides no method for some.
+"""
+struct BuildMethodTable <: MethodTableView
+    world::UInt
+    mt::MethodTable
+end
+
 struct MethodMatchKey
     sig # ::Type
     limit::Int
@@ -106,6 +119,37 @@ function findall(@nospecialize(sig::Type), table::OverlayMethodTable; limit::Int
             max(result.valid_worlds.min_world, fallback_result.valid_worlds.min_world),
             min(result.valid_worlds.max_world, fallback_result.valid_worlds.max_world)),
         result.ambig | fallback_result.ambig, merge_cells(result.cells, fallback_result.cells))
+end
+
+sig_replaces(@nospecialize(a), @nospecialize(b)) = ccall(:jl_types_equal, Cint, (Any, Any), a, b) != 0
+sig_morespecific(@nospecialize(a), @nospecialize(b)) = ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0
+# whether `a`'s method is taken wherever the match `b` applies
+match_hides(a::MethodMatch, b::MethodMatch) =
+    b.spec_types <: a.method.sig && sig_morespecific(a.method.sig, b.method.sig)
+function findall(@nospecialize(sig::Type), table::BuildMethodTable; limit::Int=-1)
+    base = _findall(sig, nothing, table.world, limit)
+    base === nothing && return nothing
+    over = _findall(sig, table.mt, table.world, limit)
+    over === nothing && return nothing
+    worlds = intersect(base.valid_worlds, over.valid_worlds)
+    if isempty(over.matches)
+        return MethodLookupResult(base.matches, worlds, base.ambig, base.cells)
+    end
+    replaced(b::MethodMatch) = any(o::MethodMatch -> sig_replaces(o.method.sig, b.method.sig), over.matches)
+    kept = filter(b::MethodMatch -> !replaced(b), base.matches)
+    matches = filter(b::MethodMatch -> !any(o::MethodMatch -> match_hides(o, b), over.matches), kept)
+    # each definition before the first method less specific than it, as a lookup orders its matches
+    for o in over.matches
+        o = o::MethodMatch
+        any(b::MethodMatch -> match_hides(b, o), kept) && continue
+        at = length(matches) + 1
+        for i = 1:length(matches)
+            sig_morespecific(o.method.sig, (matches[i]::MethodMatch).method.sig) && (at = i; break)
+        end
+        insert!(matches, at, o)
+    end
+    limit >= 0 && length(matches) > limit && return nothing
+    return MethodLookupResult(matches, worlds, base.ambig | over.ambig, merge_cells(over.cells, base.cells))
 end
 
 function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt, limit::Int)
@@ -175,6 +219,15 @@ function findsup(@nospecialize(sig::Type), table::OverlayMethodTable)
         WorldRange(
             max(valid_worlds.min_world, fallback_valid_worlds.min_world),
             min(valid_worlds.max_world, fallback_valid_worlds.max_world)))
+end
+
+function findsup(@nospecialize(sig::Type), table::BuildMethodTable)
+    match, worlds = _findsup(sig, nothing, table.world)
+    over, over_worlds = _findsup(sig, table.mt, table.world)
+    if over !== nothing && (match === nothing || !sig_morespecific(match.method.sig, over.method.sig))
+        match = over
+    end
+    return match, intersect(worlds, over_worlds)
 end
 
 function _findsup(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt)

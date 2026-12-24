@@ -443,6 +443,7 @@ is_nonoverlayed(interp::AbstractInterpreter) = !isoverlayed(method_table(interp)
 isoverlayed(::MethodTableView) = error("unsatisfied MethodTableView interface")
 isoverlayed(::InternalMethodTable) = false
 isoverlayed(::OverlayMethodTable) = true
+isoverlayed(::BuildMethodTable) = true
 isoverlayed(mt::CachedMethodTable) = isoverlayed(mt.table)
 
 is_inferred(sv::InferenceState) = is_inferred(sv.result)
