@@ -484,11 +484,14 @@ mutable struct ClosedTables
     saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
     candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
     operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
+    # the abstract types whose members are their members by use (`closed_by_use!`), each with the types of the values the
+    # runtime itself makes of it; empty in a build that did not ask
+    by_use::Vector{Pair{Any,Vector{Any}}}
 end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
-                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}())
+                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
 const SESSION_TABLES = ClosedTables()
 
 """
@@ -521,9 +524,14 @@ mutable struct ClosedCheck
     tables::ClosedTables
     # the mode the check was made in; its `program` is set at each call, from the call's entries
     mode::CompileMode
+    # what the caller reads of the next call's check while its tables hold (a report's causes): `reader(errors, parents,
+    # interp)`, or `nothing`; its result is the call's fifth
+    reader::Any
     function ClosedCheck(unopt::Bool)
-        return new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
-                   unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
+        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
+                unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
+        c.reader = nothing
+        return c
     end
 end
 """
@@ -592,7 +600,7 @@ struct NativeInterpreter <: AbstractInterpreter
 
     # method table to lookup for during inference on this world age: the session's, or with the mode's overlay laid
     # over it (a check's or a build's replacements of Base's methods, compiler §7.6)
-    method_table::Union{CachedMethodTable{InternalMethodTable},CachedMethodTable{OverlayMethodTable}}
+    method_table::Union{CachedMethodTable{InternalMethodTable},CachedMethodTable{BuildMethodTable}}
 
     # Cache of inference results for this particular interpreter
     inf_cache::Vector{InferenceResult}
@@ -646,7 +654,7 @@ function NativeInterpreter(world::UInt = get_world_counter();
 end
 mode_method_table(world::UInt, mode::CompileMode) =
     (ov = mode.overlay; ov === nothing ? CachedMethodTable(InternalMethodTable(world)) :
-                                         CachedMethodTable(OverlayMethodTable(world, ov)))
+                                         CachedMethodTable(BuildMethodTable(world, ov)))
 
 # Quickly and easily satisfy the AbstractInterpreter API contract
 InferenceParams(interp::NativeInterpreter) = interp.inf_params

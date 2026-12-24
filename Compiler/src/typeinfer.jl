@@ -2276,6 +2276,20 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
     return nothing
 end
 
+# a value raised: where the code knows it is an `Exception` it is a member of that set, wherever it comes from (a place of
+# type `Any` it was narrowed from keeps other values too); else it is the raised place's
+function closed_note_raised!(@nospecialize(x), raised::ClosedSite, src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
+                             @nospecialize(mi))
+    P = widenconst(argextype(x, src, sptypes, argts)) <: Exception ? Exception : raised
+    return closed_note_value!(x, P, src, sptypes, argts, mi)
+end
+function closed_raising_foreigncall(@nospecialize(name))
+    isexpr(name, :tuple) && (name = name.args[1])
+    name isa QuoteNode && (name = name.value)
+    name isa Tuple && !isempty(name) && (name = name[1])
+    return name === :jl_rethrow_other || name === :jl_throw
+end
+
 # After a round of a closed build (compiler §7.6): the types its code forgets, and where, read from each
 # instance's optimized code. Returns whether the round found a new one.
 function closed_note_used!(codeinfos::Vector{Any})
@@ -2286,6 +2300,7 @@ function closed_note_used!(codeinfos::Vector{Any})
     curmi = nothing
     seen = IdSet{Any}()
     startup = closed_startup_instances(codeinfos)
+    raised = closed_by_use(Exception) ? closed_raised_site() : nothing
     for item in codeinfos
         if item isa CodeInstance
             rt = item.rettype
@@ -2361,11 +2376,17 @@ function closed_note_used!(codeinfos::Vector{Any})
                     sited = m isa Method && !(m.isva && k - 1 >= Int(m.nargs))
                     closed_note_value!(stmt.args[k], sited ? closed_site(mi, k - 1, P) : P, src, sptypes, argts, curmi)
                 end
+            elseif isexpr(stmt, :foreigncall)
+                # a value raised by the runtime's own functions (`rethrow(e)`)
+                raised !== nothing && length(stmt.args) >= 6 && closed_raising_foreigncall(stmt.args[1]) &&
+                    closed_note_raised!(stmt.args[6], raised, src, sptypes, argts, curmi)
             elseif isexpr(stmt, :call)
                 ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
                 ft <: Core.Builtin || continue
                 f = singleton_type(ft)
-                if f === typeassert && length(stmt.args) >= 3
+                if f === Core.throw && length(stmt.args) >= 2
+                    raised === nothing || closed_note_raised!(stmt.args[2], raised, src, sptypes, argts, curmi)
+                elseif f === typeassert && length(stmt.args) >= 3
                     T = widenconst(tys[i])
                     closed_site_typed(T) || closed_note_value!(stmt.args[2], T, src, sptypes, argts, curmi)
                 elseif f === getfield && length(stmt.args) >= 3 &&
@@ -2443,6 +2464,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
             w > latest && (latest = w)
         end
         closed_used_reset!()
+        closed_note_runtime!()
         # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`), a setting of its mode
         b = closed_build_state()
         b.mode = CompileMode(b.mode; report = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL)
@@ -2594,7 +2616,7 @@ function closed_holds_code(mi::MethodInstance, owner::ClosedCheck)
 end
 
 function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
-                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false)
+                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
     # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
     # any code is, by the definitions after it, and the code that read the program's members is inferred again.
     # A package's check (`package`, compiler §2.7) or a program's: a kept check is of the mode it was made in
@@ -2613,6 +2635,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
     try
         empty!(closed_tables().operation_instances)
         closed_used_reset!()
+        closed_note_runtime!()
         if keep !== nothing
             # the code that met an operation's call or a split and still holds replays what its inference noted of the
             # members; the notes of code that ended are dropped (it is inferred again, and notes again)
@@ -2648,6 +2671,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             latest_queue = CompilationQueue(; interp)
             workqueue = CompilationQueue(; interp)
             append!(workqueue, mis)
+            # (the instances a build compiles beside the program, for its driver: no code of the program's)
+            append!(workqueue, beside)
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
             union!(owner.opinsts, closed_tables().operation_instances)
@@ -2696,10 +2721,15 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
                 Core.println(Core.stderr, "the record's shadow log (reader 4) failed: ", err)
             end
         end
-        return errors, parents, members, rounds + 1
+        # what the caller reads of the check while its tables hold (a report's causes): with the check's own interpreter,
+        # which types a frame as the check did
+        found = owner.reader === nothing ? nothing :
+            Core._call_in_world(world, owner.reader, errors, parents, NativeInterpreter(world; inf_params, closed = owner))
+        return errors, parents, members, rounds + 1, found
     finally
         # (first what the check changed for the task, then the rest, on the check's own tables)
         closed_active!(active)
+        owner.reader = nothing
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
         # after it holds none of it (traits §14.1)
@@ -2756,6 +2786,19 @@ function trim_program!(m::Module)
     b.mode = CompileMode(b.mode; program = Any[b.mode.program..., m])
     return nothing
 end
+"""
+    trim_errors!(file::String)
+
+A build's driver asks that its program's errors print (compiler §7.6): the build knows the exceptions the program can
+raise (`closed_errors!`), and the build's script loads `file`, the replacements of Base's methods that print them, after
+its own. Without it a build is a plain `--trim` build.
+"""
+function trim_errors!(file::String)
+    closed_errors!(closed_build_state().tables)
+    file in TRIM_FILES || push!(TRIM_FILES, file)
+    return nothing
+end
+const TRIM_FILES = String[]
 verify_typeinf_trim(codeinfos::Vector{Any}, onlywarn::Bool) =
     Core._call_in_world(closed_build_state().mode.verify_world, verify_typeinf_trim, Base.stderr, codeinfos, onlywarn)
 

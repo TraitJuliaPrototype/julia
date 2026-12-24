@@ -49,6 +49,9 @@ const globals_before_script = globals_snapshot()
 
 import Base.Experimental.entrypoint
 
+# the call of the program's `main`: a driver may replace it, to end an error its own way
+__program(args::Vector{String}) = Main.main(args)
+
 # for use as C main if needed
 function _main(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
     args = ccall(:jl_set_ARGS, Any, (Cint, Ptr{Ptr{Cchar}}), argc, argv)::Vector{String}
@@ -60,7 +63,7 @@ function _main(argc::Cint, argv::Ptr{Ptr{Cchar}})::Cint
     # a trimmed image keeps no binding `jl_atexit_hook` could look `Base._atexit` up by. Where `main` throws, the hooks
     # run and the streams are flushed before the error leaves the program.
     code = try
-        Main.main(args)
+        __program(args)
     catch
         Base._atexit(Cint(1))
         flush(stdout)
@@ -120,6 +123,8 @@ Core.Compiler.closed_verify_world!(Base.get_world_counter())
 if Base.JLOptions().trim != 0
     include(joinpath(@__DIR__, "juliac-trim-base.jl"))
     include(joinpath(@__DIR__, "juliac-trim-stdlib.jl"))
+    # (the replacements the program's driver asked for)
+    foreach(f -> include(f), Core.Compiler.TRIM_FILES)
 end
 
 #entrypoint(join, (Base.GenericIOBuffer{Memory{UInt8}}, Array{Base.SubString{String}, 1}, String))
