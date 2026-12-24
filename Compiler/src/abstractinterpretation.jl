@@ -1327,7 +1327,9 @@ end
 # within a check; between two calls of a check kept, an edit may also take one's place
 function closed_outgrown()
     out = IdSet{MethodInstance}()
+    owner = closed_active()
     for (mi, read) in closed_tables().members_read
+        owner isa ClosedCheck && mi in owner.unread && continue     # (code this call has not reached)
         for (X, old) in read
             c = closed_candidates(X)
             (c === nothing || c === old) && continue

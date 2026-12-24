@@ -2616,6 +2616,45 @@ function closed_holds_code(mi::MethodInstance, owner::ClosedCheck)
     end
 end
 
+# a kept check reaches code that an earlier call of it made: what the inference of that code noted of the program's members counts now,
+# and so do the notes of the check's own code below it, which no lookup asks for (compiler §7.6). Code that is not reached, as what only a
+# program the user has edited since called, notes nothing: the check says what a check from nothing says
+function closed_reach!(owner::ClosedCheck, ci::CodeInstance)
+    seen = owner.reached
+    get_ci_mi(ci) in seen && return nothing
+    work = Any[get_ci_mi(ci)]
+    n = closed_tables().used_pairs
+    while !isempty(work)
+        mi = pop!(work)::MethodInstance
+        mi in seen && continue
+        push!(seen, mi)
+        if mi in owner.unread
+            delete!(owner.unread, mi)
+            v = get(owner.results, mi, nothing)
+            if v !== nothing
+                for k in 1:2:length(v)-1
+                    note_used_type!(v[k], v[k+1])
+                    note_closed_flow!(v[k], v[k+1])
+                end
+            end
+        end
+        isdefined(mi, :cache) || continue
+        c = mi.cache
+        while true
+            if c.owner === owner && c.max_world == typemax(UInt)
+                for e in c.edges
+                    e isa CodeInstance && (e = get_ci_mi(e))
+                    e isa MethodInstance && !(e in seen) && push!(work, e)
+                end
+            end
+            isdefined(c, :next) || break
+            c = c.next
+        end
+    end
+    closed_tables().used_pairs > n && closed_memo_reset!()
+    return nothing
+end
+
 function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
                       keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
     # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
@@ -2639,16 +2678,11 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         closed_note_runtime!()
         if keep !== nothing
             # the code that met an operation's call or a split and still holds replays what its inference noted of the
-            # members; the notes of code that ended are dropped (it is inferred again, and notes again)
+            # members where this call reaches it (`closed_reach!`); the notes of code that ended are dropped (it is inferred again,
+            # and notes again)
             for mi in collect(owner.opinsts)
                 if closed_holds_code(mi, owner)
-                    v = get(owner.results, mi, nothing)
-                    if v !== nothing
-                        for k in 1:2:length(v)-1
-                            note_used_type!(v[k], v[k+1])
-                            note_closed_flow!(v[k], v[k+1])
-                        end
-                    end
+                    push!(owner.unread, mi)
                 else
                     delete!(owner.results, mi)
                     delete!(closed_tables().members_read, mi)
@@ -2712,7 +2746,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         # each set type a split was made at, with its members of that type
         members = Pair{Any,Vector{Any}}[]
         sets = IdSet{Any}()
-        for (_, read) in closed_tables().members_read
+        for (mi, read) in closed_tables().members_read
+            mi in owner.unread && continue
             for (X, _) in read
                 push!(sets, X)
             end
@@ -2752,6 +2787,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         # after it holds none of it (traits §14.1)
         keep === nothing && closed_drop!(owner, world)
         empty!(owner.below)
+        empty!(owner.unread)
+        empty!(owner.reached)
         empty!(owner.tables.operation_instances)
         closed_used_reset!(owner.tables)
         empty!(owner.tables.candidate_counts)
