@@ -235,10 +235,9 @@ _declare_base(ncodeunits,   (AbstractString,),         Int,               (), @_
 # `isempty` of a container or a string is a test.
 _declare_base(isempty,      (Union{AbstractArray, AbstractDict, AbstractSet, AbstractString},), Bool, (), @__LINE__)
 
-# A copy of an array holds its items: an `Array`'s is an `Array`, another's an array of the same item type and dimensions.
+# A copy of an `Array` is one of the same items. Of another array nothing is stated: its copy is what its own `similar` makes.
 let T = TypeVar(:T), N = TypeVar(:N)
     _declare_base(copy,     (Array{T,N},),             Array{T,N},        (T, N), @__LINE__)
-    _declare_base(copy,     (AbstractArray{T,N},),     AbstractArray{T,N}, (T, N), @__LINE__)
 end
 
 # --- Base's traits: the numeric hierarchy, `Comparable`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
@@ -335,7 +334,8 @@ Bounded
     Floatable
 
 A number that has a `Float64`: `Float64(x)`, the nearest one (traits §10.6). It rounds where the type holds more than a `Float64`
-does (`Float64(2^60 + 1)`); a conversion that keeps the value is `ConvertsTo{Float64}`'s. `Real` states no such thing: a dual
+does (`Float64(2^60 + 1)`); a conversion that keeps the value is `ConvertsTo{Float64}`'s. `convert(Float64, x)` is `Float64(x)`, so it is stored
+in a `Vector{Float64}`, a field or a result of that type. `Real` states no such thing: a dual
 number is a `Real` and refuses it, for its derivative would be lost. Base's members: `Bool`, the integers, the floats, `Rational` of the
 integers. It takes no arithmetic with it: write `Float64(x)` first. A set of Base's, exported by the library's BaseTraits.
 """
@@ -347,7 +347,7 @@ Floatable
 An integer type's values (traits §10.1): `Arithmetic` (`n + m`, `n - m`, `n * m` with `m` of the same type, `zero(n)`,
 `one(n)`, `oftype(n, 3)`), mixed with an `Int` on either side through Julia's promotion (`n + 1`, a value known as `IntegerLike` only),
 `==` a `Bool` (`Equatable`), the order (`isless`, which sorting calls, `<` and `<=`), `==`, `<` and `<=` also beside an `Int`, `abs`, `iszero`, `Int(n)` (which may raise
-`InexactError`) and `Float64(n)` (`Floatable`). `+` wraps at a fixed-width member's width; the laws of the integers over ℤ (`isless(n, n + one(n))`, an
+`InexactError`; so it is stored in a `Vector{Int}`) and `Float64(n)` (`Floatable`). `+` wraps at a fixed-width member's width; the laws of the integers over ℤ (`isless(n, n + one(n))`, an
 order kept by `+`) hold for the members that do not wrap, `BigInt`. Base's members: the fixed-width integers and
 `BigInt` (`Bool` is none: `true + true` is an `Int`). A set of Base's, exported by the library's BaseTraits.
 """
@@ -410,13 +410,13 @@ end
 # `Self` (traits §10.6: at a value known only by its trait `Self` is not the trait, so two boxes are two members), and
 # none at the type (no object to open) or with a default (the default takes the kept form, a member). `ops`: `(name, f,
 # args, result, forward[, default])`, `args` the arguments as `(name, type)`, the receiver first, each type `:Self`,
-# `:TypeSelf` (`Type{Self}`), the trait's own name, or a type of Base's; a result that names `Self` beside another type,
+# `:TypeSelf` (`Type{Self}`), the trait's own name, a type of Base's or `:(Type{S})` of one; a result that names `Self` beside another type,
 # `:(Union{Self, Float64})`, is stated in the member's variable, so that a stand-in keeps it; `forward` false where the kept forms forward the
 # function as a family of sets (`isequal`, `typemax`), one method for both; `default` the default's method.
 function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
     xname = nameof(X)
     T = TypeVar(:T, X)
-    ty(s::Symbol) = (s === :Self || s === xname) ? X : s === :TypeSelf ? Type{T} : getglobal(Base, s)
+    ty(s) = (s === :Self || s === xname) ? X : s === :TypeSelf ? Type{T} : s isa Expr ? Type{getglobal(Base, s.args[2])} : getglobal(Base, s)
     for S in supers
         ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), X, S, Base, nothing, :self)
     end
@@ -490,7 +490,8 @@ _base_trait!(Comparable, (), ((:isless, isless, ((:a, :Comparable), (:b, :Self))
                               (:isequal, isequal, ((:a, :Comparable), (:b, :Self)), :Bool, false)))
 Core.@latestworld
 # (no kept form's method of `Float64` here, as of each operation below that the library forwards)
-_base_trait!(Floatable, (), ((:Float64, Float64, ((:a, :Floatable),), :Float64, false),))
+_base_trait!(Floatable, (), ((:Float64, Float64, ((:a, :Floatable),), :Float64, false),
+                             (:convert, convert, ((:t, :(Type{Float64})), (:a, :Floatable)), :Float64, false)))
 Core.@latestworld
 _base_trait!(Bounded, (), ((:typemin, typemin, ((:a, :Bounded),), :Self, true),
                            (:typemax, typemax, ((:a, :Bounded),), :Self, false),
@@ -517,7 +518,8 @@ _base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable, Floatable),
               (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:abs, abs, ((:a, :IntegerLike),), :Self, false),
               (:iszero, iszero, ((:a, :IntegerLike),), :Bool, false),
-              (:Int, Int, ((:a, :IntegerLike),), :Int, true)))
+              (:Int, Int, ((:a, :IntegerLike),), :Int, true),
+              (:convert, convert, ((:t, :(Type{Int})), (:a, :IntegerLike)), :Int, false)))
 Core.@latestworld
 _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
              ((:/, /, ((:a, :FloatLike), (:b, :Self)), :Self, true),
