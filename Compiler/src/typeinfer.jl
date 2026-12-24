@@ -284,6 +284,11 @@ function finish_nocycle(::AbstractInterpreter, frame::InferenceState, time_befor
     return nothing
 end
 
+# whether the code instance the cycle's members name for this result's instance (`opt_cache`) is the result's own: with an
+# instance's code of both policies in one cycle it can be the other policy's (compiler §2.4), and a constant's frame has none
+names_own_code(opt_cache::IdDict{MethodInstance,CodeInstance}, result::InferenceResult) =
+    isdefined(result, :ci) && get(opt_cache, result.linfo, nothing) === result.ci
+
 function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cycleid::Int, time_before::UInt64)
     cycle_valid_worlds = WorldRange()
     cycle_valid_effects = EFFECTS_TOTAL
@@ -330,7 +335,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
             opt = caller.result.src
             if opt isa OptimizationState
                 optimize_finish!(caller.interp, opt, caller.result, irs[frameid]::IRCode)
-                if get(opt_cache, caller.linfo, nothing) isa CodeInstance
+                if names_own_code(opt_cache, caller.result)
                     opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
                 end
                 time_now = _time_ns()
@@ -352,7 +357,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         opt = caller.result.src
         if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
             optimize(caller.interp, opt, caller.result)
-            if get(opt_cache, caller.linfo, nothing) isa CodeInstance
+            if names_own_code(opt_cache, caller.result)
                 opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
                 cycle_results[caller.linfo] = caller.result
             end
