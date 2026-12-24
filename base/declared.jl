@@ -326,7 +326,7 @@ IntegerLike
 A floating-point type's values (traits §10.6): `Arithmetic` and what it determines with a quotient, a root and an order.
 - `a / b` with `b` of the same type; `+`, `-`, `*`, `/`, `<`, `<=` with an `Int` on either side; `inv(a)`, `a ^ n`, `abs2(a)`;
 - `isnan(a)`, `isfinite(a)`, `isinf(a)`, `iszero(a)`, `sign(a)`, `abs(a)`, `sqrt(a)`, `hypot(a, b)`, `float(a)`, which is `a`;
-- IEEE `a < b` and `a <= b` (a `NaN` compares false), `max`, `min` and `clamp`, also with `Int`s;
+- IEEE `a < b` and `a <= b` (a `NaN` compares false), `max` and `min`, also with an `Int`, and `clamp`;
 - `eps(a)`, the gap to the next value, `typemax(a)`, the infinity; `eps(T)` and `typemax(T)` at the type;
 - `oftype(a, x::Float64)`, a literal or a `Float64` as a value of the type (a `Float32` member computes in `Float32`;
   `x * a` at a `Float64` `x` is no operation: a `Float32`'s product with it is a `Float64`).
@@ -504,7 +504,6 @@ _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
               (:min, min, ((:a, :FloatLike), (:n, :Int)), :Self, false),
               (:clamp, clamp, ((:a, :FloatLike), (:lo, :Self), (:hi, :Self)), :Self, true,
                which(clamp, Tuple{Any, Any, Any})),
-              (:clamp, clamp, ((:a, :FloatLike), (:lo, :Int), (:hi, :Int)), :Self, false),
               (:abs2, abs2, ((:a, :FloatLike),), :Self, false),
               (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, false)))
 Core.@latestworld
