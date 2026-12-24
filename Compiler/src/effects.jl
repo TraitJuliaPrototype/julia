@@ -109,7 +109,8 @@ following meanings:
   no assertion sets it. No asserted effect applies where it is clear (facts.jl).
 - `trusted::UInt8`: the declared results this method's result rests on that the code compiled for a
   member's own type does not check (compiler §7.4): `TRUSTED_CALLABLE`, a call of a function known only
-  as `Callable{A, S}`, its result `S`; `TRUSTED_OPERATION`, an operation's result at an argument its
+  as `Callable{A, S}`, its result `S`; `TRUSTED_FOR_EFFECT`, such a call at `Callable{A, Nothing}`, whose
+  result is dropped; `TRUSTED_OPERATION`, an operation's result at an argument its
   members' check does not infer at. The result holds for the instance inferred; where dispatch may run
   another instance (a call at argument types that are not concrete), the call keeps the bits, and the
   optimizer checks its result where it is left to dispatch. No assertion sets or clears them.
@@ -199,6 +200,7 @@ const CONSISTENT_OVERLAY = 0x01 << 1
 # :trusted bits (compiler §7.4)
 const TRUSTED_CALLABLE  = 0x01
 const TRUSTED_OPERATION = 0x02
+const TRUSTED_FOR_EFFECT = 0x04
 
 const EFFECTS_TOTAL   = Effects(ALWAYS_TRUE,  ALWAYS_TRUE,  true,  true,  true,  ALWAYS_TRUE,  ALWAYS_TRUE,  ALWAYS_TRUE, true)
 const EFFECTS_THROWS  = Effects(ALWAYS_TRUE,  ALWAYS_TRUE,  false, true,  true,  ALWAYS_TRUE,  ALWAYS_TRUE,  ALWAYS_TRUE, true)
@@ -402,8 +404,9 @@ function encode_effects(e::Effects)
            ((e.nonoverlayed        % UInt32) << 12) |
            ((e.nortcall            % UInt32) << 14) |
            (((!e.nortsite) % UInt32) << 15) |  # stored inverted: zeroed bits read as no run-time site
-           ((e.trusted             % UInt32) << 16) |
-           (((!e.nodyncall) % UInt32) << 18)   # stored inverted, as `nortsite`
+           (((e.trusted & 0x03)    % UInt32) << 16) |
+           (((!e.nodyncall) % UInt32) << 18) |  # stored inverted, as `nortsite`
+           (((e.trusted >> 2)      % UInt32) << 19)
 end
 
 function decode_effects(e::UInt32)
@@ -418,7 +421,7 @@ function decode_effects(e::UInt32)
         UInt8((e >> 12) & 0x03),
         Bool((e >> 14) & 0x01),
         iszero((e >> 15) & 0x01),
-        UInt8((e >> 16) & 0x03),
+        UInt8((e >> 16) & 0x03) | UInt8((e >> 17) & 0x04),
         iszero((e >> 18) & 0x01))
 end
 

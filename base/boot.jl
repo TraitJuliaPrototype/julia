@@ -486,9 +486,10 @@ _callable_argcheck(@nospecialize(f), @nospecialize(A), @nospecialize(args...)) =
     (isa(args, A) || throw_methoderror(f, args...); nothing)
 # and its result, or the result of a call that passed such a value on to code compiled for the function's
 # own type, is of the type inferred for it, or the call raises the box's `TypeError` (traits §9): the
-# compiler invokes it after the call
+# compiler invokes it after the call. At `Callable{A, Nothing}` the function is called for its effect: the
+# compiler drops its result, and there is no check
 _callable_result(@nospecialize(r), @nospecialize(T)) =
-    isa(r, T) ? r : throw(TypeError(:Callable, T === Nothing ? "end the function with `nothing`" : "", T, r))
+    isa(r, T) ? r : throw(TypeError(:Callable, "", T, r))
 # a call of a declared function whose result fully typed code took from a declared signature (compiler §6.8, §7.1):
 # its result is of the declared type `T`, or the call raises `TypeError`, its context naming the call, the method
 # and the declaration (Base's method of `_declared_context`); the compiler emits it after the dynamic call

@@ -699,7 +699,7 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             val = case.val
         end
         if !isempty(compact.cfg_transform.result_bbs[bb].preds) && fallback_rt !== nothing &&
-           closed_build(interp) && trusted & IR_FLAG_TRUSTED_CALLABLE == 0 &&
+           closed_build(interp) && trusted & IR_FLAGS_TRUSTED_CALLABLE == 0 &&
            declared_disjoint(widenconst(argextype(val, compact)), fallback_rt)
             # a closed build's branch at a member by use whose method's result is disjoint from the operation's declared
             # result (compiler §7.6): known when the program is built, refused by the verifier and named, as a "no method"
@@ -715,7 +715,7 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             if fallback_rt !== nothing && !⊑(optimizer_lattice(interp), argextype(val, compact), fallback_rt)
                 # a case whose result is not known to be the declared result asserts it; in a closed build, at an
                 # operation's member by use, by `Core._declared_wider`, which the build's verifier names (compiler §7.6)
-                mi = closed_build(interp) && trusted & IR_FLAG_TRUSTED_CALLABLE == 0 ?
+                mi = closed_build(interp) && trusted & IR_FLAGS_TRUSTED_CALLABLE == 0 ?
                      declared_wider_instance(get_inference_world(interp)) : nothing
                 ex = mi === nothing ? trusted_result_check(val, fallback_rt, trusted, get_inference_world(interp)) :
                      Expr(:invoke, mi, GlobalRef(Core, :_declared_wider), val, fallback_rt, mtype)
@@ -1746,7 +1746,7 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
     # an operation's split (compiler §7.2): never fully covered, its branches asserted; a `Callable`'s (a closed
     # build's, §7.6) checked as the box's call checks (traits §9)
     fallback_rt = split ? info.rt : nothing
-    kind = split && callable_set_type(widenconst(sig.ft)) ? IR_FLAG_TRUSTED_CALLABLE : UInt32(0)
+    kind = split && callable_set_type(widenconst(sig.ft)) ? callable_kind(sig) : UInt32(0)
     # (a closed build's split with no branch, a set with no member: the `MethodError` below, §7.6)
     if fallback_rt !== nothing && isempty(cases) && !((info::SplitCallInfo).closed && handled_all_cases)
         inst = ir[SSAValue(idx)]
@@ -2069,7 +2069,7 @@ function assemble_inline_todo!(ir::IRCode, state::InliningState)
             continue
         end
         if isa(info, CallableCallInfo)
-            handle_callable_call!(ir, idx, stmt, info, state)
+            handle_callable_call!(ir, idx, stmt, info, sig, state)
             continue
         end
 
@@ -2133,7 +2133,9 @@ end
 # by an invoke of `Core._callable_result`; for an operation's, `typeassert`'s, as the operation's own
 # call asserts (traits §7.9)
 function trusted_result_check(@nospecialize(val), @nospecialize(T), trusted::UInt32, world::UInt)
-    if trusted & IR_FLAG_TRUSTED_CALLABLE != 0
+    # (called for its effect: what the function returned is dropped, as a declared result `Nothing`'s, §6.8)
+    trusted == IR_FLAG_TRUSTED_FOR_EFFECT && T === Nothing && return nothing
+    if trusted & IR_FLAGS_TRUSTED_CALLABLE != 0
         mi = callable_result_instance(world)
         mi === nothing || return Expr(:invoke, mi, GlobalRef(Core, :_callable_result), val, T)
         return Expr(:call, GlobalRef(Core, :_callable_result), val, T)
@@ -2189,9 +2191,13 @@ function handle_declared_result!(ir::IRCode, idx::Int, stmt::Expr, info::Declare
 end
 
 
+# How the result of a call of a value known only as `Callable` is checked: dropped where the call is for its effect
+callable_kind(sig::Signature) =
+    called_for_effect(widenconst(sig.ft), sig.argtypes) ? IR_FLAG_TRUSTED_FOR_EFFECT : IR_FLAG_TRUSTED_CALLABLE
+
 # A call of a value known as `Callable{A, S}` (compiler §7.4): its arguments checked against `A`
 # (`MethodError`), then the dynamic call, its result asserted to `S`.
-function handle_callable_call!(ir::IRCode, idx::Int, stmt::Expr, info::CallableCallInfo, state::InliningState)
+function handle_callable_call!(ir::IRCode, idx::Int, stmt::Expr, info::CallableCallInfo, sig::Signature, state::InliningState)
     inst = ir[SSAValue(idx)]
     if info.A !== nothing
         check = Expr(:call, GlobalRef(Core, :_callable_argcheck), stmt.args[1], info.A, stmt.args[2:end]...)
@@ -2200,7 +2206,7 @@ function handle_callable_call!(ir::IRCode, idx::Int, stmt::Expr, info::CallableC
     # its result checked as a box's call checks it (traits §9): one check, one message
     call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, Any, NoCallInfo(), inst[:line], nothing))
     info.open && add_flag!(ir[call], IR_FLAG_OPEN_SET)
-    inst[:stmt] = trusted_result_check(call, info.rt, IR_FLAG_TRUSTED_CALLABLE, state.world)
+    inst[:stmt] = trusted_result_check(call, info.rt, callable_kind(sig), state.world)
     inst[:info] = NoCallInfo()
     inst[:flag] = IR_FLAG_NULL
     return nothing

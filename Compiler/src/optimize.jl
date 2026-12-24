@@ -60,7 +60,10 @@ const IR_FLAG_TYPES_PROVEN = one(UInt32) << 20
 # effect, compiler §7.4). The inliner checks its result where it is left to dispatch
 const IR_FLAG_TRUSTED_CALLABLE  = one(UInt32) << 21
 const IR_FLAG_TRUSTED_OPERATION = one(UInt32) << 22
-const IR_FLAGS_TRUSTED = IR_FLAG_TRUSTED_CALLABLE | IR_FLAG_TRUSTED_OPERATION
+# (a function called for its effect, at `Callable{A, Nothing}`: its result is dropped where it is left to dispatch)
+const IR_FLAG_TRUSTED_FOR_EFFECT = one(UInt32) << 25
+const IR_FLAGS_TRUSTED_CALLABLE = IR_FLAG_TRUSTED_CALLABLE | IR_FLAG_TRUSTED_FOR_EFFECT
+const IR_FLAGS_TRUSTED = IR_FLAGS_TRUSTED_CALLABLE | IR_FLAG_TRUSTED_OPERATION
 # This statement is an operation's dynamic call at a set with no member yet, in a package's check (compiler §2.7):
 # a program's build branches over the members it has there, so the check's verifier takes it as resolved
 const IR_FLAG_OPEN_SET = one(UInt32) << 23
@@ -112,6 +115,7 @@ function flags_for_effects(effects::Effects)
         flags |= IR_FLAG_NORTCALL
     end
     iszero(effects.trusted & TRUSTED_CALLABLE) || (flags |= IR_FLAG_TRUSTED_CALLABLE)
+    iszero(effects.trusted & TRUSTED_FOR_EFFECT) || (flags |= IR_FLAG_TRUSTED_FOR_EFFECT)
     iszero(effects.trusted & TRUSTED_OPERATION) || (flags |= IR_FLAG_TRUSTED_OPERATION)
     return flags
 end

@@ -5191,7 +5191,7 @@ function abstract_call_unknown_impl(interp::AbstractInterpreter, @nospecialize(f
                 return Future(CallMeta(Union{}, MethodError, trusted_effects(interp, TRUSTED_CALLABLE, EFFECTS_THROWS),
                                        CallableCallInfo(Union{}, A)))
             elseif !(args <: A)
-                return Future(CallMeta(S, Any, callable_effects(interp, S), CallableCallInfo(S, A)))
+                return Future(CallMeta(S, Any, callable_effects(interp, S, wft, arginfo.argtypes), CallableCallInfo(S, A)))
             end
         end
         # a closed build (compiler §7.4, §7.6): the call branches over the signature's members, as an
@@ -5201,7 +5201,7 @@ function abstract_call_unknown_impl(interp::AbstractInterpreter, @nospecialize(f
             csplit === nothing || return csplit
         end
         # (the arguments are of `A`: no check of them, the result's check alone)
-        return Future(CallMeta(S, Any, callable_effects(interp, S), CallableCallInfo(S, nothing)))
+        return Future(CallMeta(S, Any, callable_effects(interp, S, wft, arginfo.argtypes), CallableCallInfo(S, nothing)))
     end
     # a call of a function known only as `Callable`, with no signature (an element of a `Vector{Callable}`):
     # in a closed build it branches over `Callable`'s members by use, its result the join of the branches'
@@ -5241,7 +5241,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
     # a package's check (§2.7): the call at its declared signature's result, `S`, unsplit, as an operation's call: the
     # members are the program's (traits §14); with no signature, the call as it is
     closed_package(interp) && return S === nothing ? nothing :
-        Future(CallMeta(S, Any, callable_effects(interp, S), CallableCallInfo(S, nothing, true)))
+        Future(CallMeta(S, Any, callable_effects(interp, S, ft, arginfo.argtypes), CallableCallInfo(S, nothing, true)))
     cands = closed_candidates(ft)
     cands === nothing && return nothing
     closed_tables().candidate_counts[ft] = length(cands)
@@ -5258,7 +5258,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         # a package's check (§2.7): the call at its declared signature's result, `S`, as an operation's call
         # (traits §14); with no signature, the call as it is
         closed_package(interp) && return S === nothing ? nothing :
-            Future(CallMeta(S, Any, callable_effects(interp, S), CallableCallInfo(S, nothing, true)))
+            Future(CallMeta(S, Any, callable_effects(interp, S, ft, arginfo.argtypes), CallableCallInfo(S, nothing, true)))
         closed_tables().no_member || (closed_tables().no_member_met = true; return nothing)
         return Future(closed_no_member(S === nothing ? Any : S))
     end
@@ -5273,7 +5273,8 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         S = Sbox[]
         # (no signature: the join of the branches, nothing to assert)
         S === nothing && return CallMeta(call.rt, Any, Effects(), SplitCallInfo(call.info, Any, true))
-        closed_note_result!(call.rt, S, interp, sv, call.info)
+        # (called for its effect: no branch's result goes on)
+        S === Nothing || closed_note_result!(call.rt, S, interp, sv, call.info)
         rt = widenconst(call.rt) <: S ? call.rt : S
         CallMeta(rt, Any, Effects(), SplitCallInfo(call.info, S, true))
     end
@@ -5281,8 +5282,31 @@ end
 
 # A `Callable{A, S}`'s call: its result `S` is checked in the code that calls the function known only by
 # the signature, not in the function's own code; trusted, but where `S` is `Any` (compiler §7.4)
-callable_effects(interp::AbstractInterpreter, @nospecialize(S)) =
-    S === Any ? Effects() : trusted_effects(interp, TRUSTED_CALLABLE)
+callable_effects(interp::AbstractInterpreter, @nospecialize(S), @nospecialize(ft), argtypes::Vector{Any}) =
+    S === Any ? Effects() : trusted_effects(interp, called_for_effect(ft, argtypes) ? TRUSTED_FOR_EFFECT : TRUSTED_CALLABLE)
+
+# Whether a call of a value known only by its signature is for its effect (traits §9): every signature that may take the
+# arguments states the result `Nothing`, so no caller reads one, and what the function returns is dropped. The signature
+# decides, not the call's inferred type: at `Callable{A, Union{Nothing, Int}}` a result outside it raises.
+function called_for_effect(@nospecialize(ft), argtypes::Vector{Any})
+    u = unwrap_unionall(ft)
+    u isa DataType || return false
+    if u.name === unwrap_unionall(Core.All).name && u.parameters[1] isa DataType
+        comps = (u.parameters[1]::DataType).parameters
+    else
+        comps = Core.svec(u)
+    end
+    found = false
+    for c in comps
+        cu = unwrap_unionall(c)
+        (cu isa DataType && cu.name === unwrap_unionall(Core.Callable).name && length(cu.parameters) == 2) || continue
+        A = cu.parameters[1]
+        A isa Type && !has_free_typevars(A) && !hasintersect(argtypes_to_type(argtypes[2:end]), A) && continue
+        cu.parameters[2] === Nothing || return false
+        found = true
+    end
+    return found
+end
 
 # whether `T` types a function known only by its signature: `Callable{A, S}`, or an intersection of such
 function callable_set_type(@nospecialize(T))
