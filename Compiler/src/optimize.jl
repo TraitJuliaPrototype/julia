@@ -204,8 +204,15 @@ struct OptimizerCache{CodeCache}
         new{CodeCache}(wvc, owner, opt_cache)
     end
 end
+# Whether the code a cache is asked for at `mi` has the policy of `ci` (compiler §2.4): a cycle holds frames of both.
+reaches_code(::WorldView, ::CodeInstance, ::MethodInstance) = true
+function reaches_code(wvc::WorldView{InternalCodeCache}, ci::CodeInstance, mi::MethodInstance)
+    p = wvc.cache.policy
+    p >= POLICY_FOR_OUTPUT - 1 && (p -= POLICY_FOR_OUTPUT)
+    return p < 0 || !(mi.def isa Method) || ci_policy_facts(ci) === mi_policy_facts_at(mi, p == 1)
+end
 function get((; wvc, owner, opt_cache)::OptimizerCache, mi::MethodInstance, default)
-    if haskey(opt_cache, mi)
+    if haskey(opt_cache, mi) && reaches_code(wvc, opt_cache[mi], mi)
         codeinst = opt_cache[mi]
         @assert codeinst.min_world ≤ wvc.worlds.min_world &&
                 wvc.worlds.max_world ≤ codeinst.max_world &&

@@ -604,8 +604,8 @@ struct NativeInterpreter <: AbstractInterpreter
 
     # whether calls are inferred only at facts (compiler §1.1)
     facts::Bool
-    # how many inferences of the other policy this one is nested in (compiler §2.4)
-    crossings::Int
+    # the constants' results of the frames this inference has under the other policy (compiler §2.4; `policy_interp`)
+    other_cache::Vector{InferenceResult}
     # how it runs: a session's, `return_type`'s, a package's check, a program's (`CompileMode`)
     mode::CompileMode
 end
@@ -625,7 +625,7 @@ end
 function NativeInterpreter(world::UInt = get_world_counter();
                            inf_params::InferenceParams = InferenceParams(),
                            opt_params::OptimizationParams = OptimizationParams(),
-                           facts::Bool = false, crossings::Int = 0, plainrt::Bool = false,
+                           facts::Bool = false, plainrt::Bool = false,
                            @nospecialize(closed = nothing), mode::Union{Nothing,CompileMode} = nothing)
     curr_max_world = get_world_counter()
     # Sometimes the caller is lazy and passes typemax(UInt).
@@ -642,7 +642,7 @@ function NativeInterpreter(world::UInt = get_world_counter();
     inf_cache = Vector{InferenceResult}() # Initially empty cache
     codegen = IdDict{CodeInstance,CodeInfo}()
     return NativeInterpreter(world, mode_method_table(world, mode), inf_cache, codegen, inf_params, opt_params,
-                             facts && mode.policy === :method, crossings, mode)
+                             facts && mode.policy === :method, Vector{InferenceResult}(), mode)
 end
 mode_method_table(world::UInt, mode::CompileMode) =
     (ov = mode.overlay; ov === nothing ? CachedMethodTable(InternalMethodTable(world)) :
