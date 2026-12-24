@@ -527,9 +527,9 @@ mutable struct ClosedCheck
     # what the caller reads of the next call's check while its tables hold (a report's causes): `reader(errors, parents,
     # interp)`, or `nothing`; its result is the call's fifth
     reader::Any
-    # a program's check: the owner of its code that holds for every program checked against the same Base (a `Symbol` that
-    # names the build's replacements by their content), or `nothing`: every code is the check's own (§7.6)
-    kept::Any
+    # a program's check: the owner of its code that holds for every program checked against the same Base, which is the
+    # table of the build's replacements itself, or `nothing`: every code is the check's own (§7.6)
+    kept::Union{Nothing,MethodTable}
     # the instances whose inference used what holds for this program alone, and the results of such frames that are not
     # cached (`note_reads_program!`): their code, and what rests on it, is not kept (`closed_keep!`)
     reads::IdSet{Any}
@@ -550,15 +550,16 @@ end
 
 A check's state, made in its mode: a package's (`package`; compiler §2.7) with its boundary pass `hook`, the members
 `assumed` at places, the checked module `root`, the stop at a declaration (`modular`), the typed code as written kept
-(`unopt`); or a program's. `overlay` holds the methods the build replaces in Base, or `nothing`; `kept` names it by its
-content, where a program's check leaves its code that holds for every program to the checks after it.
+(`unopt`); or a program's. `overlay` holds the methods the build replaces in Base, or `nothing`; `kept`: a program's
+check leaves its code that holds for every program to the checks after it, owned by `overlay`.
 """
 function ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
                      unopt::Bool = false, modular::Bool = package, @nospecialize(root = nothing),
-                     kept::Union{Nothing,Symbol} = nothing)
+                     kept::Bool = false)
     c = ClosedCheck(unopt)
     # (a check with a hook, assumed members or the code as written kept answers for one package)
-    c.kept = package || hook !== nothing || !isempty(assumed) || root !== nothing || modular || unopt ? nothing : kept
+    kept &= !(package || hook !== nothing || !isempty(assumed) || root !== nothing || modular || unopt)
+    c.kept = kept && overlay isa MethodTable ? overlay : nothing
     c.mode = package ? package_mode(c; overlay, hook, assumed, root, modular, unopt) :
                        CompileMode(program_mode(c; overlay); hook, assumed, root, modular, unopt)
     return c

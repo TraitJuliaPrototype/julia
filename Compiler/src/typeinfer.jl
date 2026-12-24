@@ -2806,9 +2806,22 @@ function closed_keep!(owner::ClosedCheck)
         holds[x] = false
         haskey(named, x) && append!(gone, named[x])
     end
+    image = generating_output()
     for (x, h) in holds
         h || continue
-        x isa CodeInstance ? ccall(:jl_ci_set_owner, Cvoid, (Any, Any), x, kept) : ((x::CallRecord).owner = kept)
+        if x isa CallRecord
+            x.owner = kept
+            continue
+        end
+        x = x::CodeInstance
+        ccall(:jl_ci_set_owner, Cvoid, (Any, Any), x, kept)
+        if image
+            # it goes to the image being written, as code of any owner does, and compressed
+            src = @atomic :monotonic x.inferred
+            def = get_ci_mi(x).def
+            src isa CodeInfo && def isa Method && (@atomic :release x.inferred = ccall(:jl_compress_ir, String, (Any, Any), def, src))
+            ccall(:jl_push_newly_inferred, Cvoid, (Any,), x)
+        end
     end
     filter!(@nospecialize(ci) -> (ci::CodeInstance).owner === owner, owner.codes)
     return nothing

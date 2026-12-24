@@ -117,6 +117,15 @@ struct MethodMatchInfo <: CallInfo
     end
 end
 add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo) = _add_edges_impl(edges, info)
+# the call `atype` is looked up again where a method is added that meets it, and was not there
+function add_missing_edge!(edges::Vector{Any}, @nospecialize(atype))
+    for i in 2:length(edges)
+        edges[i] === Core.methodtable && edges[i-1] == atype && return nothing
+    end
+    push!(edges, atype)
+    push!(edges, Core.methodtable)
+    return nothing
+end
 function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Bool=false)
     # the final cells the lookup relied on (compiler §4.8, §5.4)
     cells = info.results.cells
@@ -125,18 +134,10 @@ function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Boo
             add_absence_edge!(edges, c)
         end
     end
-    if !fully_covering(info)
-        exists = false
-        for i in 2:length(edges)
-            if edges[i] === Core.methodtable && edges[i-1] == info.atype
-                exists = true
-                break
-            end
-        end
-        if !exists
-            push!(edges, info.atype)
-            push!(edges, Core.methodtable)
-        end
+    # (a call that one of the build's replacements takes, compiler §7.6, rests also on what the session's own table holds: a
+    # method more specific than the replacement would take it, and is added to that table)
+    if !fully_covering(info) || any(m::MethodMatch -> isdefined(m.method, :external_mt), info.results.matches)
+        add_missing_edge!(edges, info.atype)
     end
     nmatches = length(info.results)
     if nmatches == length(info.edges) == 1 && fully_covering(info)
@@ -408,6 +409,7 @@ function _add_edges_impl(edges::Vector{Any}, info::InvokeCallInfo, mi_edge::Bool
     if edge === nothing
         edge = mi_edge ? specialize_method(info.match) : info.match.method
     end
+    isdefined(info.match.method, :external_mt) && add_missing_edge!(edges, info.atype)
     add_invoke_edge!(edges, info.atype, edge)
     nothing
 end
