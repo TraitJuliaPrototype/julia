@@ -219,10 +219,11 @@ _declare_base(unsafe_write, (IO, Ptr{UInt8}, UInt),    Union{Int, UInt},  (), @_
 _declare_base(unsafe_read,  (IO, Ptr{UInt8}, UInt),    Nothing,           (), @__LINE__)
 # A stream's properties (`get(io, :compact, false)`): `IO`'s contract states `Any`, for a property holds any value. A reader with a default of
 # a plain value type gets a value of the default's type: what an `IOContext` sets for a key is of the type its readers give, and a type
-# where they give one (`:typeinfo`). A default `nothing` states no type.
+# where they give one (`:typeinfo`). A default `nothing` states no type, nor does a tuple: a method of a stream is held to this at each kind
+# of default, and a tuple of any items is no kind of its own.
 _declare_base(haskey,       (IO, Any),                 Bool,              (), @__LINE__)
 _declare_base(get,          (IO, Any, Type),           Type,              (), @__LINE__)
-let T = TypeVar(:T, Union{Number, AbstractString, AbstractChar, Symbol, Module, Tuple, NamedTuple})
+let T = TypeVar(:T, Union{Number, AbstractString, AbstractChar, Symbol, Module})
     _declare_base(get,      (IO, Any, T),              T,                 (T,), @__LINE__)
 end
 
