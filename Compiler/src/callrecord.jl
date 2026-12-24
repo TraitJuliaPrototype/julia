@@ -83,7 +83,7 @@ image keeps none of it.
 """
 mutable struct CallRecord
     const mi::MethodInstance
-    const owner::Any
+    owner::Any          # (changed with its code's, `closed_keep!`)
     const facts::Bool
     const constframe::Bool
     const rows::Vector{CallRow}
@@ -402,7 +402,7 @@ function record_code_of(mi::MethodInstance, @nospecialize(owner), facts::Bool)
     output = closed_build()
     ci = mi.cache
     while true
-        if ci.owner === owner && ci.max_world == typemax(UInt) &&
+        if reads_owner(ci.owner, owner) && ci.max_world == typemax(UInt) &&
            (owner !== nothing || (ci_policy_facts(ci) == want && ci_for_output(ci) === output))
             return ci
         end
@@ -1205,7 +1205,8 @@ function record_decide_check!(@nospecialize(owner), codeinfos::Vector{Any})
     for xs in (owner isa ClosedCheck ? owner.codes : Any[], codeinfos), x in xs
         (x isa CodeInstance && x.max_world == typemax(UInt)) || continue
         r = call_record(x)
-        r === nothing || push!(work, r)
+        # (code kept: its record is decided, and reaches only such records)
+        r === nothing || r.owner !== owner || push!(work, r)
     end
     seen = IdSet{Any}()
     recs = Any[]
@@ -1217,12 +1218,12 @@ function record_decide_check!(@nospecialize(owner), codeinfos::Vector{Any})
         for row in r.rows
             if row.frames !== nothing
                 for fr in row.frames::Vector{Any}
-                    fr in seen || push!(work, fr)
+                    (fr in seen || (fr::CallRecord).owner !== owner) || push!(work, fr)
                 end
             end
             for t in row.targets
                 tr = target_record(t, r.owner, r.facts)
-                (tr === nothing || tr in seen) || push!(work, tr)
+                (tr === nothing || tr.owner !== owner || tr in seen) || push!(work, tr)
             end
         end
     end

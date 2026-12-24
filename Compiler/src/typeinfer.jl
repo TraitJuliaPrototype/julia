@@ -1512,7 +1512,7 @@ function ci_has_source(interp::AbstractInterpreter, code::CodeInstance)
     if isa(inf, String)
         inf = _uncompressed_ir(code, inf)
     end
-    if code.owner === nothing || (interp isa NativeInterpreter && code.owner === cache_owner(interp))
+    if code.owner === nothing || (interp isa NativeInterpreter && reads_owner(code.owner, cache_owner(interp)))
         # (also the code of a closed build's check, §2.7: the native interpreter's, under its own owner)
         if isa(inf, CodeInfo)
             codegen[code] = inf
@@ -2262,12 +2262,12 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
     while changed
         changed = false
         for callee in codeinfos
-            (callee isa CodeInstance && !(callee in stale) && isdefined(callee, :edges)) || continue
+            (callee isa CodeInstance && callee.owner === owner && !(callee in stale) && isdefined(callee, :edges)) || continue
             for e in callee.edges
                 (e isa CodeInstance ? get_ci_mi(e) : e) in stale_mis || continue
                 push!(stale, callee)
                 push!(stale_mis, get_ci_mi(callee))
-                callee.owner === owner && closed_end_code!(callee, world)
+                closed_end_code!(callee, world)
                 changed = true
                 break
             end
@@ -2721,6 +2721,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
                 Core.println(Core.stderr, "the record's shadow log (reader 4) failed: ", err)
             end
         end
+        closed_keep!(owner)
         # what the caller reads of the check while its tables hold (a report's causes): with the check's own interpreter,
         # which types a frame as the check did
         found = owner.reader === nothing ? nothing :
@@ -2744,6 +2745,74 @@ end
 # A check's code instance taken out of its instance's cache (the check leaves nothing in the world, traits §14.1), under
 # the method's lock (`jl_mi_cache_remove`)
 closed_unlink_code!(ci::CodeInstance) = ccall(:jl_mi_cache_remove, Cvoid, (Any, Any), get_ci_mi(ci), ci)
+
+"""
+    closed_keep!(owner::ClosedCheck)
+
+What a program's check leaves to the checks after it (compiler §7.6): the code that holds for every program checked against
+the same Base, under the owner of the code kept. Code is the check's own where its inference used what holds for this
+program alone (`owner.reads`), or where it names such code: an edge, or a target or a constant's frame of its record; and
+where its record has a call that is still undecided, which another program's code may decide. Everything else it rests on
+is in its edges, which end it as they end any code. Asked at the check's end, when its records are decided: a check that
+raises leaves nothing.
+"""
+function closed_keep!(owner::ClosedCheck)
+    kept = owner.kept
+    kept === nothing && return nothing
+    holds = IdDict{Any,Bool}()              # each code instance and record of the check's: whether it holds for every program
+    named = IdDict{Any,Vector{Any}}()       # one of them, with those that name it
+    gone = Any[]
+    work = Any[]
+    for ci in owner.codes
+        (ci::CodeInstance).max_world == typemax(UInt) && push!(work, ci)
+    end
+    names!(@nospecialize(x), @nospecialize(y)) = (push!(get!(() -> Any[], named, y), x); haskey(holds, y) || push!(work, y); nothing)
+    while !isempty(work)
+        x = pop!(work)
+        haskey(holds, x) && continue
+        holds[x] = true
+        if x isa CodeInstance
+            (get_ci_mi(x) in owner.reads || x.max_world != typemax(UInt)) && (push!(gone, x); continue)
+            for e in x.edges
+                e isa CodeInstance && e.owner === owner && names!(x, e)
+            end
+            rec = call_record(x)
+            rec !== nothing && rec.owner === owner && names!(x, rec)
+        else
+            x = x::CallRecord
+            for row in x.rows
+                row.flags & CRF_UNDECIDED != 0 && row.flags & CRF_CYCLE == 0 && (push!(gone, x); break)
+                if row.frames !== nothing
+                    for fr in row.frames::Vector{Any}
+                        (fr::CallRecord).owner === owner && names!(x, fr)
+                    end
+                end
+                for t in row.targets
+                    t isa FrameBits && continue
+                    if !(t isa CallRecord)
+                        t isa CodeInstance && t.owner === owner && names!(x, t)
+                        t = target_instance(t)
+                        t === nothing && continue
+                        t = record_code_of(t, owner, x.facts)
+                    end
+                    t !== nothing && t.owner === owner && names!(x, t)
+                end
+            end
+        end
+    end
+    while !isempty(gone)
+        x = pop!(gone)
+        holds[x] || continue
+        holds[x] = false
+        haskey(named, x) && append!(gone, named[x])
+    end
+    for (x, h) in holds
+        h || continue
+        x isa CodeInstance ? ccall(:jl_ci_set_owner, Cvoid, (Any, Any), x, kept) : ((x::CallRecord).owner = kept)
+    end
+    filter!(@nospecialize(ci) -> (ci::CodeInstance).owner === owner, owner.codes)
+    return nothing
+end
 
 """
     closed_drop!(owner::ClosedCheck, world)

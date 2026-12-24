@@ -830,6 +830,7 @@ JL_DLLEXPORT int jl_compile_by_facts_all(void) JL_NOTSAFEPOINT;
 // whether the code of `mi` reached with `reach` is compiled by facts
 JL_DLLEXPORT int jl_mi_policy_at(jl_method_instance_t *mi, int reach) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_ci_set_policy(jl_code_instance_t *ci, int facts) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_ci_set_owner(jl_code_instance_t *ci, jl_value_t *owner) JL_NOTSAFEPOINT;
 // the policy a CodeInstance was compiled in, as a mask, and what the compiler adds to a policy to ask for the
 // code of a closed build's output (compiler §7.6): -1, 0, 1 become 3, 4, 5
 #define JL_CODE_FACTS  1

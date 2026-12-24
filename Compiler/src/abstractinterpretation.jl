@@ -70,7 +70,8 @@ function record_match_memberships!(interp::AbstractInterpreter, sv::AbsIntState,
         sig = m.method.sig
         ccall(:jl_has_open_set, Cint, (Any,), sig) == 0 && continue
         # (a positive membership is recorded in an inference frame: its world is the frame's, C-51)
-        sv isa InferenceState && record_memberships!(sv, m.spec_types, sig)
+        recorded = sv isa InferenceState && record_memberships!(sv, m.spec_types, sig)
+        recorded || !closed_program(interp) || subtype_declared(m.spec_types, sig) || note_reads_program!(sv, :final_match)
     end
     return nothing
 end
@@ -86,9 +87,14 @@ function member_check_answer(sv::AbsIntState, applicable::Vector{MethodMatchTarg
         a = ccall(:jl_member_note_use, Cint, (Any, Any, Any, Any), m.spec_types, m.method, user, member_more_complex)
         failed |= a == 1
         left |= a == 2
+        # (the call rests on a member's check: one noted for the queue, one that failed, or one that passed)
+        a == 0 || note_member_answer!(sv, a)
     end
     return failed ? 1 : left ? 2 : 0
 end
+# Code that rests on a member's check is a program's check's own: the note that asks for the check, and the answer, are not
+# in its edges (compiler §7.6)
+note_member_answer!(sv::AbsIntState, a::Cint) = note_reads_program!(sv, a == 4 ? :member : :member_open)
 # The compile queue's measure (compiler §10.4): whether the member `t`, noted inside the check of the member `noter`, is
 # more complex than `c`, the member it is compared with on the queue's chain. Inference's measure of a recursion
 # (`type_more_complex`, as `abstract_call_method` compares a call's signature with the frame's), at a member's type:
@@ -1803,6 +1809,7 @@ end
 # Where the frame's result is not cached (a constant's inference, an IR's), also the nearest caller whose result is:
 # its code holds the result, and a check that keeps its code infers it again only so (`closed_holding_frame`).
 function note_closed_operation!(sv::AbsIntState)
+    note_reads_program!(sv, :members)
     frame = sv
     while true
         mi = frame_instance(frame)
@@ -1813,6 +1820,35 @@ function note_closed_operation!(sv::AbsIntState)
     end
     return nothing
 end
+# A program's check leaves its code to the checks after it, of this program and of others, where the code holds for every
+# program checked against the same Base (compiler §7.6). An instance whose inference used what holds for this program alone
+# is noted here: its members, a split over them, the errors it can raise; an answer that holds because the program's
+# memberships are final, where a session, which records what an answer rests on, would not have given it. What rests on
+# such code names it in its edges (`closed_keep!`). Where the frame's result is not cached, its callers hold it, as above,
+# and those that read it from the check's inference cache (`return_localcache_result`).
+function note_reads_program!(sv::AbsIntState, why::Symbol)
+    frame = sv
+    while true
+        if frame isa InferenceState
+            interp = frame.interp
+            c = interp isa NativeInterpreter ? interp.mode.owner : nothing
+            (c isa ClosedCheck && c.kept !== nothing) || return nothing
+            cached = is_cached(frame)
+            push!(c.reads, cached ? frame.linfo : frame.result)
+            (cached && c.noted !== nothing) && push!(c.noted::Vector{Any}, Pair{Any,Any}(frame.linfo, why))
+            cached && break
+        end
+        frame = frame_parent(frame)
+        frame === nothing && break
+    end
+    return nothing
+end
+# An answer the session would not rely on, taken in a closed program, whose memberships are final: `true`, and noted
+function program_answers!(sv::Union{Nothing,AbsIntState}, closed::Bool, why::Symbol)
+    closed && sv !== nothing && note_reads_program!(sv, why)
+    return closed
+end
+
 # the frame whose cached code holds what `sv`'s inference found: `sv`, or, where its result is not cached, its nearest
 # caller whose result is
 function closed_holding_frame(sv::AbsIntState)
@@ -2031,7 +2067,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     matches = find_method_matches(interp, argtypes, atype; max_methods, max_union_splitting)
     # (in a closed build, a call at a value known only by its trait is one a later member may resolve)
     closed_process(interp) && closed_has_set_argument(argtypes) && note_closed_operation!(sv)
-    if !isa(matches, FailedMethodMatch) && !closed_program(interp) && !matches_relied(matches, atype, sv)
+    if !isa(matches, FailedMethodMatch) && !matches_relied(matches, atype, sv) && !program_answers!(sv, closed_program(interp), :final_lookup)
         matches = FailedMethodMatch("What a method leaves out of the call's type may join it, and is not recorded")
     end
     if isa(matches, FailedMethodMatch)
@@ -2218,7 +2254,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 # memberships (`typeintersect`, `==` of types, whatever asserts its consistency): it is not
                 # consistent, and is not evaluated at compile time (compiler §4.8, `concrete_eval_eligible`)
                 # (a closed build has no other world: its members are final, compiler §7.6)
-                if effects.consistent !== ALWAYS_FALSE && !closed_program(interp) && names_open_set_const(this_argtypes)
+                if effects.consistent !== ALWAYS_FALSE && names_open_set_const(this_argtypes) &&
+                   !program_answers!(sv, closed_program(interp), :final_constant)
                     effects = Effects(effects; consistent = ALWAYS_FALSE)
                 end
                 state.all_effects = merge_effects(state.all_effects, effects)
@@ -2289,8 +2326,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # a method chosen when the call runs, among matches at a set, answers by the world's memberships:
             # not consistent, so no compile-time evaluation folds the choice (compiler §4.8); in a closed build
             # the memberships are final (§7.6) and the choice is consistent
-            if state.all_effects.consistent !== ALWAYS_FALSE && !closed_program(interp) &&
-               choice_rests_on_memberships(applicable, fully_covering(state.matches))
+            if state.all_effects.consistent !== ALWAYS_FALSE &&
+               choice_rests_on_memberships(applicable, fully_covering(state.matches)) &&
+               !program_answers!(sv, closed_program(interp), :final_choice)
                 state.all_effects = Effects(state.all_effects; consistent = ALWAYS_FALSE)
             end
             local fargs = arginfo.fargs
@@ -3104,7 +3142,7 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
             return :none
         end
     end
-    if !closed_program(interp) && names_open_set_const(arginfo.argtypes)
+    if names_open_set_const(arginfo.argtypes) && !program_answers!(sv, closed_program(interp), :final_constant)
         # its answer may differ in another world, and compile-time evaluation records nothing for it (a closed build has
         # no other world: its members are final, compiler §7.6)
         add_remark!(interp, sv, "[constprop] Concrete eval disabled for a set given as a constant")
@@ -3154,7 +3192,7 @@ function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @n
             end
         end
     end
-    if !relied && negative_fold_blocked(argtype, sig, sv) && !closed_program(interp)
+    if !relied && negative_fold_blocked(argtype, sig, sv) && !program_answers!(sv, closed_program(interp), :final_meet)
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
     return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
@@ -3176,15 +3214,17 @@ end
 # for a membership: nothing records what it asked, so its answer is not used (compiler §4.8). What inference folded in
 # that code, and which methods it calls, has its edges there: dispatch asks at a first call only, so an evaluation that
 # asked is run once more. In a closed program the memberships are final (§7.6).
-function evaluate_total(interp::AbstractInterpreter, world::UInt, args::Vector{Any})
-    for _ = 1:2
+function evaluate_total(interp::AbstractInterpreter, world::UInt, args::Vector{Any}, sv::AbsIntState)
+    closed = closed_program(interp)
+    for n = 1:2
         asked = ccall(:jl_membership_asked, Csize_t, ())
         rt = try
             Const(Core._call_in_world_total(world, args...))
         catch
             Bottom
         end
-        (closed_program(interp) || asked == ccall(:jl_membership_asked, Csize_t, ())) && return rt
+        asked == ccall(:jl_membership_asked, Csize_t, ()) && return rt
+        n == 2 && program_answers!(sv, closed, :final_eval) && return rt
     end
     return nothing
 end
@@ -3213,7 +3253,7 @@ function collect_const_args(argtypes::Vector{Any}, start::Int)
 end
 
 function concrete_eval_call(interp::AbstractInterpreter,
-    @nospecialize(f), result::MethodCallResult, arginfo::ArgInfo, ::AbsIntState,
+    @nospecialize(f), result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState,
     invokecall::Union{InvokeCall,Nothing}=nothing)
     args = collect_const_args(arginfo, #=start=#2)
     if invokecall !== nothing
@@ -3223,7 +3263,7 @@ function concrete_eval_call(interp::AbstractInterpreter,
     end
     world = get_inference_world(interp)
     edge = result.edge::CodeInstance
-    rt = evaluate_total(interp, world, pushfirst!(args, f))
+    rt = evaluate_total(interp, world, pushfirst!(args, f), sv)
     rt === nothing && return nothing
     if rt === Bottom
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
@@ -3522,8 +3562,11 @@ function const_prop_result(inf_result::InferenceResult)
 end
 
 # return cached result of constant analysis
-return_localcache_result(::AbstractInterpreter, inf_result::InferenceResult, ::AbsIntState) =
-    const_prop_result(inf_result)
+function return_localcache_result(interp::AbstractInterpreter, inf_result::InferenceResult, sv::AbsIntState)
+    c = interp isa NativeInterpreter ? interp.mode.owner : nothing
+    c isa ClosedCheck && inf_result in c.reads && note_reads_program!(sv, :local)
+    return const_prop_result(inf_result)
+end
 
 function compute_forwarded_argtypes(interp::AbstractInterpreter, arginfo::ArgInfo, sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
@@ -4601,7 +4644,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             nargtype = typeintersect(lookupsig, argtype)
             nargtype === Bottom && return invoke_disjoint(interp, argtype, lookupsig, sv)
-            closed_program(interp) || meet_relied(argtype, lookupsig, sv) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+            meet_relied(argtype, lookupsig, sv) || program_answers!(sv, closed_program(interp), :final_meet) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
             nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
             # Fall through to generic invoke handling
         end
@@ -4618,7 +4661,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         nargtype = typeintersect(types, argtype)
         nargtype === Bottom && return invoke_disjoint(interp, argtype, types, sv)
         # (the method is found by the signature asked, so no edge of the call's rests on what the arguments leave out of it)
-        closed_program(interp) || meet_relied(argtype, types, sv) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+        meet_relied(argtype, types, sv) || program_answers!(sv, closed_program(interp), :final_meet) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
         nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
         isdispatchelem(ft) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
         ft = ft::DataType
@@ -4637,6 +4680,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     # the call to run time, where `invoke` asks the hook, which raises
     answer = interp isa NativeInterpreter ?
         ccall(:jl_member_note_use, Cint, (Any, Any, Any, Any), ti, method, member_use_user(sv), member_more_complex) : Cint(0)
+    answer == 0 || note_member_answer!(sv, answer)
     if answer == 1
         add_remark!(interp, sv, "Invoke at a member whose check failed: left to run time")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
