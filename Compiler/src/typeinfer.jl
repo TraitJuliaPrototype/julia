@@ -2276,6 +2276,13 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
     return nothing
 end
 
+# a value raised: where the code knows it is an `Exception` it is a member of that set, wherever it comes from (a place of
+# type `Any` it was narrowed from keeps other values too); else it is the raised place's
+function closed_note_raised!(@nospecialize(x), raised::ClosedSite, src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
+                             @nospecialize(mi))
+    P = widenconst(argextype(x, src, sptypes, argts)) <: Exception ? Exception : raised
+    return closed_note_value!(x, P, src, sptypes, argts, mi)
+end
 function closed_raising_foreigncall(@nospecialize(name))
     isexpr(name, :tuple) && (name = name.args[1])
     name isa QuoteNode && (name = name.value)
@@ -2372,13 +2379,13 @@ function closed_note_used!(codeinfos::Vector{Any})
             elseif isexpr(stmt, :foreigncall)
                 # a value raised by the runtime's own functions (`rethrow(e)`)
                 raised !== nothing && length(stmt.args) >= 6 && closed_raising_foreigncall(stmt.args[1]) &&
-                    closed_note_value!(stmt.args[6], raised, src, sptypes, argts, curmi)
+                    closed_note_raised!(stmt.args[6], raised, src, sptypes, argts, curmi)
             elseif isexpr(stmt, :call)
                 ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
                 ft <: Core.Builtin || continue
                 f = singleton_type(ft)
                 if f === Core.throw && length(stmt.args) >= 2
-                    raised === nothing || closed_note_value!(stmt.args[2], raised, src, sptypes, argts, curmi)
+                    raised === nothing || closed_note_raised!(stmt.args[2], raised, src, sptypes, argts, curmi)
                 elseif f === typeassert && length(stmt.args) >= 3
                     T = widenconst(tys[i])
                     closed_site_typed(T) || closed_note_value!(stmt.args[2], T, src, sptypes, argts, curmi)
