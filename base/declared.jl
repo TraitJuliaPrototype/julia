@@ -227,9 +227,13 @@ let T = TypeVar(:T, Union{Number, AbstractString, AbstractChar, Symbol, Module, 
 end
 
 # Text: `string(x)` of any value is a string, its own type where it is one (`string(s::SubString)` is `s`), and `String(s)` of a string a
-# `String`.
+# `String`. A string's length, in characters or code units, is an `Int`.
 _declare_base(string,       (Any,),                    AbstractString,    (), @__LINE__)
 _declare_base(String,       (AbstractString,),         String,            (), @__LINE__)
+_declare_base(length,       (AbstractString,),         Int,               (), @__LINE__)
+_declare_base(ncodeunits,   (AbstractString,),         Int,               (), @__LINE__)
+# `isempty` of a container or a string is a test.
+_declare_base(isempty,      (Union{AbstractArray, AbstractDict, AbstractSet, AbstractString},), Bool, (), @__LINE__)
 
 # A copy of an array holds its items: an `Array`'s is an `Array`, another's an array of the same item type and dimensions.
 let T = TypeVar(:T), N = TypeVar(:N)
