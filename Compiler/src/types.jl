@@ -524,9 +524,14 @@ mutable struct ClosedCheck
     tables::ClosedTables
     # the mode the check was made in; its `program` is set at each call, from the call's entries
     mode::CompileMode
+    # what the caller reads of the next call's check while its tables hold (a report's causes): `reader(errors, parents,
+    # interp)`, or `nothing`; its result is the call's fifth
+    reader::Any
     function ClosedCheck(unopt::Bool)
-        return new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
-                   unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
+        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
+                unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
+        c.reader = nothing
+        return c
     end
 end
 """

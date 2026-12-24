@@ -2616,7 +2616,7 @@ function closed_holds_code(mi::MethodInstance, owner::ClosedCheck)
 end
 
 function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
-                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false, beside::Vector{Any} = Any[], reader = nothing)
+                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
     # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
     # any code is, by the definitions after it, and the code that read the program's members is inferred again.
     # A package's check (`package`, compiler §2.7) or a program's: a kept check is of the mode it was made in
@@ -2723,12 +2723,13 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         end
         # what the caller reads of the check while its tables hold (a report's causes): with the check's own interpreter,
         # which types a frame as the check did
-        found = reader === nothing ? nothing :
-            Core._call_in_world(world, reader, errors, parents, NativeInterpreter(world; inf_params, closed = owner))
+        found = owner.reader === nothing ? nothing :
+            Core._call_in_world(world, owner.reader, errors, parents, NativeInterpreter(world; inf_params, closed = owner))
         return errors, parents, members, rounds + 1, found
     finally
         # (first what the check changed for the task, then the rest, on the check's own tables)
         closed_active!(active)
+        owner.reader = nothing
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
         # the check's code ends with the check, unless it is kept, and leaves the instances' caches: an image written
         # after it holds none of it (traits §14.1)
