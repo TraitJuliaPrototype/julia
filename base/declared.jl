@@ -313,7 +313,7 @@ Bounded
 
 An integer type's values (traits §10.1): `Arithmetic` (`n + m`, `n - m`, `n * m` with `m` of the same type, `zero(n)`,
 `one(n)`, `oftype(n, 3)`), mixed with an `Int` on either side through Julia's promotion (`n + 1`, a value known as `IntegerLike` only),
-`==` a `Bool` (`Equatable`), the order (`isless`, which sorting calls, `<` and `<=`, also beside an `Int`), `abs`, `iszero`, and `Int(n)` (which may raise
+`==` a `Bool` (`Equatable`), the order (`isless`, which sorting calls, `<` and `<=`), `==`, `<` and `<=` also beside an `Int`, `abs`, `iszero`, and `Int(n)` (which may raise
 `InexactError`). `+` wraps at a fixed-width member's width; the laws of the integers over ℤ (`isless(n, n + one(n))`, an
 order kept by `+`) hold for the members that do not wrap, `BigInt`. Base's members: the fixed-width integers and
 `BigInt` (`Bool` is none: `true + true` is an `Int`). A set of Base's, exported by the library's BaseTraits.
@@ -324,9 +324,9 @@ IntegerLike
     FloatLike <: All{Arithmetic, Equatable, Comparable}
 
 A floating-point type's values (traits §10.6): `Arithmetic` and what it determines with a quotient, a root and an order.
-- `a / b` with `b` of the same type; `+`, `-`, `*`, `/`, `<`, `<=` with an `Int` on either side; `inv(a)`, `a ^ n`, `abs2(a)`;
+- `a / b` with `b` of the same type; `+`, `-`, `*`, `/`, `==`, `<`, `<=` with an `Int` on either side; `inv(a)`, `a ^ n`, `abs2(a)`;
 - `isnan(a)`, `isfinite(a)`, `isinf(a)`, `iszero(a)`, `sign(a)`, `abs(a)`, `sqrt(a)`, `hypot(a, b)`, `float(a)`, which is `a`;
-- IEEE `a < b` and `a <= b` (a `NaN` compares false), `max` and `min`, also with an `Int`, and `clamp`;
+- IEEE `a < b` and `a <= b` (a `NaN` compares false), `max` and `min`, also with an `Int` on either side, and `clamp`;
 - `eps(a)`, the gap to the next value, `typemax(a)`, the infinity; `eps(T)` and `typemax(T)` at the type;
 - `oftype(a, x::Float64)`, a literal or a `Float64` as a value of the type (a `Float32` member computes in `Float32`;
   `x * a` at a `Float64` `x` is no operation: a `Float32`'s product with it is a `Float64`).
@@ -462,13 +462,15 @@ Core.@latestworld
 # whether its arguments may be members, and each trait a package declares under the set would end that answer. A member
 # that lacks an operation gets it at its own type, from the library's `@implement`.
 # No kept form of either set has a method for a new operation here: the library defines them (`BaseTraits`), so that a program that
-# loads none dispatches and infers over Base's own methods alone (`hasmethod(+, Tuple{Int, Any})` is a constant).
+# loads none dispatches and infers over Base's own methods alone (`hasmethod(+, Tuple{Int, Any})` is a constant). `==` needs
+# none: `Equatable`'s kept forms open at an `Int` on the other side, an `Equatable` too.
+# (`==` beside an `Int` is stated, so that a member has it: Base's own at two types that no method compares is `===`, `false`.)
 _with_int(X::Symbol, fs, result::Symbol, forward::Bool = false) =
     ((op for f in fs for op in ((nameof(f), f, ((:a, X), (:n, :Int)), result, forward),
                                 (nameof(f), f, ((:n, :Int), (:a, X)), result, false)))...,)
 _base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable),
              (_with_int(:IntegerLike, (+, -, *), :IntegerLike, true)...,
-              _with_int(:IntegerLike, (<, <=), :Bool)...,
+              _with_int(:IntegerLike, (<, <=, ==), :Bool)...,
               (:<, <, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:abs, abs, ((:a, :IntegerLike),), :Self, false),
@@ -483,7 +485,7 @@ _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
               (:inv, inv, ((:a, :FloatLike),), :Self, false),
               (:<, <, ((:a, :FloatLike), (:b, :Self)), :Bool, true),
               (:<=, <=, ((:a, :FloatLike), (:b, :Self)), :Bool, true),
-              _with_int(:FloatLike, (<, <=), :Bool)...,
+              _with_int(:FloatLike, (<, <=, ==), :Bool)...,
               (:iszero, iszero, ((:a, :FloatLike),), :Bool, false),
               (:isnan, isnan, ((:a, :FloatLike),), :Bool, true),
               (:isfinite, isfinite, ((:a, :FloatLike),), :Bool, false),
@@ -500,8 +502,7 @@ _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
               (:oftype, oftype, ((:a, :FloatLike), (:x, :Float64)), :Self, true),
               (:max, max, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               (:min, min, ((:a, :FloatLike), (:b, :Self)), :Self, true),
-              (:max, max, ((:a, :FloatLike), (:n, :Int)), :Self, false),
-              (:min, min, ((:a, :FloatLike), (:n, :Int)), :Self, false),
+              _with_int(:FloatLike, (max, min), :Self)...,
               (:clamp, clamp, ((:a, :FloatLike), (:lo, :Self), (:hi, :Self)), :Self, true,
                which(clamp, Tuple{Any, Any, Any})),
               (:abs2, abs2, ((:a, :FloatLike),), :Self, false),
