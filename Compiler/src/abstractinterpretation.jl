@@ -5743,6 +5743,15 @@ end
 CallMeta(rte::RTEffects, info::CallInfo) =
     CallMeta(rte.rt, rte.exct, rte.effects, info, rte.refinements)
 
+# A check's code rests also on what a call was at the types an earlier pass over the code had (compiler §7.6). Its answer there may have widened a
+# variable for good, after which the call names no method: Julia's own code is right all the same where that method changes, and a check
+# would go on refusing what was repaired
+closed_check_infers(interp::AbstractInterpreter) = interp isa NativeInterpreter && interp.mode.owner isa ClosedCheck
+function same_lookup(@nospecialize(a::CallInfo), @nospecialize(b::CallInfo))
+    a isa ConstCallInfo && (a = a.call)
+    b isa ConstCallInfo && (b = b.call)
+    return a isa MethodMatchInfo && b isa MethodMatchInfo && a.atype == b.atype
+end
 function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::StatementState, sv::InferenceState)
     unused = call_result_unused(sv, sv.currpc)
     if unused
@@ -5753,6 +5762,8 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::St
     Future{Any}(call, interp, sv) do call, _, sv
         # this only is needed for the side-effect, sequenced before any task tries to consume the return value,
         # which this will do even without returning this Future
+        old = sv.stmt_info[sv.currpc]
+        old isa NoCallInfo || !closed_check_infers(interp) || same_lookup(old, call.info) || add_edges!(sv.edges, old)
         sv.stmt_info[sv.currpc] = call.info
         # (the record of each inferred call: the statement's evaluation is complete)
         record_stmt_done!(sv)
