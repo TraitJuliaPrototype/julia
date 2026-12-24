@@ -366,18 +366,19 @@ end
 # the function a splat calls: `_apply_iterate(iterate, f, args...)`
 splat_callee(argtypes::Vector{Any}) = length(argtypes) >= 3 ? singleton_type(argtypes[3]) : nothing
 
-# a row's kind (§2.1), from the call as met and its result
-function row_kind(c::PendingCall, meta::CallMeta, facts::Bool, interp::AbstractInterpreter)
+# a row's kind (§2.1), from the call as met and its result. `constant`: whether its effects are final, so that a constant
+# result says the inliner puts it in the call's place
+function row_kind(c::PendingCall, meta::CallMeta, facts::Bool, interp::AbstractInterpreter, constant::Bool = true)
     f = c.f
     if c.known
         special_builtin(f, c.argtypes, meta.rt) && return CR_BUILTIN
         if f === Core._apply_iterate && (meta.info isa ApplyCallInfo || meta.info isa UnionSplitApplyCallInfo)
             splat_settled(c.argtypes, meta.info) || return CR_DYNAMIC
-            row_constant(meta) && return CR_CONSTANT
+            constant && row_constant(meta) && return CR_CONSTANT
             return info_kind(meta.info, splat_callee(c.argtypes), meta, facts, interp)
         end
     end
-    row_constant(meta) && return CR_CONSTANT
+    constant && row_constant(meta) && return CR_CONSTANT
     return info_kind(meta.info, f, meta, facts, interp)
 end
 
@@ -492,6 +493,8 @@ end
 # a record's own part: its rows' kinds and the targets without a record (their code's bits, or not known); the records it
 # reaches are pushed to `succ`
 function sb_local!(succ::Vector{Any}, r::CallRecord)
+    # (rule 11) a fault of its recursion cycle is every member's
+    r.cycle == 0x00 || return SB_NOT
     a = SB_SETTLED
     for row in r.rows
         row.flags & CRF_NESTED == 0 || continue
@@ -1068,9 +1071,16 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
                 (flags |= split_result_flags(info, owner, facts))
             rt = RowTargets(cyc)
             if k == 1
-                # (§2.2) a splat left to dispatch, a call evaluated to a constant: the build compiles nothing through it
-                if kind !== CR_CONSTANT
-                    row_targets!(rt, info, meta, owner, facts, sb, interp)
+                row_targets!(rt, info, meta, owner, facts, sb, interp)
+                if kind === CR_CONSTANT
+                    if rt.flags & CRF_CYCLE != 0
+                        # (rule 11) a call into the frame's own cycle: its effects are the best ones so far, and the code
+                        # keeps the call where the cycle's have a fault
+                        kind = row_kind(c, meta, facts, interp, false)
+                    else
+                        # (§2.2) a call evaluated to a constant: the build compiles nothing through it
+                        rt = RowTargets(cyc)
+                    end
                 end
             else
                 flags |= CRF_NESTED
