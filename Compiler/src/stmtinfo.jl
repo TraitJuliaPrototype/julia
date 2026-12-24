@@ -165,7 +165,11 @@ function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Boo
             edge = info.edges[1]
             edge === nothing && (edge = mi_edge ? specialize_method(info.results[1]) : info.results[1].method)
             for sig in sigs
-                any(i::Int -> edges[i] === 1 && edges[i+1] == sig, 1:length(edges)-1) || push!(edges, 1, sig, edge)
+                known = false       # (no closure: it would be compiled for each type it captures)
+                for i in 1:length(edges)-1
+                    edges[i] === 1 && edges[i+1] == sig && (known = true; break)
+                end
+                known || push!(edges, 1, sig, edge)
             end
             return nothing
         end

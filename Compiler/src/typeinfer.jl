@@ -725,6 +725,7 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
     result.valid_worlds = me.world.valid_worlds
     result.result = bestguess
     ipo_effects = result.ipo_effects = me.ipo_effects = adjust_effects(me)
+    program_consistent_result!(me, ipo_effects)
     result.exc_result = me.exc_bestguess = refine_exception_type(me.exc_bestguess, ipo_effects)
     me.src.rettype = widenconst(ignorelimited(bestguess))
     me.src.ssaflags = me.ssaflags
@@ -2661,11 +2662,15 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             note_used_type!(a.first, a.second)
         end
         rounds = 0
+        # (one interpreter for every round: the lookups and the code read hold in the check's world; what it keeps beside its
+        # code instances was inferred with the members of its round)
+        interp = NativeInterpreter(world; inf_params, closed = owner)
         while true
             # (a round infers again code that read the members: what its records reach is decided again)
             empty!(owner.below)
             codeinfos = []
-            interp = NativeInterpreter(world; inf_params, closed = owner)
+            empty!(interp.inf_cache)
+            empty!(interp.other_cache)
             latest_queue = CompilationQueue(; interp)
             workqueue = CompilationQueue(; interp)
             append!(workqueue, mis)

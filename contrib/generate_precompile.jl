@@ -37,6 +37,21 @@ precompile(Tuple{typeof(Base.Terminals.height), Base.Terminals.TTYTerminal})
 precompile(Tuple{typeof(Base.write), Base.Terminals.TTYTerminal, Array{UInt8, 1}})
 precompile(Tuple{typeof(Base.isempty), Base.AnnotatedString{String}})
 
+# used by a program's check (compiler §7.6), beside what checking `__CheckedProgram` below reaches
+precompile(Base.iterate, (Vector{Base.Compiler.CallRow},))
+precompile(Base.iterate, (Vector{Base.Compiler.CallRow}, Int))
+precompile(Base.:(==), (UInt16, Int))
+precompile(Base.:(!=), (UInt16, Int))
+precompile(Base.:(!=), (UInt8, Int))
+precompile(Base.getproperty, (Base.Compiler.IRShow.LineInfoNode, Symbol))
+precompile(Tuple{Type{Pair{Base.Compiler.WorldRange, Core.Const}}, Any, Any})
+precompile(Base.Compiler.gethandler, (Base.Compiler.HandlerInfo{Base.Compiler.TryCatchFrame}, Int))
+precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:keep, :beside), Tuple{Base.Compiler.ClosedCheck, Vector{Any}}}, typeof(Base.Compiler.closed_check), Vector{Any}, UInt})
+precompile(Base.delete!, (Base.IdSet{Any}, Any))
+precompile(Tuple{Type{Pair{Any, Vector{Any}}}, Any, Any})
+precompile(Base.indexed_iterate, (Tuple{UnionAll, Core.MethodTable}, Int))
+precompile(Base.indexed_iterate, (Tuple{UnionAll, Core.MethodTable}, Int, Int))
+
 # loading.jl - without these each precompile worker would precompile these because they're hit before pkgimages are loaded
 precompile(Base.__require, (Module, Symbol))
 precompile(Base.__require, (Base.PkgId,))

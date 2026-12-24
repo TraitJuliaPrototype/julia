@@ -60,6 +60,8 @@ hides no method for some.
 struct BuildMethodTable <: MethodTableView
     world::UInt
     mt::MethodTable
+    absences::IdDict{Any,WorldRange}      # the worlds of each absence that a lookup in it relied on (`_findall`): the same few, asked again and again
+    BuildMethodTable(world::UInt, mt::MethodTable) = new(world, mt, IdDict{Any,WorldRange}())
 end
 
 struct MethodMatchKey
@@ -127,9 +129,9 @@ sig_morespecific(@nospecialize(a), @nospecialize(b)) = ccall(:jl_type_morespecif
 match_hides(a::MethodMatch, b::MethodMatch) =
     b.spec_types <: a.method.sig && sig_morespecific(a.method.sig, b.method.sig)
 function findall(@nospecialize(sig::Type), table::BuildMethodTable; limit::Int=-1)
-    base = _findall(sig, nothing, table.world, limit)
+    base = _findall(sig, nothing, table.world, limit, table.absences)
     base === nothing && return nothing
-    over = _findall(sig, table.mt, table.world, limit)
+    over = _findall(sig, table.mt, table.world, limit, table.absences)
     over === nothing && return nothing
     worlds = intersect(base.valid_worlds, over.valid_worlds)
     if isempty(over.matches)
@@ -152,7 +154,8 @@ function findall(@nospecialize(sig::Type), table::BuildMethodTable; limit::Int=-
     return MethodLookupResult(matches, worlds, base.ambig | over.ambig, merge_cells(over.cells, base.cells))
 end
 
-function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt, limit::Int)
+function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt, limit::Int,
+                  absences::Union{Nothing,IdDict{Any,WorldRange}} = nothing)
     _min_val = RefValue{UInt}(typemin(UInt))
     _max_val = RefValue{UInt}(typemax(UInt))
     _ambig = RefValue{Int32}(0)
@@ -169,15 +172,20 @@ function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, worl
     if cells !== nothing
         # the lookup relies on each dropped pair's absence: its result holds only where that does
         for c in cells::SimpleVector
-            worlds = intersect(worlds, absence_worlds(c, world))
+            held = absences === nothing ? nothing : get(absences, c, nothing)
+            if held === nothing
+                held = absence_worlds(c, world)
+                absences === nothing || (absences[c] = held)
+            end
+            worlds = intersect(worlds, held::WorldRange)
         end
     end
     return MethodLookupResult(r, worlds, _ambig[] != 0, cells)
 end
 
 function findall(@nospecialize(sig::Type), table::CachedMethodTable; limit::Int=-1)
-    if isconcretetype(sig)
-        # as for concrete types, we cache result at on the next level
+    if isconcretetype(sig) && !(table.table isa BuildMethodTable)
+        # as for concrete types, we cache result at on the next level (not where two tables are asked and merged)
         return findall(sig, table.table; limit)
     end
     key = MethodMatchKey(sig, limit)

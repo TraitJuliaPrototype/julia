@@ -537,6 +537,8 @@ mutable struct ClosedCheck
     # the instances whose inference used what holds for this program alone, and the results of such frames that are not
     # cached (`note_reads_program!`): their code, and what rests on it, is not kept (`closed_keep!`)
     reads::IdSet{Any}
+    # frames in progress with a call that is consistent only because the program's memberships are final (`program_consistent!`)
+    consistent::IdSet{Any}
     # the code instances the check left to every program, in the order they were made: its caller takes them
     made::Vector{Any}
     # for a report of the rule: each of `reads` with why, or `nothing`
@@ -547,6 +549,7 @@ mutable struct ClosedCheck
         c.reader = nothing
         c.kept = nothing
         c.reads = IdSet{Any}()
+        c.consistent = IdSet{Any}()
         c.made = Any[]
         c.noted = nothing
         return c

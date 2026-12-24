@@ -1888,6 +1888,26 @@ function program_answers!(sv::Union{Nothing,AbsIntState}, closed::Bool, why::Sym
     closed && sv !== nothing && note_reads_program!(sv, why)
     return closed
 end
+# A call that is consistent in a closed program alone, whose memberships are final: `true`, and the claim is noted where the frame's own
+# result makes it (`finishinfer!`), for there it is relied on: a call evaluated at compile time answers by the memberships of its
+# world, and its caller has an edge to the callee
+function program_consistent!(sv::AbsIntState, closed::Bool)
+    closed || return false
+    if sv isa InferenceState
+        c = sv.interp isa NativeInterpreter ? sv.interp.mode.owner : nothing
+        c isa ClosedCheck && c.kept !== nothing && push!(c.consistent, sv)
+    else
+        note_reads_program!(sv, :final_choice)
+    end
+    return true
+end
+function program_consistent_result!(me::InferenceState, ipo_effects::Effects)
+    c = me.interp isa NativeInterpreter ? me.interp.mode.owner : nothing
+    (c isa ClosedCheck && me in c.consistent) || return nothing
+    delete!(c.consistent, me)
+    ipo_effects.consistent === ALWAYS_FALSE || note_reads_program!(me, :final_choice)
+    return nothing
+end
 
 # the frame whose cached code holds what `sv`'s inference found: `sv`, or, where its result is not cached, its nearest
 # caller whose result is
@@ -2297,7 +2317,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 # consistent, and is not evaluated at compile time (compiler §4.8, `concrete_eval_eligible`)
                 # (a closed build has no other world: its members are final, compiler §7.6)
                 if effects.consistent !== ALWAYS_FALSE && names_open_set_const(this_argtypes) &&
-                   !program_answers!(sv, closed_program(interp), :final_constant)
+                   !program_consistent!(sv, closed_program(interp))
                     effects = Effects(effects; consistent = ALWAYS_FALSE)
                 end
                 state.all_effects = merge_effects(state.all_effects, effects)
@@ -2370,7 +2390,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # the memberships are final (§7.6) and the choice is consistent
             if state.all_effects.consistent !== ALWAYS_FALSE &&
                choice_rests_on_memberships(applicable, fully_covering(state.matches)) &&
-               !program_answers!(sv, closed_program(interp), :final_choice)
+               !program_consistent!(sv, closed_program(interp))
                 state.all_effects = Effects(state.all_effects; consistent = ALWAYS_FALSE)
             end
             local fargs = arginfo.fargs
@@ -3184,9 +3204,10 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
             return :none
         end
     end
-    if names_open_set_const(arginfo.argtypes) && !program_answers!(sv, closed_program(interp), :final_constant)
+    if !closed_program(interp) && names_open_set_const(arginfo.argtypes)
         # its answer may differ in another world, and compile-time evaluation records nothing for it (a closed build has
-        # no other world: its members are final, compiler §7.6)
+        # no other world: its members are final, compiler §7.6; what a check evaluates and a membership answered is noted,
+        # `evaluate_total`)
         add_remark!(interp, sv, "[constprop] Concrete eval disabled for a set given as a constant")
         return :none
     end
