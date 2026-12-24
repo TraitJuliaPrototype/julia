@@ -33,18 +33,18 @@ Core.@latestworld
 # The numeric hierarchy and the order (traits §10.1, §10.6): sets of Base's, their operations Base's functions over
 # Base's types, declared here with what `@trait` makes (lowering §2), below. Declared first, so that the equality family's
 # kept forms (next) take `Comparable`'s `isequal` with `Equatable`'s. (`Base.Ordered` names `OrderStyle`'s value.)
-for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike)
+for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike, :Elementary)
     Core.declare_global(Base, name, false)
 end
 Core.@latestworld
-for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike)
+for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike, :Elementary)
     local t = Core._abstracttype(Base, name, Core.svec())
     ccall(:jl_set_open_set, Cvoid, (Any,), t)
     Core._setsuper!(t, Any)
     Core._typebody!(false, t)
     Core.declare_const(Base, name, t)
 end
-public Additive, Arithmetic, Comparable, Bounded, IntegerLike, FloatLike
+public Additive, Arithmetic, Comparable, Bounded, IntegerLike, FloatLike, Elementary
 Core.@latestworld
 
 """
@@ -330,12 +330,22 @@ A floating-point type's values (traits §10.6): `Arithmetic` and what it determi
 - `eps(a)`, the gap to the next value, `typemax(a)`, the infinity; `eps(T)` and `typemax(T)` at the type;
 - `oftype(a, x::Float64)`, a literal or a `Float64` as a value of the type (a `Float32` member computes in `Float32`;
   `x * a` at a `Float64` `x` is no operation: a `Float32`'s product with it is a `Float64`).
-The elementary functions (`exp`, `log`, `sin`) are none: a number has them or not. `==` is IEEE's, a `Bool`; the order is
+The elementary functions (`exp`, `log`, `sin`) are none: a number has them or not (`Elementary`). `==` is IEEE's, a `Bool`; the order is
 `isless`'s (`NaN` last). Laws: `isnan(a) == !(a == a)`; `eps(a) > zero(a)` where `a` is finite; no value is greater than
 `typemax(a)` but `NaN`; `+` and `*` are commutative, not associative. Base's members: `Float16`, `Float32`, `Float64`,
 `BigFloat`. A set of Base's.
 """
 FloatLike
+
+"""
+    Elementary <: FloatLike
+
+A float with the elementary functions (traits §10.6): `exp`, `expm1`, `log`, `log1p`, `log10`, `sin`, `cos`, `tanh`, each of the
+member's type. `FloatLike` states what arithmetic, a root and an order determine; each of these is an algorithm of its own, which
+a number has or has not (a fixed-point number has none). Code that calls one says so in its bound. Base's members: its floats. A
+set of Base's, exported by the library's BaseTraits.
+"""
+Elementary
 
 """
     HasTLength{L}
@@ -498,6 +508,9 @@ _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
               (:abs2, abs2, ((:a, :FloatLike),), :Self, true),
               (:^, ^, ((:a, :FloatLike), (:n, :Int)), :Self, true)))
 Core.@latestworld
+_base_trait!(Elementary, (FloatLike,),
+             (((nameof(f), f, ((:a, :Elementary),), :Self, true) for f in (exp, expm1, log, log1p, log10, sin, cos, tanh))...,))
+Core.@latestworld
 # the operations both sets state, at their kept forms: one method for both (as `typemax`'s, below)
 for K in (Core.Dynamic, Core.Compiled)
     for f in (+, -, *, <, <=)
@@ -583,6 +596,7 @@ let ints = (uniontypes(BitInteger)..., BigInt), floats = (uniontypes(IEEEFloat).
     end
     for T in floats
         member(T, FloatLike)
+        member(T, Elementary)
     end
     for T in uniontypes(BitInteger)
         member(T, Bounded)
