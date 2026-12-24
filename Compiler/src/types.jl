@@ -506,15 +506,11 @@ The state of one closed build's check in a session (compiler §2.7, §7.6), and 
 mutable struct ClosedCheck
     # the instances whose inference met an operation's call or a split, so read the program's members (where the
     # frame's result is not cached, its nearest caller's whose result is): the notes of those that still hold are
-    # replayed where a later call of a check kept between calls reaches their code (`closed_check(...; keep)`)
+    # replayed at each call of a check kept between calls (`closed_check(...; keep)`)
     opinsts::IdSet{MethodInstance}
     # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
     # replayed while its code holds
     results::IdDict{MethodInstance,Vector{Any}}
-    # of `opinsts`, those an earlier call noted that this call has not reached (`closed_reach!`): their notes do not count;
-    # and the instances this call has reached
-    unread::IdSet{MethodInstance}
-    reached::IdSet{MethodInstance}
     # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
     # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
     codes::Vector{Any}
@@ -548,7 +544,7 @@ mutable struct ClosedCheck
     # for a report of the rule: each of `reads` with why, or `nothing`
     noted::Union{Nothing,Vector{Any}}
     function ClosedCheck(unopt::Bool)
-        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdSet{MethodInstance}(), IdSet{MethodInstance}(), Any[],
+        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
         c.reader = nothing
         c.kept = nothing
