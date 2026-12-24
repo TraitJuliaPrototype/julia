@@ -2609,7 +2609,7 @@ function closed_holds_code(mi::MethodInstance, owner::ClosedCheck)
 end
 
 function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,MethodTable} = nothing;
-                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false)
+                      keep::Union{Nothing,ClosedCheck} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
     # a check of its own, whose code ends with it; or one kept between calls (open issue 258): its code is ended as
     # any code is, by the definitions after it, and the code that read the program's members is inferred again.
     # A package's check (`package`, compiler §2.7) or a program's: a kept check is of the mode it was made in
@@ -2664,6 +2664,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             latest_queue = CompilationQueue(; interp)
             workqueue = CompilationQueue(; interp)
             append!(workqueue, mis)
+            # (the instances a build compiles beside the program, for its driver: no code of the program's)
+            append!(workqueue, beside)
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
             union!(owner.opinsts, closed_tables().operation_instances)

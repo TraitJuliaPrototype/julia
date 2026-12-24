@@ -1595,6 +1595,18 @@ function closed_set_bits(argtypes::Vector{Any})
     return bits
 end
 
+# the arguments typed by a set by use without a contract (`closed_by_use`)
+function closed_use_bits(argtypes::Vector{Any})
+    bits = UInt32(0)
+    for i = 2:min(length(argtypes), 33)
+        a = argtypes[i]
+        isvarargtype(a) && break
+        u = widenconst(a)
+        u isa DataType && closed_by_use(u) && (bits |= UInt32(1) << (i - 2))
+    end
+    return bits
+end
+
 # whether a method's type at an argument is no set, so that the member's type chooses it: a struct, a family,
 # a kept form, or a union with such a component (`f::Union{NonlinearFunction, ODEFunction}`); each component
 # read with its own variables
@@ -2028,6 +2040,10 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # branch the call at the member's type, as dispatch runs it when the program runs
         if member_split && closed_program(interp)
             sbits = closed_set_bits(argtypes)
+            # (`showerror(io, e)` at an `IO` and an `Exception`: the exception's type chooses the method, and the branches
+            # at both would pass the product's bound)
+            ubits = closed_use_bits(argtypes)
+            ubits != 0 && (sbits = ubits)
             if sbits != 0
                 ssplit = closed_member_split(interp, func, arginfo, si, sv, max_methods, sbits, operation)
                 ssplit === nothing || return ssplit
