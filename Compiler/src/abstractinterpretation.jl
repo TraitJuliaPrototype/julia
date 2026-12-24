@@ -3422,6 +3422,7 @@ function const_prop_call(interp::AbstractInterpreter,
     concrete_eval_result::Union{Nothing,ConstCallResult}=nothing)
     𝕃ᵢ = typeinf_lattice(interp)
     forwarded_argtypes = compute_forwarded_argtypes(interp, arginfo, sv)
+    interp = callee_interp(interp, mi) # (the callee's own policy, on the caller's call stack: compiler §2.4)
     # use `cache_argtypes` that has been constructed for fresh regular inference if available
     volatile_inf_result = result.volatile_inf_result
     if volatile_inf_result !== nothing
@@ -3458,9 +3459,6 @@ function const_prop_call(interp::AbstractInterpreter,
         add_remark!(interp, sv, "[constprop] Could not handle constant info in matching_cache_argtypes")
         return nothing
     end
-    # a callee of the other policy: under its own policy, in an inference of its own (compiler §2.4)
-    crosses_policy(interp, mi) &&
-        return const_prop_other_policy(interp, mi, result, argtypes, overridden_by_const, concrete_eval_result, forwarded_argtypes)
     # perform fresh constant prop'
     inf_result = InferenceResult(mi, argtypes, overridden_by_const)
     frame = InferenceState(inf_result, #=cache_mode=#:local, interp) # TODO: this should also be converted to a stackless Future

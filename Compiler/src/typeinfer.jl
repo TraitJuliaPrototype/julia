@@ -284,6 +284,11 @@ function finish_nocycle(::AbstractInterpreter, frame::InferenceState, time_befor
     return nothing
 end
 
+# whether the code instance the cycle's members name for this result's instance (`opt_cache`) is the result's own: with an
+# instance's code of both policies in one cycle it can be the other policy's (compiler §2.4), and a constant's frame has none
+names_own_code(opt_cache::IdDict{MethodInstance,CodeInstance}, result::InferenceResult) =
+    isdefined(result, :ci) && get(opt_cache, result.linfo, nothing) === result.ci
+
 function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cycleid::Int, time_before::UInt64)
     cycle_valid_worlds = WorldRange()
     cycle_valid_effects = EFFECTS_TOTAL
@@ -330,7 +335,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
             opt = caller.result.src
             if opt isa OptimizationState
                 optimize_finish!(caller.interp, opt, caller.result, irs[frameid]::IRCode)
-                if get(opt_cache, caller.linfo, nothing) isa CodeInstance
+                if names_own_code(opt_cache, caller.result)
                     opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
                 end
                 time_now = _time_ns()
@@ -352,7 +357,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         opt = caller.result.src
         if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
             optimize(caller.interp, opt, caller.result)
-            if get(opt_cache, caller.linfo, nothing) isa CodeInstance
+            if names_own_code(opt_cache, caller.result)
                 opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
                 cycle_results[caller.linfo] = caller.result
             end
@@ -806,6 +811,10 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
             already_cached = is_already_cached(me.interp, result, ci)
             if already_cached
                 me.cache_mode = CACHE_MODE_VOLATILE
+            elseif haskey(opt_cache, result.linfo)
+                # (the instance's code of the other policy is in the cycle too: the members' code names neither before
+                # both are cached, compiler §2.4)
+                delete!(opt_cache, result.linfo)
             else
                 opt_cache[result.linfo] = ci
             end
@@ -1088,7 +1097,9 @@ function add_cycle_backedge!(caller::InferenceState, frame::InferenceState)
 end
 
 function is_same_frame(interp::AbstractInterpreter, mi::MethodInstance, frame::InferenceState)
-    return mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp)
+    # (an instance has code of each policy: its frame under the other one is another frame, compiler §2.4)
+    return mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp) &&
+           facts_mode(interp) === facts_mode(frame.interp)
 end
 
 function poison_callstack!(infstate::InferenceState, topmost::InferenceState)
@@ -1209,12 +1220,11 @@ end
 # compute (and cache) an inferred AST and return the current best estimate of the result type
 function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize(atype), sparams::SimpleVector, caller::AbsIntState, edgecycle::Bool, edgelimited::Bool)
     mi = specialize_method(method, atype, sparams)
-    # a callee of the other policy: an inference of its own (compiler §2.4); a callee that takes the
-    # policy of the code reaching it is inferred under the caller's; `return_type`'s run-time
-    # interpreter infers every method plainly (§1.4)
-    if interp isa NativeInterpreter && interp.mode.policy === :method && other_policy(method_policy(method), interp.facts)
-        return typeinf_other_policy(interp, method, mi, caller, edgecycle, edgelimited)
-    end
+    # a callee is inferred under its own policy, on the caller's call stack (compiler §2.4); one that takes the policy of
+    # the code reaching it, under the caller's; `return_type`'s run-time interpreter infers every method plainly (§1.4)
+    return typeinf_edge(callee_interp(interp, mi), mi, method, caller, edgecycle, edgelimited)
+end
+function typeinf_edge(interp::AbstractInterpreter, mi::MethodInstance, method::Method, caller::AbsIntState, edgecycle::Bool, edgelimited::Bool)
     cache_mode = CACHE_MODE_GLOBAL # cache edge targets globally by default
     force_inline = is_stmt_inline(get_curr_ssaflag(caller))
     edge_ci = nothing

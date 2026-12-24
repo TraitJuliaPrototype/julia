@@ -228,17 +228,13 @@ ci_policy_facts(ci::CodeInstance) = (getfield(ci, :flags, :monotonic)::UInt8 & 0
 ci_for_output(ci::CodeInstance) = (getfield(ci, :flags, :monotonic)::UInt8 & 0x80) !== 0x00
 
 """
-The native interpreter of the other policy, in the same world and with the same parameters; one
-crossing further where it is nested in an inference (`nested`). It shares the codegen cache, so a
-queue that compiles what it infers finds the source of code of either policy.
+The native interpreter of the other policy in the same inference (compiler §2.4): the same world, parameters, method
+table and codegen cache, so a queue that compiles what it infers finds the source of code of either policy. The two hold
+each other's cache of the constants' results: the other of the other is the first.
 """
-function policy_interp(interp::NativeInterpreter, facts::Bool; nested::Bool = true)
-    world = get_inference_world(interp)
-    # (in the same mode: a session's, or the build's, whose rules are every interpreter's in its process)
-    return NativeInterpreter(world, mode_method_table(world, interp.mode), InferenceResult[],
-                             interp.codegen, InferenceParams(interp), OptimizationParams(interp),
-                             facts, interp.crossings + Int(nested), interp.mode)
-end
+policy_interp(interp::NativeInterpreter) =
+    NativeInterpreter(interp.world, interp.method_table, interp.other_cache, interp.codegen, interp.inf_params,
+                      interp.opt_params, !interp.facts, interp.inf_cache, interp.mode)
 
 "Whether `interp` infers `mi`'s top frame under the other policy than its method's (facts F-24)."
 infers_other_policy(::AbstractInterpreter, ::MethodInstance) = false
@@ -252,7 +248,7 @@ interpreter infers every method plainly, under an owner of its own.
 """
 interp_for_policy(interp::AbstractInterpreter, ::Bool) = interp
 interp_for_policy(interp::NativeInterpreter, facts::Bool) =
-    interp.mode.policy === :plain || interp.facts === facts ? interp : policy_interp(interp, facts; nested = false)
+    interp.mode.policy === :plain || interp.facts === facts ? interp : policy_interp(interp)
 
 "Whether a call from `interp`'s code into `mi` crosses to the other policy (compiler §2.4)."
 crosses_policy(::AbstractInterpreter, ::MethodInstance) = false
@@ -260,51 +256,12 @@ crosses_policy(interp::NativeInterpreter, mi::MethodInstance) =
     interp.mode.policy === :method && mi.def isa Method && other_policy(method_policy(mi.def::Method), interp.facts)
 
 """
-Constant propagation into a callee of the other policy (compiler §2.4): the callee is inferred again for the
-constants under its own policy, in a call stack of its own. The result is the caller's; the code edge names
-that inference's CodeInstance. Past the crossings' bound, no constant is propagated.
+The interpreter that infers the callee `mi` for `interp`'s code (compiler §2.4): the other policy's where the callee's
+method has that policy. The callee's frame is on the caller's call stack, each frame under its own policy, so a recursion
+that crosses between the policies is a cycle like any other: Julia finds it, converges it and limits it.
 """
-function const_prop_other_policy(interp::NativeInterpreter, mi::MethodInstance, result::MethodCallResult,
-                                 argtypes::Vector{Any}, overridden_by_const::BitVector,
-                                 concrete_eval_result, forwarded_argtypes)
-    interp.crossings >= MAX_POLICY_CROSSINGS && return nothing
-    other = policy_interp(interp, !interp.facts)
-    inf_result = InferenceResult(mi, argtypes, overridden_by_const)
-    frame = InferenceState(inf_result, #=cache_mode=#:local, other)
-    frame === nothing && return nothing
-    typeinf(other, frame) || return nothing
-    (inf_result.tombstone || inf_result.result === nothing) && return nothing
-    inf_result.ci_as_edge = codeinst_as_edge(other, frame, result.edge)
-    if concrete_eval_result !== nothing && isa(forwarded_argtypes, Union{SimpleArgtypes, ConditionalSimpleArgtypes})
-        inf_result.result = concrete_eval_result.rt
-        inf_result.ipo_effects = concrete_eval_result.effects
-    end
-    push!(get_inference_cache(interp), inf_result)
-    return const_prop_result(inf_result)
-end
-
-# How many inferences of the other policy may nest: past it a call is answered as unknown, so that
-# two policies' inferences of a cycle do not recurse into each other.
-const MAX_POLICY_CROSSINGS = 4
-
-"""
-A callee whose policy differs from the caller's is inferred under its own policy, in an inference
-of its own (compiler §2.4): its cached code of that policy, or a new inference; the caller's result
-rests on the callee's CodeInstance.
-"""
-function typeinf_other_policy(interp::NativeInterpreter, method::Method, mi::MethodInstance,
-                              caller::AbsIntState, edgecycle::Bool, edgelimited::Bool)
-    other = policy_interp(interp, !interp.facts)
-    codeinst = get(code_cache(other), mi, nothing)
-    if !(codeinst isa CodeInstance)
-        interp.crossings >= MAX_POLICY_CROSSINGS &&
-            return Future(MethodCallResult(interp, caller, method, Any, Any, unedged_effects(interp), nothing, edgecycle, edgelimited))
-        codeinst = typeinf_ext(other, mi, SOURCE_MODE_NOT_REQUIRED)
-    end
-    codeinst isa CodeInstance ||
-        return Future(MethodCallResult(interp, caller, method, Any, Any, unedged_effects(interp), nothing, edgecycle, edgelimited))
-    return return_cached_result(interp, method, codeinst, caller, edgecycle, edgelimited)
-end
+callee_interp(interp::AbstractInterpreter, ::MethodInstance) = interp
+callee_interp(interp::NativeInterpreter, mi::MethodInstance) = crosses_policy(interp, mi) ? policy_interp(interp) : interp
 
 """
 Whether a record is deep G2 (compiler §3.2): every dispatch edge is at a fact signature, and every
