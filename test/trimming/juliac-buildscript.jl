@@ -120,6 +120,8 @@ Core.Compiler.closed_verify_world!(Base.get_world_counter())
 if Base.JLOptions().trim != 0
     include(joinpath(@__DIR__, "juliac-trim-base.jl"))
     include(joinpath(@__DIR__, "juliac-trim-stdlib.jl"))
+    # (the replacements the program's driver asked for)
+    foreach(f -> include(f), Core.Compiler.TRIM_FILES)
 end
 
 #entrypoint(join, (Base.GenericIOBuffer{Memory{UInt8}}, Array{Base.SubString{String}, 1}, String))

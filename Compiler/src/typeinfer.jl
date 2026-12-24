@@ -2276,6 +2276,13 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
     return nothing
 end
 
+function closed_raising_foreigncall(@nospecialize(name))
+    isexpr(name, :tuple) && (name = name.args[1])
+    name isa QuoteNode && (name = name.value)
+    name isa Tuple && !isempty(name) && (name = name[1])
+    return name === :jl_rethrow_other || name === :jl_throw
+end
+
 # After a round of a closed build (compiler §7.6): the types its code forgets, and where, read from each
 # instance's optimized code. Returns whether the round found a new one.
 function closed_note_used!(codeinfos::Vector{Any})
@@ -2286,6 +2293,7 @@ function closed_note_used!(codeinfos::Vector{Any})
     curmi = nothing
     seen = IdSet{Any}()
     startup = closed_startup_instances(codeinfos)
+    raised = closed_by_use(Exception) ? closed_raised_site() : nothing
     for item in codeinfos
         if item isa CodeInstance
             rt = item.rettype
@@ -2361,11 +2369,17 @@ function closed_note_used!(codeinfos::Vector{Any})
                     sited = m isa Method && !(m.isva && k - 1 >= Int(m.nargs))
                     closed_note_value!(stmt.args[k], sited ? closed_site(mi, k - 1, P) : P, src, sptypes, argts, curmi)
                 end
+            elseif isexpr(stmt, :foreigncall)
+                # a value raised by the runtime's own functions (`rethrow(e)`)
+                raised !== nothing && length(stmt.args) >= 6 && closed_raising_foreigncall(stmt.args[1]) &&
+                    closed_note_value!(stmt.args[6], raised, src, sptypes, argts, curmi)
             elseif isexpr(stmt, :call)
                 ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
                 ft <: Core.Builtin || continue
                 f = singleton_type(ft)
-                if f === typeassert && length(stmt.args) >= 3
+                if f === Core.throw && length(stmt.args) >= 2
+                    raised === nothing || closed_note_value!(stmt.args[2], raised, src, sptypes, argts, curmi)
+                elseif f === typeassert && length(stmt.args) >= 3
                     T = widenconst(tys[i])
                     closed_site_typed(T) || closed_note_value!(stmt.args[2], T, src, sptypes, argts, curmi)
                 elseif f === getfield && length(stmt.args) >= 3 &&
@@ -2443,6 +2457,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
             w > latest && (latest = w)
         end
         closed_used_reset!()
+        closed_note_runtime!()
         # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`), a setting of its mode
         b = closed_build_state()
         b.mode = CompileMode(b.mode; report = ccall(:getenv, Ptr{UInt8}, (Ptr{UInt8},), "JULIA_CLOSED_BUILD_REPORT") != C_NULL)
@@ -2613,6 +2628,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
     try
         empty!(closed_tables().operation_instances)
         closed_used_reset!()
+        closed_note_runtime!()
         if keep !== nothing
             # the code that met an operation's call or a split and still holds replays what its inference noted of the
             # members; the notes of code that ended are dropped (it is inferred again, and notes again)
@@ -2756,6 +2772,19 @@ function trim_program!(m::Module)
     b.mode = CompileMode(b.mode; program = Any[b.mode.program..., m])
     return nothing
 end
+"""
+    trim_errors!(file::String)
+
+A build's driver asks that its program's errors print (compiler §7.6): the build knows the exceptions the program can
+raise (`closed_errors!`), and the build's script loads `file`, the replacements of Base's methods that print them, after
+its own. Without it a build is a plain `--trim` build.
+"""
+function trim_errors!(file::String)
+    closed_errors!(closed_build_state().tables)
+    file in TRIM_FILES || push!(TRIM_FILES, file)
+    return nothing
+end
+const TRIM_FILES = String[]
 verify_typeinf_trim(codeinfos::Vector{Any}, onlywarn::Bool) =
     Core._call_in_world(closed_build_state().mode.verify_world, verify_typeinf_trim, Base.stderr, codeinfos, onlywarn)
 

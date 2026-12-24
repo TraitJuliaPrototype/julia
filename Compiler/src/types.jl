@@ -484,11 +484,14 @@ mutable struct ClosedTables
     saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
     candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
     operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
+    # the abstract types whose members are their members by use (`closed_by_use!`), each with the types of the values the
+    # runtime itself makes of it; empty in a build that did not ask
+    by_use::Vector{Pair{Any,Vector{Any}}}
 end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
-                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}())
+                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
 const SESSION_TABLES = ClosedTables()
 
 """

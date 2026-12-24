@@ -829,7 +829,93 @@ end
 # a set instance, or a closed abstract type with a contract: the types a closed build's rules split at
 closed_set_type(u::DataType) =
     ccall(:jl_is_open_set, Cint, (Any,), u) != 0 || closed_contract_type(u)
-closed_contract_type(@nospecialize(u)) = u isa DataType && ccall(:jl_has_contract, Cint, (Any,), u) != 0
+closed_contract_type(@nospecialize(u)) =
+    u isa DataType && (ccall(:jl_has_contract, Cint, (Any,), u) != 0 || closed_by_use(u))
+# An abstract type whose members in a closed build are its members by use, without a contract (compiler §7.6): one of
+# those the build asked for (`closed_by_use!`), or an abstract type under it. The build knows every value of it: those
+# its code makes, read from the code, and those the runtime makes, listed.
+function closed_by_use(u::DataType)
+    isabstracttype(u) || return false
+    for p in closed_tables().by_use
+        u <: p.first && return true
+    end
+    return false
+end
+# The exceptions the runtime itself raises in a program, from its C code (`jl_throw`, `jl_exceptionf`, …) and from the
+# errors compiled code raises without a `throw`: `LoadError` and `InitError` are raised where Julia loads code
+const RUNTIME_RAISED = Any[ArgumentError, BoundsError, Core.ConcurrencyViolationError, DivideError, ErrorException,
+                           Core.FieldError, InterruptException, MethodError, Core.MissingCodeError, OutOfMemoryError,
+                           ReadOnlyMemoryError, StackOverflowError, TypeError, UndefRefError, UndefVarError]
+"""
+    closed_errors!(tables)
+
+A check or a build that knows the errors its program can raise (compiler §7.6): `Exception` and `AbstractString` are sets
+by use there, and a caught value is an `Exception`, or one of the other types the program throws. The build of a driver
+that asks (`trim_errors!`), and the check that answers for it; a plain `--trim` build does not ask.
+"""
+function closed_errors!(t::ClosedTables)
+    empty!(t.by_use)
+    push!(t.by_use, Pair{Any,Vector{Any}}(Exception, RUNTIME_RAISED))
+    push!(t.by_use, Pair{Any,Vector{Any}}(AbstractString, Any[String]))
+    return nothing
+end
+# at the start of a check's or a build's rounds: the values the runtime makes, and what is raised passes on to `Exception`
+function closed_note_runtime!()
+    for p in closed_tables().by_use
+        for T in p.second
+            note_used_type!(T, p.first)
+        end
+        p.first === Exception && note_closed_flow!(closed_raised_site(), Exception)
+    end
+    return nothing
+end
+# The place of what a program raises: each `throw`'s value goes there, and a caught value comes from it
+abstract type ClosedRaised end
+function closed_raised_site()
+    s = ClosedSite(ClosedRaised, 0)
+    closed_tables().site_types[s] = Any
+    return s
+end
+# The types raised that are no `Exception`, followed through the sites the values come from; with `Any` among them where a
+# value whose type the build does not know, and that need not be an `Exception`, is raised
+function closed_raised_others()
+    out = Any[]
+    seen = IdSet{Any}()
+    work = Any[closed_raised_site()]
+    while !isempty(work)
+        P = pop!(work)
+        P in seen && continue
+        push!(seen, P)
+        if !(P isa ClosedSite)
+            P <: Exception && continue
+            c = closed_set_place(P) ? closed_candidates(P) : nothing
+            c === nothing ? push!(out, Any) : append!(out, c)
+            continue
+        end
+        from = get(closed_tables().flows, P, nothing)
+        from === nothing || append!(work, from)
+    end
+    for T in closed_tables().used_types
+        T <: Exception && continue
+        closed_reaches(T, seen) && !any(x -> x === T, out) && push!(out, T)
+    end
+    return out
+end
+# The type of a caught value (compiler §7.6), where inference of the guarded code knows no more than `exct`: `Exception`,
+# whose members by use are the exceptions the program raises; with other values raised, the union of them all; `exct` where
+# a value raised is not known. The frame reads the program's members, and is inferred again where they grow.
+function closed_caught_type(interp::AbstractInterpreter, @nospecialize(exct), sv::InferenceState)
+    (closed_program(interp) && closed_by_use(Exception) && !closed_keeps_type(exct)) || return exct
+    note_closed_operation!(sv)
+    others = closed_candidates(ClosedRaised)::Vector{Any}
+    closed_tables().candidate_counts[ClosedRaised] = length(others)
+    any(x -> x === Any, others) && return exct
+    isempty(others) && return exct === Any ? Exception : typeintersect(exct, Exception)
+    c = closed_candidates(Exception)
+    (c === nothing || length(c) + length(others) > MAX_CLOSED_SPLITS) && return exct
+    closed_tables().candidate_counts[Exception] = length(c)
+    return typeintersect(exct, Union{c..., others...})
+end
 # A place a build names by its site, not by its type (compiler §7.6): an instance's argument (`k ≥ 1`) or result
 # (`k = 0`), a struct type's field, a memory's elements, where the place is typed by an abstract type that is no
 # set. Its type alone would join every value the program keeps at any place of that type (`AbstractVector`,
@@ -1091,6 +1177,11 @@ function closed_candidates(@nospecialize(p))
     haskey(closed_tables().saturated, p) && return nothing
     memo = get(closed_tables().candidates_memo, p, missing)
     memo === missing || return memo::Union{Nothing,Vector{Any}}
+    if p === ClosedRaised
+        others = closed_raised_others()
+        closed_tables().candidates_memo[p] = others
+        return others
+    end
     X = closed_set_of(p)
     out = nothing
     if X === nothing && closed_record_family(p)
@@ -1452,6 +1543,11 @@ end
 # A method at a subtrait or an intersection, or at a kept form, is taken at the set instance, once.
 function closed_choice_bits(argtypes::Vector{Any}, applicable::Vector{MethodMatchTarget})
     bits = UInt32(0)
+    # a field of a value known by a set by use without a contract (`e.msg` at `e::Exception`) is the member's
+    if length(argtypes) >= 3 && !isvarargtype(argtypes[1]) && singleton_type(argtypes[1]) === Base.getproperty && !isvarargtype(argtypes[2])
+        u = widenconst(argtypes[2])
+        u isa DataType && closed_by_use(u) && (bits |= UInt32(1))
+    end
     for i = 2:min(length(argtypes), 33)
         a = argtypes[i]
         isvarargtype(a) && break
@@ -1470,8 +1566,9 @@ function closed_choice_bits(argtypes::Vector{Any}, applicable::Vector{MethodMatc
             isvarargtype(p) && (p = unwrapva(p))
             # a method at a set (a subtrait, an intersection) is taken at the set instance, once; a method
             # at a type that is no set takes the members of that type: a struct, a family, a kept form (the
-            # box, the wrappers `Compiled{<:X}`), a union with such a component
-            closed_choosing_type(p) || continue
+            # box, the wrappers `Compiled{<:X}`), a union with such a component; at a set by use without a contract
+            # (`Exception`) every type under it takes some members
+            closed_choosing_type(p) || closed_by_use(u) || continue
             if !(T <: rewrap_unionall(p, t.match.spec_types))
                 bits |= UInt32(1) << (i - 2)
                 break
@@ -5855,7 +5952,7 @@ function abstract_eval_throw_undef_if_not(interp::AbstractInterpreter, e::Expr, 
     return RTEffects(rt, exct, effects)
 end
 
-function abstract_eval_the_exception(::AbstractInterpreter, sv::InferenceState)
+function abstract_eval_the_exception(interp::AbstractInterpreter, sv::InferenceState)
     (;handler_info) = sv
     if handler_info === nothing
         return the_exception_info(Any)
@@ -5865,7 +5962,7 @@ function abstract_eval_the_exception(::AbstractInterpreter, sv::InferenceState)
     if handler_id === 0
         return the_exception_info(Any)
     end
-    return the_exception_info(handlers[handler_id].exct)
+    return the_exception_info(closed_caught_type(interp, handlers[handler_id].exct, sv))
 end
 abstract_eval_the_exception(::AbstractInterpreter, ::IRInterpretationState) = the_exception_info(Any)
 the_exception_info(@nospecialize t) = RTEffects(t, Union{}, Effects(EFFECTS_TOTAL; consistent=ALWAYS_FALSE))
