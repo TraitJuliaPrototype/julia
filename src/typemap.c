@@ -385,6 +385,37 @@ exit:
     }
 }
 
+// As `jl_typemap_visitor` over a table split at the function's type, without the functions whose TypeName `want` refuses.
+// Entries at a `Type{...}`, at `Any` and in the level's linear list are all visited.
+int jl_typemap_function_visitor(jl_typemap_t *map, int (*want)(jl_value_t *name, void *closure) JL_NOTSAFEPOINT, jl_typemap_visitor_fptr fptr, void *closure)
+{
+    if (jl_typeof(map) != (jl_value_t*)jl_typemap_level_type)
+        return jl_typemap_visitor(map, fptr, closure);
+    jl_typemap_level_t *node = (jl_typemap_level_t*)map;
+    jl_genericmemory_t *a = NULL;
+    int more = 1;
+    JL_GC_PUSH1(&a);
+    for (int byname = 0; byname < 2; byname++) {
+        a = byname ? jl_atomic_load_relaxed(&node->name1) : jl_atomic_load_relaxed(&node->arg1);
+        for (size_t i = 0; more && i + 1 < a->length; i += 2) {
+            jl_value_t *name = jl_genericmemory_ptr_ref(a, i);
+            jl_value_t *d = jl_genericmemory_ptr_ref(a, i + 1);
+            if (name == NULL || d == NULL || !want(name, closure))
+                continue;
+            more = jl_is_genericmemory(d) ? jl_typemap_memory_visitor((jl_genericmemory_t*)d, fptr, closure) :
+                                            jl_typemap_visitor(d, fptr, closure);
+        }
+    }
+    a = jl_atomic_load_relaxed(&node->targ);
+    more = more && jl_typemap_memory_visitor(a, fptr, closure);
+    a = jl_atomic_load_relaxed(&node->tname);
+    more = more && jl_typemap_memory_visitor(a, fptr, closure) &&
+           jl_typemap_node_visitor(jl_atomic_load_relaxed(&node->linear), fptr, closure) &&
+           jl_typemap_visitor(jl_atomic_load_relaxed(&node->any), fptr, closure);
+    JL_GC_POP();
+    return more;
+}
+
 static unsigned jl_supertype_height(jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
     unsigned height = 1;

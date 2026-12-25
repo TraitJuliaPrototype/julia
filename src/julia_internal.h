@@ -448,6 +448,7 @@ extern jl_array_t *_jl_debug_method_invalidation JL_GLOBALLY_ROOTED;
 // collectors mark explicitly (JL_GLOBALLY_ROOTED is an annotation for the analyzer
 // only; marked alongside _jl_debug_method_invalidation)
 extern jl_array_t *open_set_methods JL_GLOBALLY_ROOTED;
+void jl_drop_relating_methods(void);
 // the member hook (gf.c, compiler §10.4), rooted alongside it
 extern jl_value_t *jl_member_hook JL_GLOBALLY_ROOTED;
 extern jl_genericmemory_t *jl_member_states JL_GLOBALLY_ROOTED; // the checks' states (gf.c)
@@ -495,7 +496,7 @@ JL_DLLEXPORT jl_value_t *jl_call_shadows(jl_value_t *tt, jl_value_t *m0, int all
 void jl_activate_memberships(jl_array_t *list, size_t world);
 void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_methods);
 void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world, int at_bottom);
-void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked, jl_genericmemory_t *new_by_name) JL_NOTSAFEPOINT;
+void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked, jl_genericmemory_t *new_by_name, jl_array_t *calls) JL_NOTSAFEPOINT;
 int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membership_walk_fast_paths(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world);
 // what a definition ended, by class (compiler §10.2; gf.c)
@@ -1114,6 +1115,8 @@ JL_DLLEXPORT int jl_sig_lower_bounds_have_memberships(jl_value_t *sig) JL_NOTSAF
 // set where the method enters its table. Whether a lookup's entry `func` at `sig` has such a bound that holds membership
 // entries (compiler §5.3, §5.5): a method without the mark has none, and nothing is walked.
 #define JL_METHOD_SIG_LOWER_BOUND 4
+// Bit 3: the signature relates two places by a variable that one of its own types bounds by a set (`sig_relates_arguments`).
+#define JL_METHOD_SIG_BOUNDED 8
 STATIC_INLINE int jl_method_sig_lower_bounds(jl_value_t *func, jl_value_t *sig) JL_NOTSAFEPOINT
 {
     if (func != NULL && jl_is_method(func) && !(((jl_method_t*)func)->declared_covers & JL_METHOD_SIG_LOWER_BOUND))
@@ -2145,6 +2148,7 @@ STATIC_INLINE jl_typemap_entry_t *jl_typemap_assoc_exact(
 }
 typedef int (*jl_typemap_visitor_fptr)(jl_typemap_entry_t *l, void *closure);
 int jl_typemap_visitor(jl_typemap_t *a, jl_typemap_visitor_fptr fptr, void *closure);
+int jl_typemap_function_visitor(jl_typemap_t *map, int (*want)(jl_value_t *name, void *closure) JL_NOTSAFEPOINT, jl_typemap_visitor_fptr fptr, void *closure);
 
 struct typemap_intersection_env;
 typedef int (*jl_typemap_intersection_visitor_fptr)(jl_typemap_entry_t *l, struct typemap_intersection_env *closure);
