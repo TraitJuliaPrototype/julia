@@ -1024,12 +1024,13 @@ void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_me
     size_t mq = jl_set_membership_query_world(world);
     // under strict mode in a session, the library reports the ambiguities after the load
     int collect = jl_atomic_load_relaxed(&strict_memberships) && !jl_generating_output();
-    jl_array_t *found = NULL, *vpairs = NULL, *walked = NULL, *l = NULL;
+    jl_array_t *found = NULL, *vpairs = NULL, *walked = NULL, *l = NULL, *calls = NULL;
     jl_value_t *msg = NULL;
     jl_genericmemory_t *byname = NULL;
-    JL_GC_PUSH6(&found, &msg, &vpairs, &walked, &byname, &l);
+    JL_GC_PUSH7(&found, &msg, &vpairs, &walked, &byname, &l, &calls);
     vpairs = jl_alloc_vec_any(0); // the (member, set) pairs whose variable replays ran (gf.c, compiler §5.5)
     walked = jl_alloc_vec_any(0); // the (member, set instance) pairs walked
+    calls = jl_alloc_vec_any(0);  // the calls that name a set, made at the first walk that asks them
     // the image's methods (inserted in the entries' world, which a replay at the world before does not see), by name
     byname = jl_alloc_memory_any(32);
     for (size_t k = 0; new_methods != NULL && k < jl_array_nrows(new_methods); k++) {
@@ -1070,11 +1071,11 @@ void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_me
             }
             else {
                 int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
-                jl_membership_activation_context(image ? idx : ~(size_t)0, vpairs, walked, byname);
+                jl_membership_activation_context(image ? idx : ~(size_t)0, vpairs, walked, byname, calls);
                 jl_membership_walk_member_new(image && new_side);
                 jl_membership_dispatch_walk(en->member, en->instance, world);
                 jl_membership_walk_member_new(0);
-                jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL);
+                jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL, NULL);
                 jl_deep_ending_pop(pushed);
             }
         }
@@ -1093,18 +1094,18 @@ void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_me
             // a member whose type the image defines, left out by the cut (bit 8): the fast paths of the methods its walk
             // would replay are cleared all the same (gf.c, compiler §5.5)
             if (own && !image_set_name(en->member, idx)) {
-                jl_membership_activation_context(idx, vpairs, walked, byname);
+                jl_membership_activation_context(idx, vpairs, walked, byname, calls);
                 jl_membership_walk_fast_paths(en->member, en->instance, world);
-                jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL);
+                jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL, NULL);
             }
         }
         else {
             if (bottom_holds)
                 jl_membership_log_skip(en->member, en->instance, world, 1);
             int pushed = jl_deep_ending_push("membership", en->method != jl_nothing ? en->method : (jl_value_t*)en);
-            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs, walked, byname);
+            jl_membership_activation_context(idx < n_linkage_blobs() ? idx : ~(size_t)0, vpairs, walked, byname, calls);
             jl_membership_dispatch_walk(en->member, en->instance, world);
-            jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL);
+            jl_membership_activation_context(~(size_t)0, NULL, NULL, NULL, NULL);
             jl_deep_ending_pop(pushed);
         }
         if (!collect) {

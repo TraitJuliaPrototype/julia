@@ -495,7 +495,7 @@ JL_DLLEXPORT jl_value_t *jl_call_shadows(jl_value_t *tt, jl_value_t *m0, int all
 void jl_activate_memberships(jl_array_t *list, size_t world);
 void jl_memberships_activated(jl_array_t *list, size_t world, jl_array_t *new_methods);
 void jl_membership_log_skip(jl_value_t *member, jl_value_t *set_instance, size_t world, int at_bottom);
-void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked, jl_genericmemory_t *new_by_name) JL_NOTSAFEPOINT;
+void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked, jl_genericmemory_t *new_by_name, jl_array_t *calls) JL_NOTSAFEPOINT;
 int jl_membership_activation_cut_mask(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membership_walk_fast_paths(jl_value_t *member, jl_value_t *set_instance, size_t entry_min_world);
 // what a definition ended, by class (compiler §10.2; gf.c)

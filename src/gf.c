@@ -2939,14 +2939,54 @@ static int sig_var_bound_elsewhere(jl_datatype_t *tt, jl_tvar_t *v)
     }
     return 0;
 }
-static int sig_has_bound_variable(jl_value_t *sig)
+// The places of the variable `v` in `t`: counted in *fixes where an argument's type says what the variable is (a
+// parameter: `Type{T}`, `Array{T}`), in *takes where the types under the variable count (an argument's type itself, a
+// union's component, a tuple's element, a bound: `Vector{<:T}`).
+static void sig_var_places(jl_value_t *t, jl_value_t *v, int inparam, int *fixes, int *takes) JL_NOTSAFEPOINT
 {
-    jl_value_t *tt = jl_unwrap_unionall(sig);
-    if (!jl_is_datatype(tt) || !jl_is_tuple_type(tt))
-        return 0;
+    if (t == NULL)
+        return;
+    if (t == v) {
+        *(inparam ? fixes : takes) += 1;
+    }
+    else if (jl_is_unionall(t)) {
+        jl_tvar_t *w = ((jl_unionall_t*)t)->var;
+        if ((jl_value_t*)w == v)
+            return; // another binding of the variable
+        sig_var_places(w->lb, v, inparam, fixes, takes);
+        sig_var_places(w->ub, v, inparam, fixes, takes);
+        sig_var_places(((jl_unionall_t*)t)->body, v, inparam, fixes, takes);
+    }
+    else if (jl_is_uniontype(t)) {
+        sig_var_places(((jl_uniontype_t*)t)->a, v, inparam, fixes, takes);
+        sig_var_places(((jl_uniontype_t*)t)->b, v, inparam, fixes, takes);
+    }
+    else if (jl_is_vararg(t)) {
+        sig_var_places(((jl_vararg_t*)t)->T, v, inparam, fixes, takes);
+    }
+    else if (jl_is_datatype(t)) {
+        for (size_t i = 0; i < jl_nparams(t); i++)
+            sig_var_places(jl_tparam(t, i), v, inparam || !jl_is_tuple_type(t), fixes, takes);
+    }
+}
+// Whether a signature relates two places by a variable, the types under it counting at one of them: another place fixes
+// it (`_setindex!(::Array{T}, ::T, ::Int)`, `f(::Type{T}, ::Vector{<:T})`, `f(::Type{T}, ::S) where S<:T`), or takes it
+// too (`f(::T, ::T)`, one type for both: a call at `(X, D)` once `D` is in `X`). Such a method names no set, yet a
+// membership makes it apply to calls whose types name one (compiler §5.5).
+static int sig_relates_arguments(jl_value_t *sig) JL_NOTSAFEPOINT
+{
     for (jl_value_t *t = sig; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
-        jl_tvar_t *v = ((jl_unionall_t*)t)->var;
-        if (sig_var_at_top((jl_datatype_t*)tt, (jl_value_t*)v) && sig_var_bound_elsewhere((jl_datatype_t*)tt, v))
+        jl_value_t *v = (jl_value_t*)((jl_unionall_t*)t)->var;
+        int fixes = 0, takes = 0;
+        for (jl_value_t *t2 = sig; jl_is_unionall(t2); t2 = ((jl_unionall_t*)t2)->body) {
+            jl_tvar_t *w = ((jl_unionall_t*)t2)->var;
+            if ((jl_value_t*)w == v)
+                continue;
+            sig_var_places(w->lb, v, 0, &fixes, &takes);
+            sig_var_places(w->ub, v, 0, &fixes, &takes);
+        }
+        sig_var_places(jl_unwrap_unionall(sig), v, 0, &fixes, &takes);
+        if (takes && fixes + takes > 1)
             return 1;
     }
     return 0;
@@ -2966,9 +3006,9 @@ static void jl_index_open_set_methods(jl_method_t *m)
     }
     if (!jl_is_implements_sig(m->sig))
         index_lower_bound_method(m);
-    // a variable bound by an argument's parameters and taken at another argument: listed under the key
-    // `jl_emptysvec`, which a membership's walk replays at each set in the variable (`bound_variable_targets`)
-    if (!jl_is_implements_sig(m->sig) && sig_has_bound_variable(m->sig)) {
+    // a method that relates two arguments by a variable: listed under the key `jl_emptysvec`, which a membership's walk
+    // replays at the calls it makes the method apply to (`related_call_targets`)
+    if (!jl_is_implements_sig(m->sig) && sig_relates_arguments(m->sig)) {
         JL_LOCK(&open_set_methods_lock);
         if (!open_set_methods)
             open_set_methods = jl_alloc_vec_any(0);
@@ -5994,6 +6034,7 @@ static jl_value_t *bound_variable_sig(jl_value_t *msig, jl_tvar_t *v, jl_value_t
 static size_t activation_blob = ~(size_t)0;
 static jl_array_t *activation_vpairs = NULL;
 static jl_array_t *activation_walked = NULL;
+static jl_array_t *activation_calls = NULL; // the calls that name a set (`related_calls`), one list for the activation
 static jl_genericmemory_t *activation_new_by_name = NULL; // the image's new methods by name (rooted by the caller)
 static int activation_cut_mask = 15;
 JL_DLLEXPORT int jl_set_membership_activation_cut(int mask)
@@ -6003,8 +6044,9 @@ JL_DLLEXPORT int jl_set_membership_activation_cut(int mask)
     return old;
 }
 void jl_membership_activation_context(size_t idx, jl_array_t *vpairs, jl_array_t *walked,
-                                      jl_genericmemory_t *new_by_name) JL_NOTSAFEPOINT
+                                      jl_genericmemory_t *new_by_name, jl_array_t *calls) JL_NOTSAFEPOINT
 {
+    activation_calls = calls;
     activation_blob = idx;
     activation_vpairs = vpairs;
     activation_walked = walked;
@@ -6130,6 +6172,198 @@ static void bound_variable_targets(jl_value_t *member, jl_array_t *sets, jl_arra
                 jl_array_ptr_1d_push(out, (jl_value_t*)m);
                 jl_array_ptr_1d_push(out, sig);
             }
+        }
+    }
+    JL_GC_POP();
+}
+
+// The calls whose types name a set, of the functions with a method that relates two arguments by a variable (compiler
+// §5.5): where an answer is kept for one, a membership can change it. Kept answers are the instances and the narrower
+// calls that reached a wide instance (their callers' edges), the dispatch caches' entries, and the edges of calls that
+// found no method. The list is made once for a membership's walks, and once for an activation's (it begins with
+// `nothing` once made): under the world counter's lock no answer for the latest world is added to it.
+static jl_array_t *related_calls = NULL; // rooted by the walk's caller (`jl_membership_dispatch_walk`, `jl_memberships_activated`)
+
+struct related_calls_env {
+    jl_array_t *out;
+    htable_t *functions; // the TypeNames of the functions' types
+    int any;             // a method at an abstract function type: every function's calls
+};
+static int related_calls_of(struct related_calls_env *env, jl_value_t *sig) JL_NOTSAFEPOINT
+{
+    if (env->any)
+        return 1;
+    jl_datatype_t *ft = jl_nth_argument_datatype(sig, 1);
+    return ft != NULL && ptrhash_get(env->functions, ft->name) != HT_NOTFOUND;
+}
+static void related_calls_push(jl_array_t *out, jl_value_t *call)
+{
+    if (jl_is_type(call) && jl_has_open_set_in(call))
+        jl_array_ptr_1d_push(out, call);
+}
+static int related_calls_method(jl_typemap_entry_t *def, void *env0)
+{
+    struct related_calls_env *env = (struct related_calls_env*)env0;
+    jl_array_t *out = env->out;
+    JL_GC_PROMISE_ROOTED(out); // (`related_calls`)
+    jl_method_t *m = def->func.method;
+    if (!jl_is_method(m) || !related_calls_of(env, (jl_value_t*)def->sig))
+        return 1;
+    jl_value_t *specs = (jl_value_t*)jl_atomic_load_relaxed(&m->specializations);
+    JL_GC_PUSH1(&specs);
+    size_t l = jl_is_svec(specs) ? jl_svec_len(specs) : 1;
+    for (size_t i = 0; i < l; i++) {
+        jl_value_t *mi = jl_is_svec(specs) ? jl_svecref(specs, i) : specs;
+        if (mi == NULL || !jl_is_method_instance(mi))
+            continue;
+        jl_value_t *st = ((jl_method_instance_t*)mi)->specTypes;
+        related_calls_push(out, st);
+        if (jl_is_datatype(st) && ((jl_datatype_t*)st)->isdispatchtuple)
+            continue; // no call is narrower
+        JL_LOCK(&m->writelock);
+        jl_array_t *backedges = ((jl_method_instance_t*)mi)->backedges;
+        size_t ib = 0, nb = backedges ? jl_array_nrows(backedges) : 0;
+        while (ib < nb) {
+            jl_value_t *invokeTypes = NULL;
+            jl_code_instance_t *caller = NULL;
+            ib = get_next_edge(backedges, ib, &invokeTypes, &caller);
+            if (caller != NULL && invokeTypes != NULL && jl_is_svec(invokeTypes)) {
+                JL_GC_PROMISE_ROOTED(invokeTypes);
+                related_calls_push(out, jl_svecref(invokeTypes, 0));
+            }
+        }
+        JL_UNLOCK(&m->writelock);
+    }
+    JL_GC_POP();
+    return 1;
+}
+static int related_calls_cached(jl_typemap_entry_t *entry, void *env0)
+{
+    struct related_calls_env *env = (struct related_calls_env*)env0;
+    jl_array_t *out = env->out;
+    JL_GC_PROMISE_ROOTED(out); // (`related_calls`)
+    if (jl_atomic_load_relaxed(&entry->max_world) == ~(size_t)0 && related_calls_of(env, (jl_value_t*)entry->sig))
+        related_calls_push(out, (jl_value_t*)entry->sig);
+    return 1;
+}
+static void related_calls_collect(jl_array_t *out, jl_array_t *ms)
+{
+    htable_t functions;
+    htable_new(&functions, 0);
+    struct related_calls_env env = {out, &functions, 0};
+    for (size_t i = 0; i < jl_array_nrows(ms); i++) {
+        jl_datatype_t *ft = jl_nth_argument_datatype(((jl_method_t*)jl_array_ptr_ref(ms, i))->sig, 1);
+        if (ft == NULL || (ft->name->abstract && ft->name != jl_type_typename))
+            env.any = 1;
+        else
+            ptrhash_put(&functions, ft->name, ft->name);
+    }
+    jl_typemap_visitor(jl_atomic_load_relaxed(&jl_method_table->defs), related_calls_method, (void*)&env);
+    jl_methcache_t *mc = jl_method_table->cache;
+    JL_LOCK(&mc->writelock);
+    jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), related_calls_cached, (void*)&env);
+    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
+    for (size_t i = 1; i < leafcache->length; i += 2) {
+        jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
+        if (entry != NULL && entry != jl_nothing)
+            related_calls_cached((jl_typemap_entry_t*)entry, (void*)&env);
+    }
+    jl_genericmemory_t *missing = jl_method_table->backedges;
+    for (size_t i = 1; i < missing->length; i += 2) {
+        jl_value_t *edges = jl_genericmemory_ptr_ref(missing, i);
+        if (edges == NULL || !jl_is_array(edges))
+            continue;
+        jl_value_t *last = NULL;
+        for (size_t k = 0; k < jl_array_nrows(edges); k += 2) {
+            jl_value_t *call = jl_array_ptr_ref((jl_array_t*)edges, k);
+            if (call != last && related_calls_of(&env, call))
+                related_calls_push(out, call);
+            last = call;
+        }
+    }
+    JL_UNLOCK(&mc->writelock);
+    htable_free(&functions);
+}
+
+// Whether the type names one of `sets`, and whether a type of the member can be in it: it names the member's own name, a
+// name above it, or a name under it. Read from the type alone, so that few calls are asked by subtyping.
+static void call_names(jl_value_t *t, jl_array_t *sets, jl_typename_t *member, int *set, int *memb) JL_NOTSAFEPOINT
+{
+    if (t == NULL || (*set && *memb))
+        return;
+    if (jl_is_unionall(t)) {
+        call_names(((jl_unionall_t*)t)->var->lb, sets, member, set, memb);
+        call_names(((jl_unionall_t*)t)->var->ub, sets, member, set, memb);
+        call_names(((jl_unionall_t*)t)->body, sets, member, set, memb);
+    }
+    else if (jl_is_uniontype(t)) {
+        call_names(((jl_uniontype_t*)t)->a, sets, member, set, memb);
+        call_names(((jl_uniontype_t*)t)->b, sets, member, set, memb);
+    }
+    else if (jl_is_vararg(t)) {
+        call_names(((jl_vararg_t*)t)->T, sets, member, set, memb);
+    }
+    else if (jl_is_datatype(t)) {
+        jl_datatype_t *dt = (jl_datatype_t*)t;
+        for (size_t s = 0; dt->name->open_set && !*set && s < jl_array_nrows(sets); s++) {
+            jl_value_t *Y = jl_unwrap_unionall(jl_array_ptr_ref(sets, s));
+            *set = jl_is_datatype(Y) && ((jl_datatype_t*)Y)->name == dt->name;
+        }
+        for (jl_datatype_t *d = dt; member != NULL && !*memb && d != NULL && d != jl_any_type; d = d->super)
+            *memb = d->name == member;
+        if (member != NULL && !*memb && dt->name->abstract && dt != jl_any_type)
+            for (jl_datatype_t *d = (jl_datatype_t*)jl_unwrap_unionall(member->wrapper); !*memb && d != NULL && d != jl_any_type; d = d->super)
+                *memb = d->name == dt->name;
+        for (size_t i = 0; i < jl_nparams(dt); i++)
+            call_names(jl_tparam(dt, i), sets, member, set, memb);
+    }
+}
+
+// The methods that relate two arguments by a variable, each at the part it takes of each call the membership makes it
+// apply to: a call that names a set of the walk, that the method did not match in the world before and matches now
+// (`Tuple{typeof(convert), Type{Col}, Vector{D}}`, `Tuple{typeof(_setindex!), Array{Union{Nothing,X}}, D, Int}`).
+// Whatever type the variable takes there, the set, an instance of it or a type made of it, the call says it.
+// [method, signature, ...] appended to `out`.
+static void related_call_targets(jl_value_t *member, jl_array_t *sets, size_t max_world, jl_array_t *out)
+{
+    jl_array_t *calls = related_calls;
+    if (calls == NULL || jl_array_nrows(sets) == 0)
+        return;
+    JL_GC_PROMISE_ROOTED(calls);
+    jl_array_t *ms = NULL;
+    jl_value_t *sig = NULL, *call = NULL;
+    JL_GC_PUSH3(&ms, &sig, &call);
+    ms = jl_methods_at_set((jl_typename_t*)jl_emptysvec);
+    if (jl_array_nrows(calls) == 0) {
+        jl_array_ptr_1d_push(calls, jl_nothing);
+        related_calls_collect(calls, ms);
+    }
+    // a member that is a set, or no type with a name, can be in a call under any name
+    jl_value_t *mu = jl_unwrap_unionall(member);
+    jl_typename_t *mname = jl_is_datatype(mu) && !((jl_datatype_t*)mu)->name->open_set ? ((jl_datatype_t*)mu)->name : NULL;
+    for (size_t i = 1; i < jl_array_nrows(calls); i++) {
+        call = jl_array_ptr_ref(calls, i);
+        int set = 0, memb = mname == NULL;
+        call_names(call, sets, mname, &set, &memb);
+        if (!set || !memb)
+            continue;
+        size_t from = jl_array_nrows(out);
+        jl_datatype_t *cft = jl_nth_argument_datatype(call, 1);
+        for (size_t k = 0; k < jl_array_nrows(ms); k++) {
+            jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(ms, k);
+            jl_datatype_t *mft = jl_nth_argument_datatype(m->sig, 1);
+            if (cft != NULL && mft != NULL && cft->name != mft->name && !mft->name->abstract && !cft->name->abstract)
+                continue;
+            if (jl_has_empty_intersection(call, m->sig) || replay_matched_before(call, m, max_world))
+                continue;
+            sig = jl_type_intersection(call, m->sig);
+            int seen = 0;
+            for (size_t j = 0; j < from && !seen; j += 2)
+                seen = jl_array_ptr_ref(out, j) == (jl_value_t*)m && jl_types_egal(jl_array_ptr_ref(out, j + 1), sig);
+            if (seen || sig == jl_bottom_type)
+                continue;
+            jl_array_ptr_1d_push(out, (jl_value_t*)m);
+            jl_array_ptr_1d_push(out, sig);
         }
     }
     JL_GC_POP();
@@ -6467,9 +6701,14 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
         }
         walk_member_new = 1;
     }
-    membership_dispatch_walk_one(member, set_instance, entry_min_world);
+    // the calls the walks below ask (`related_call_targets`): an activation's list, or this membership's
+    jl_array_t *calls = activation_calls;
     jl_array_t *sets = NULL, *derived = NULL, *held = NULL, *unheld = NULL, *dkept = NULL;
-    JL_GC_PUSH5(&sets, &derived, &held, &unheld, &dkept);
+    JL_GC_PUSH6(&sets, &derived, &held, &unheld, &dkept, &calls);
+    if (calls == NULL)
+        calls = jl_alloc_vec_any(0);
+    related_calls = calls;
+    membership_dispatch_walk_one(member, set_instance, entry_min_world);
     sets = jl_alloc_vec_any(0);
     membership_superset_sets(set_instance, entry_min_world, sets);
     // its second part: for a member whose instances are fixed, a set of the closure it was under already gains none of
@@ -6530,6 +6769,7 @@ JL_DLLEXPORT void jl_membership_dispatch_walk(jl_value_t *member, jl_value_t *se
     shadow_cur_member = NULL;
     shadow_cur_set = NULL;
     shadow_cur_class = 0;
+    related_calls = NULL;
     JL_GC_POP();
 }
 
@@ -6675,8 +6915,8 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
     // the methods whose lower bound the member meets (C-162): the membership adds the set's types under them
     jl_array_t *lbt = (jl_array_t*)(gc[10] = (jl_value_t*)jl_alloc_vec_any(0));
     lower_bound_targets(member, entry_min_world, targets, lbt);
-    // the methods with a variable bound by an argument's parameters (`_setindex!(::Array{T}, ::T, ::Int)`), each at
-    // the signature where the membership makes it apply: [method, signature, ...] after the methods at a set
+    // the methods that relate two arguments by a variable (`_setindex!(::Array{T}, ::T, ::Int)`), each at the calls the
+    // membership makes it apply to: [method, signature, ...] after the methods at a set
     jl_array_t *vt = (jl_array_t*)(gc[11] = (jl_value_t*)jl_alloc_vec_any(0));
     jl_array_t *vsets = sets;
     if (!clear_only) {
@@ -6703,15 +6943,18 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
             jl_value_t *Y = jl_array_ptr_ref(vsets, k);
             jl_array_ptr_set(one, 0, Y);
             size_t before = jl_array_nrows(vt);
-            bound_variable_targets(member, one, vt);
+            related_call_targets(member, one, max_world, vt);
             int older = in_list(older_sets, Y);
             for (size_t e = before; e < jl_array_nrows(vt); e += 2)
                 jl_array_ptr_1d_push(vflags, older ? jl_true : jl_false);
         }
         gc[2] = NULL;
     }
-    else {
+    else if (clear_only) {
         bound_variable_targets(member, vsets, vt);
+    }
+    else {
+        related_call_targets(member, vsets, max_world, vt);
     }
     size_t ntargets = jl_array_nrows(targets);
     size_t nall = ntargets + jl_array_nrows(vt) / 2;
