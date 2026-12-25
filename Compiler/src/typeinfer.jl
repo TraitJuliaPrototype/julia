@@ -2217,7 +2217,11 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         for w in worlds
             w > latest && (latest = w)
         end
+        # (code inferred while the program was loaded read its sets before they had a member: these reads are the first round's too, so
+        # that code is inferred again)
+        met = closed_tables().no_member_met
         closed_used_reset!()
+        closed_tables().no_member_met = met
         closed_note_runtime!()
         # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`), a setting of its mode
         b = closed_build_state()
@@ -2229,7 +2233,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     rounds = 0
     while true
         # (a closed build's rounds: see below)
-        empty!(closed_tables().candidate_counts)
         empty!(closed_tables().task_functions)
         empty!(closed_tables().made_again)
         invokelatest_queue = CompilationQueue(;
@@ -2287,6 +2290,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         end
         again || break
         rounds += 1
+        empty!(closed_tables().candidate_counts)
         stale = IdSet{Any}()
         closed_build_reinfer!(latest, stale)
         closed_invalidate_callers!(codeinfos, stale, latest)
@@ -2342,7 +2346,6 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
 
-    trim_mode == TRIM_NO || closed_drop_forgotten!()
     if trim_mode != TRIM_NO && trim_mode != TRIM_UNSAFE
         verify_typeinf_trim(codeinfos, trim_mode == TRIM_UNSAFE_WARN)
     end

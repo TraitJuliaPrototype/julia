@@ -360,6 +360,21 @@ taken_call(@nospecialize(info::CallInfo)) =
     info isa ApplyCallInfo ? taken_answers!(Any[], info.call) :
     info isa UnionSplitApplyCallInfo ? (out = Any[]; for x in info.infos; taken_answers!(out, x.call); end; out) : taken_answers!(Any[], info)
 
+# Whether a call is given a value of a set that its inference met with no member: there is no such value yet, and the call was inferred at
+# the set itself, where any method of any member may apply. So it takes no answer and gives no value. Once the set has a member, the
+# code is inferred again: a build infers all code with a call at a set, a check what read the set's members
+function forgotten_no_member(r::ForgottenReader, args::Vector{Any})
+    t = closed_tables()
+    read = closed_active() isa ClosedCheck ? get(t.members_read, r.result.linfo, nothing) : t.candidate_counts
+    read === nothing && return false
+    for x in args
+        x isa Expr && continue
+        c = get(read, forgotten_type(r, x), nothing)
+        (c === 0 || c isa Vector{Any} && isempty(c)) && return true
+    end
+    return false
+end
+
 # the places of a taken answer's result: its instance's, and a constant's frame's own
 function forgotten_results!(out::Vector{Any}, r::ForgottenReader, a::TakenAnswer)
     push!(out, forgotten_site!(r, a.mi, 0, a.rt))
@@ -435,8 +450,9 @@ function forgotten_origins!(out::Vector{Any}, r::ForgottenReader, @nospecialize(
         elseif info isa SplitCallInfo && info.rt isa Type && closed_typed_by_set(info.rt)
             push!(out, T)               # (its branches' results are forgotten at the declared result, a set's place)
         else
-            as = f isa Builtin && row !== nothing ? Any[] : taken_call(info)
-            if !isempty(as)
+            none = forgotten_no_member(r, args)
+            as = none || f isa Builtin && row !== nothing ? Any[] : taken_call(info)
+            if none || !isempty(as)
             elseif f isa Builtin && f in CLOSED_TYPES
                 push!(out, forgotten_types!(r, f))
             elseif f isa Builtin ? !(f in CLOSED_CALLS) || called_builtin(r, f, args) :
@@ -867,7 +883,8 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
     info = ir[SSAValue(idx)][:info]
     T = forgotten_type(r, SSAValue(idx))
     row = f isa Builtin ? get(CLOSED_STORES, f, nothing) : nothing
-    for a in taken_answers!(Any[], info)
+    none = forgotten_no_member(r, args)
+    for a in (none ? Any[] : taken_answers!(Any[], info))
         a = a::TakenAnswer
         x = a.answer
         if x isa InferenceResult
@@ -889,7 +906,7 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
         end
         return nothing
     end
-    as = taken_call(info)
+    as = none ? Any[] : taken_call(info)
     if f === Core._apply_iterate
         for k in 4:length(args)
             forgotten_applied!(r, args[k])
@@ -1018,8 +1035,6 @@ function read_forgotten!(ir::IRCode, result::InferenceResult)
         forgotten_type!(r, rt, P)
     end
     out.read = true
-    # (a build leaves its image without them: `closed_drop_forgotten!`)
-    closed_active() isa ClosedCheck || push!(closed_build_state().forgotten, result)
     return nothing
 end
 
@@ -1544,35 +1559,4 @@ function closed_missed_set(@nospecialize(T), world::UInt)
     finally
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
-end
-
-# A build's image is left without them: they are the build's alone
-function closed_drop_forgotten!()
-    b = closed_build_state()
-    for result in b.forgotten
-        result = result::InferenceResult
-        f = forgotten_of(result)
-        f === nothing && continue
-        empty!(f.notes)
-        empty!(f.answers)
-        isdefined(result, :ci) && drop_analysis_result!(result.ci, f)
-    end
-    empty!(b.forgotten)
-    return nothing
-end
-function drop_analysis_result!(ci::CodeInstance, @nospecialize(gone))
-    kept = Any[]
-    r = ci.analysis_results
-    while r isa AnalysisResults && isdefined(r, :next)
-        r.result === gone || push!(kept, r.result)
-        r = r.next
-    end
-    new = NULL_ANALYSIS_RESULTS
-    while !isempty(kept)
-        new = AnalysisResults(pop!(kept), new)
-    end
-    # (the field is constant for all but the runtime, as it was set once, with the code)
-    i = ccall(:jl_field_index, Cint, (Any, Any, Cint), CodeInstance, :analysis_results, 1)
-    ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), ci, i, new)
-    return nothing
 end

@@ -617,7 +617,6 @@ mutable struct ClosedBuild
     mode::CompileMode
     output::Bool
     tables::ClosedTables
-    forgotten::Vector{Any}          # the answers whose code instances hold what they forget (`closed_drop_forgotten!`)
 end
 
 # The check or build this task has in progress, or `nothing`: what a closed rule reads where it has no interpreter (the
@@ -637,7 +636,7 @@ const CLOSED_BUILD_STATE = RefValue{Union{Nothing,ClosedBuild}}(nothing)
 function closed_build_state()
     b = CLOSED_BUILD_STATE[]
     b === nothing || return b
-    b = ClosedBuild(program_mode(nothing; policy = :method, record = :none), false, ClosedTables(), Any[])
+    b = ClosedBuild(program_mode(nothing; policy = :method, record = :none), false, ClosedTables())
     CLOSED_BUILD_STATE[] = b
     return b
 end
