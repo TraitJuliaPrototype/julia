@@ -80,10 +80,10 @@ inliner branches over them; the last branch is the dynamic call. Each branch's r
 be a `rt`, the declared result, is asserted to it.
 
 The split records no edges of its own: its result is the declared result, as an operation's call
-that is not split (`DeclaredResultInfo`) records none. The inliner records the edge of each branch it
-makes a static call or inlines; a branch called through a `:caller_world` pointer, and the table,
-dispatch in the caller's world and record none, so an invalidation below a candidate stops there
-(open issue 167).
+that is not split (`DeclaredResultInfo`) records none. The inliner records the edges of each branch it
+makes a static call or inlines, as an ordinary call's at the branch's type (`split_case_edges!`); a
+branch called through a `:caller_world` pointer, and the table, dispatch in the caller's world and
+record none, so an invalidation below a candidate stops there (open issue 167).
 """
 struct SplitCallInfo <: CallInfo
     info::CallInfo

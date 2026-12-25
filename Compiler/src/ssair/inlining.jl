@@ -1770,7 +1770,7 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
             end
             # a branch called through a `:caller_world` pointer dispatches in the caller's world: no edge
             pointer && item isa InvokeCase && continue
-            split_case_edge!(state.edges, item, estate.edges)
+            split_case_edges!(state.edges, (info::SplitCallInfo).info, c.sig, item, estate.edges)
         end
     end
     # in a closed build (compiler §7.6) the split is over every member: past its branches the call
@@ -1801,11 +1801,22 @@ function split_inline_leaf(item::InliningTodo)
     return true
 end
 
-# the edge of a split's branch that is inlined or stays a direct call (compiler §7.2). An inlined
-# branch names the CodeInstance whose code it inlined, where the case's own edges have it, as an
-# ordinary inlined call does: the caller rests on that code, not on every code its instance may get
-# (compiler §3.2)
-function split_case_edge!(edges::Vector{Any}, @nospecialize(item), caseedges::Vector{Any})
+# The edges of a split's branch that is inlined or stays a direct call (compiler §7.2): those of an ordinary call at the
+# branch's type `sig`. First its lookup's, with what the lookup rests on: a method defined later that takes the call, or
+# a membership that brings one back, ends the caller. The split's call records no lookup, since its other branches
+# dispatch in the caller's world, and the edge to the code alone is an `invoke`'s, at the method's signature, which only
+# that method's end breaks. Then the code's: an inlined branch names the CodeInstance whose code it inlined, where the
+# case's own edges have it: the caller rests on that code, not on every code its instance may get (compiler §3.2)
+function split_case_edges!(edges::Vector{Any}, @nospecialize(info::CallInfo), @nospecialize(sig), @nospecialize(item),
+                           caseedges::Vector{Any})
+    info isa ConstCallInfo && (info = info.call)
+    if info isa UnionSplitInfo
+        for lookup in info.split
+            lookup_has_match(lookup, sig) && (add_edges!(edges, lookup); break)
+        end
+    else
+        add_edges!(edges, info)
+    end
     if item isa InliningTodo
         ci = nothing
         for e in caseedges
@@ -1821,6 +1832,13 @@ function split_case_edge!(edges::Vector{Any}, @nospecialize(item), caseedges::Ve
         add_inlining_edge!(edges, item.edge)
     end
     return nothing
+end
+
+function lookup_has_match(lookup::MethodMatchInfo, @nospecialize(sig))
+    for match in lookup.results
+        match.spec_types === sig && return true
+    end
+    return false
 end
 
 function handle_match!(cases::Vector{InliningCase},
