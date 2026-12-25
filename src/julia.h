@@ -393,7 +393,7 @@ typedef struct _jl_method_t {
     jl_value_t *declared_result;
     uint8_t declared_covers;
     // the policy flag (compiler §2.2), bits 0-1: 0 as its module says, 1 a boundary, 2 always facts;
-    // fully typed mode (compiler §2.7): 4 warn, 8 enforce
+    // fully typed mode (compiler §2.7): 4 warn, 8 enforce; 16 defined after its module's check passed
     uint8_t facts;
 
 // hidden fields:
