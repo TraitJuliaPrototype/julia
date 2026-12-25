@@ -27,7 +27,28 @@ concrete member; or a closure's call at kinds.
 """
 is_fact_sig(@nospecialize(T), max_union_splitting::Int = FACT_UNION_SPLITTING) =
     T isa DataType && (isdispatchtuple(T) || owner_only_call(T) || fact_splits_ok(T, max_union_splitting) || vararg_fact(T) ||
-    (T <: Tuple && length(T.parameters) >= 1 && is_closure_type(T.parameters[1]) && kinds_ok(T.parameters)))
+    (T <: Tuple && length(T.parameters) >= 1 && is_closure_type(T.parameters[1]) && kinds_ok(T.parameters)) || (TUPLE_PROXY[] != 0 && tuple_proxy_fact(T)))
+
+# TEST BUILD ONLY (stage price, not merged). A proxy of a rule not in the design: a tuple is Julia's own, whatever it holds, so a call of
+# a function of Julia's at a tuple whose elements' types are not known is a fact. 1: reading a tuple (`t[i]`, destructuring); 2: any function of Base.
+const TUPLE_PROXY = RefValue{Int}(0)
+function tuple_proxy_fact(@nospecialize(T))
+    T <: Tuple || return false
+    ps = T.parameters
+    length(ps) >= 2 && ps[1] isa DataType || return false
+    F = ps[1]
+    if TUPLE_PROXY[] == 1
+        (F === typeof(getindex) || F.name.name === :indexed_iterate || F.name.singletonname === :indexed_iterate) || return false
+    else
+        F.name.module === typeof(getindex).name.module || return false
+    end
+    for i in 2:length(ps)
+        p = ps[i]
+        isvarargtype(p) && return false
+        (isdispatchelem(p) && !iskindtype(p)) || p <: Tuple || return false
+    end
+    return true
+end
 
 """
 Whether `F` (a function's type) is owner-only (compiler §1.2; facts §1): only its owner may define its

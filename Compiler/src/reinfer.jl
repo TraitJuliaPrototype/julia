@@ -8,6 +8,9 @@ using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
 using .Core: CodeInstance, MethodInstance, MethodTable
 
 const CI_FLAGS_NATIVE_CACHE_VALID = 0b1000
+const SKIP_DEEP = RefValue{Int}(0)     # 1: skip; 2: count only
+const SKIPPED = RefValue{Int}(0)
+const VALIDATED = RefValue{Int}(0)
 const WORLD_AGE_REVALIDATION_SENTINEL::UInt = 1
 const _jl_debug_method_invalidation = RefValue{Union{Nothing,Vector{Any}}}(nothing)
 debug_method_invalidation(onoff::Bool) =
@@ -206,6 +209,17 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
             push!(workspace.stack, initial.codeinst)
             depth = length(workspace.stack)
             workspace.visiting[initial.codeinst] = depth
+
+            # TEST BUILD ONLY (stage price, not merged; the bigger-picture review's experiment 1f): code that rests on facts is not validated
+            if SKIP_DEEP[] != 0
+                deep = (initial.codeinst.flags & 0x10) != 0x00
+                deep ? (SKIPPED[] += 1) : (VALIDATED[] += 1)
+                if deep && SKIP_DEEP[] == 1
+                    workspace.result_states[current_depth] = VerifyMethodResultState(depth, validation_world, validation_world)
+                    workspace.work_states[current_depth] = VerifyMethodWorkState(depth, work.cause, 1, :cleanup)
+                    continue
+                end
+            end
 
             # unable to backdate before require_world, since Bindings are not able to track that information
             minworld, maxworld = get_require_world(), validation_world
