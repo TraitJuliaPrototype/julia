@@ -1200,7 +1200,7 @@ function codeinst_as_edge(interp::AbstractInterpreter, sv::InferenceState, @nosp
         max_world = typemax(UInt)
     end
     edges = name_callee_code(interp, mi, Core.svec(sv.edges...), sv.world.valid_worlds)
-    if existing_edge isa CodeInstance
+    if existing_edge isa CodeInstance && !closed_reads_less(sv)
         # return an existing_edge, if the existing edge has more restrictions already (more edges and narrower worlds)
         if existing_edge.min_world >= min_world &&
            existing_edge.max_world <= max_world &&
