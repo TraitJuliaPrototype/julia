@@ -524,7 +524,7 @@ static jl_module_t *jl_new_module__(jl_sym_t *name, jl_module_t *parent)
     // a submodule takes its parent's policy and options (compiler §2.1)
     m->facts = parent != NULL && parent != m ? parent->facts : 0;
     jl_atomic_store_relaxed(&m->policy_read, 0);
-    m->trait_options = parent != NULL && parent != m ? parent->trait_options & ~JL_MODULE_LIBRARY : 0;
+    m->trait_options = parent != NULL && parent != m ? parent->trait_options & ~(JL_MODULE_LIBRARY | JL_MODULE_CHECKED) : 0;
     m->file = jl_empty_sym;
     m->line = 0;
     m->hash = parent == NULL ? bitmix(name->hash, jl_module_type->hash) :
@@ -832,6 +832,25 @@ JL_DLLEXPORT int jl_method_fully_typed(jl_method_t *m) JL_NOTSAFEPOINT
     uint8_t o = m->module->trait_options;
     return (o & 32) ? 2 : (o & 16) ? 1 : 0;
 }
+// Whether the method's code asks at its run where it holds a run-time site (compiler §2.7): the mode, but 0 where its
+// module's check has passed. Full typing is settled there, and the mark stays, for the checks and builds that read it. A
+// method's own mode, and a method defined after the check that no check of its own passed, ask as before.
+JL_DLLEXPORT int jl_method_asks_at_run(jl_method_t *m) JL_NOTSAFEPOINT
+{
+    if (!(m->facts & (4 | 8 | JL_METHOD_AFTER_CHECK)) && (m->module->trait_options & JL_MODULE_CHECKED))
+        return 0;
+    return jl_method_fully_typed(m);
+}
+// the module's package check passed (the library says so at the module's end)
+JL_DLLEXPORT void jl_set_module_checked(jl_module_t *self)
+{
+    self->trait_options |= JL_MODULE_CHECKED;
+}
+// a method defined in such a module later, whose own check, where it is defined, passed
+JL_DLLEXPORT void jl_set_method_checked(jl_method_t *m)
+{
+    m->facts &= (uint8_t)~JL_METHOD_AFTER_CHECK;
+}
 // The trait language's scope options (compiler §2.1), as bits: 1 bounded, 2 no_pirates; fully typed
 // mode 16 warn, 32 enforce; 64 owner_only (compiler §1.2: the functions the module neither exports nor
 // declares public take methods from their owner only).
@@ -846,7 +865,7 @@ JL_DLLEXPORT void jl_set_module_trait_option(jl_module_t *self, int bit, int val
 }
 JL_DLLEXPORT int jl_get_module_trait_options(jl_module_t *m)
 {
-    return m->trait_options & ~JL_MODULE_LIBRARY;
+    return m->trait_options & ~(JL_MODULE_LIBRARY | JL_MODULE_CHECKED);
 }
 // The library's module (compiler §10.1): the module whose `__init__` installs the hooks the compiler calls declares
 // itself so in its definition. The mark travels with the module into its image. Where a process writes an output that

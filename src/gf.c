@@ -4260,6 +4260,7 @@ struct _typename_invalidate_backedge {
     int invalidated;
     jl_method_t *skip; // a membership's replay: the replayed method, whose own entry is live in the table; else NULL
     int removal;       // a membership taken back (compiler §5.5): a call exactly at the member's signature ends
+    int laid_over;     // a method of another table than Julia's: code of Julia's own (its owner is `nothing`) looks nothing up there
 };
 
 static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *env0)
@@ -4284,6 +4285,11 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
     for (i = 1; i < na; i += 2) {
         jl_value_t *backedgetyp = d[i - 1];
         JL_GC_PROMISE_ROOTED(backedgetyp);
+        if (env->laid_over && ((jl_code_instance_t*)d[i])->owner == jl_nothing) {
+            d[ins++] = d[i - 1];
+            d[ins++] = d[i - 0];
+            continue;
+        }
         int missing = 0;
         void *answer = once ? ptrhash_get(&asked, backedgetyp) : HT_NOTFOUND;
         if (answer != HT_NOTFOUND) {
@@ -5320,7 +5326,7 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
         struct could_cache_env cenv = {type, method, max_world};
         membership_visit_function(jl_atomic_load_relaxed(&mc->cache), could_search, world, could_lower_mt_cache, &cenv);
     }
-    struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL};
+    struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL, 0, mt != jl_method_table};
     invalidate_missing_backedges(&typename_env);
     invalidated |= typename_env.invalidated;
     if (oldmi && jl_array_nrows(oldmi))
