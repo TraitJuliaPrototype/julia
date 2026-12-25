@@ -2940,39 +2940,51 @@ static int sig_var_bound_elsewhere(jl_datatype_t *tt, jl_tvar_t *v)
     return 0;
 }
 // The places of the variable `v` in `t`: counted in *fixes where an argument's type says what the variable is (a
-// parameter: `Type{T}`, `Array{T}`), in *takes where the types under the variable count (an argument's type itself, a
-// union's component, a tuple's element, a bound: `Vector{<:T}`).
-static void sig_var_places(jl_value_t *t, jl_value_t *v, int inparam, int *fixes, int *takes) JL_NOTSAFEPOINT
+// parameter: `Type{T}`, `Array{T}`), in *takes where the types under a set count: an argument's type itself, a union's
+// component, a tuple's element, a bound (`Vector{<:T}`), and a parameter that its type's declaration bounds by a set
+// (`Fi{T}` of `struct Fi{E<:Q}`, a type only where `T` is under `Q`).
+enum sig_var_place { PLACE_TAKES, PLACE_FIXES, PLACE_BOUNDED };
+static void sig_var_places(jl_value_t *t, jl_value_t *v, enum sig_var_place at, int *fixes, int *takes) JL_NOTSAFEPOINT
 {
     if (t == NULL)
         return;
     if (t == v) {
-        *(inparam ? fixes : takes) += 1;
+        *(at == PLACE_FIXES ? fixes : takes) += 1;
     }
     else if (jl_is_unionall(t)) {
         jl_tvar_t *w = ((jl_unionall_t*)t)->var;
         if ((jl_value_t*)w == v)
             return; // another binding of the variable
-        sig_var_places(w->lb, v, inparam, fixes, takes);
-        sig_var_places(w->ub, v, inparam, fixes, takes);
-        sig_var_places(((jl_unionall_t*)t)->body, v, inparam, fixes, takes);
+        sig_var_places(w->lb, v, at, fixes, takes);
+        sig_var_places(w->ub, v, at, fixes, takes);
+        sig_var_places(((jl_unionall_t*)t)->body, v, at, fixes, takes);
     }
     else if (jl_is_uniontype(t)) {
-        sig_var_places(((jl_uniontype_t*)t)->a, v, inparam, fixes, takes);
-        sig_var_places(((jl_uniontype_t*)t)->b, v, inparam, fixes, takes);
+        sig_var_places(((jl_uniontype_t*)t)->a, v, at, fixes, takes);
+        sig_var_places(((jl_uniontype_t*)t)->b, v, at, fixes, takes);
     }
     else if (jl_is_vararg(t)) {
-        sig_var_places(((jl_vararg_t*)t)->T, v, inparam, fixes, takes);
+        sig_var_places(((jl_vararg_t*)t)->T, v, at, fixes, takes);
     }
     else if (jl_is_datatype(t)) {
-        for (size_t i = 0; i < jl_nparams(t); i++)
-            sig_var_places(jl_tparam(t, i), v, inparam || !jl_is_tuple_type(t), fixes, takes);
+        int tuple = jl_is_tuple_type(t);
+        jl_value_t *w = tuple ? NULL : ((jl_datatype_t*)t)->name->wrapper;
+        for (size_t i = 0; i < jl_nparams(t); i++) {
+            enum sig_var_place ati = tuple || at == PLACE_BOUNDED ? at : PLACE_FIXES;
+            if (w != NULL && jl_is_unionall(w)) {
+                jl_tvar_t *d = ((jl_unionall_t*)w)->var;
+                if (jl_has_open_set_in(d->ub) || jl_has_open_set_in(d->lb))
+                    ati = PLACE_BOUNDED;
+                w = ((jl_unionall_t*)w)->body;
+            }
+            sig_var_places(jl_tparam(t, i), v, ati, fixes, takes);
+        }
     }
 }
-// Whether a signature relates two places by a variable, the types under it counting at one of them: another place fixes
-// it (`_setindex!(::Array{T}, ::T, ::Int)`, `f(::Type{T}, ::Vector{<:T})`, `f(::Type{T}, ::S) where S<:T`), or takes it
-// too (`f(::T, ::T)`, one type for both: a call at `(X, D)` once `D` is in `X`). Such a method names no set, yet a
-// membership makes it apply to calls whose types name one (compiler §5.5).
+// Whether a signature relates two places by a variable, the types under a set counting at one of them: another place
+// fixes it (`_setindex!(::Array{T}, ::T, ::Int)`, `f(::Type{T}, ::Vector{<:T})`, `f(::Type{T}, ::S) where S<:T`,
+// `f(::Type{T}, ::Fi{T})`), or takes it too (`f(::T, ::T)`, one type for both: a call at `(X, D)` once `D` is in `X`).
+// Such a method names no set, yet a membership makes it apply to calls whose types name one (compiler §5.5).
 static int sig_relates_arguments(jl_value_t *sig) JL_NOTSAFEPOINT
 {
     for (jl_value_t *t = sig; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
@@ -2982,10 +2994,10 @@ static int sig_relates_arguments(jl_value_t *sig) JL_NOTSAFEPOINT
             jl_tvar_t *w = ((jl_unionall_t*)t2)->var;
             if ((jl_value_t*)w == v)
                 continue;
-            sig_var_places(w->lb, v, 0, &fixes, &takes);
-            sig_var_places(w->ub, v, 0, &fixes, &takes);
+            sig_var_places(w->lb, v, PLACE_TAKES, &fixes, &takes);
+            sig_var_places(w->ub, v, PLACE_TAKES, &fixes, &takes);
         }
-        sig_var_places(jl_unwrap_unionall(sig), v, 0, &fixes, &takes);
+        sig_var_places(jl_unwrap_unionall(sig), v, PLACE_TAKES, &fixes, &takes);
         if (takes && fixes + takes > 1)
             return 1;
     }
