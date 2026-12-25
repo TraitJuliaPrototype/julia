@@ -33,18 +33,18 @@ Core.@latestworld
 # The numeric hierarchy and the order (traits §10.1, §10.6): sets of Base's, their operations Base's functions over
 # Base's types, declared here with what `@trait` makes (lowering §2), below. Declared first, so that the equality family's
 # kept forms (next) take `Comparable`'s `isequal` with `Equatable`'s. (`Base.Ordered` names `OrderStyle`'s value.)
-for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike, :Elementary)
+for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :Floatable, :IntegerLike, :FloatLike, :Elementary)
     Core.declare_global(Base, name, false)
 end
 Core.@latestworld
-for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :IntegerLike, :FloatLike, :Elementary)
+for name in (:Additive, :Arithmetic, :Comparable, :Bounded, :Floatable, :IntegerLike, :FloatLike, :Elementary)
     local t = Core._abstracttype(Base, name, Core.svec())
     ccall(:jl_set_open_set, Cvoid, (Any,), t)
     Core._setsuper!(t, Any)
     Core._typebody!(false, t)
     Core.declare_const(Base, name, t)
 end
-public Additive, Arithmetic, Comparable, Bounded, IntegerLike, FloatLike, Elementary
+public Additive, Arithmetic, Comparable, Bounded, Floatable, IntegerLike, FloatLike, Elementary
 Core.@latestworld
 
 """
@@ -217,6 +217,29 @@ _declare_base(write,        (IO, UInt8),               Int,               (), @_
 _declare_base(read,         (IO, Type{UInt8}),         UInt8,             (), @__LINE__)
 _declare_base(unsafe_write, (IO, Ptr{UInt8}, UInt),    Union{Int, UInt},  (), @__LINE__)
 _declare_base(unsafe_read,  (IO, Ptr{UInt8}, UInt),    Nothing,           (), @__LINE__)
+# A stream's properties (`get(io, :compact, false)`): `IO`'s contract states `Any`, for a property holds any value. A reader with a default of
+# a plain value type gets a value of the default's type: what an `IOContext` sets for a key is of the type its readers give, and a type
+# where they give one (`:typeinfo`). A default `nothing` states no type, nor does a tuple: a method of a stream is held to this at each kind
+# of default, and a tuple of any items is no kind of its own.
+_declare_base(haskey,       (IO, Any),                 Bool,              (), @__LINE__)
+_declare_base(get,          (IO, Any, Type),           Type,              (), @__LINE__)
+let T = TypeVar(:T, Union{Number, AbstractString, AbstractChar, Symbol, Module})
+    _declare_base(get,      (IO, Any, T),              T,                 (T,), @__LINE__)
+end
+
+# Text: `string(x)` of any value is a string, its own type where it is one (`string(s::SubString)` is `s`), and `String(s)` of a string a
+# `String`. A string's length, in characters or code units, is an `Int`.
+_declare_base(string,       (Any,),                    AbstractString,    (), @__LINE__)
+_declare_base(String,       (AbstractString,),         String,            (), @__LINE__)
+_declare_base(length,       (AbstractString,),         Int,               (), @__LINE__)
+_declare_base(ncodeunits,   (AbstractString,),         Int,               (), @__LINE__)
+# `isempty` of a container or a string is a test.
+_declare_base(isempty,      (Union{AbstractArray, AbstractDict, AbstractSet, AbstractString},), Bool, (), @__LINE__)
+
+# A copy of an `Array` is one of the same items. Of another array nothing is stated: its copy is what its own `similar` makes.
+let T = TypeVar(:T), N = TypeVar(:N)
+    _declare_base(copy,     (Array{T,N},),             Array{T,N},        (T, N), @__LINE__)
+end
 
 # --- Base's traits: the numeric hierarchy, `Comparable`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
 # lowering §2, §10) ---------------------------------------------------------------------------------------------------
@@ -281,8 +304,8 @@ Additive
     Arithmetic <: Additive
 
 A ring's operations closed over a type (traits §10.6): those of `Additive`, `a * b` with `b` of the same type,
-`one(a)`, and `oftype(a, n::Int)`, the `Int` `n` as a value of the type (which may raise `InexactError`). Laws: `*` is
-commutative; `one(a)` is its identity; `oftype(a, 0) == zero(a)`, `oftype(a, 1) == one(a)`; for the members whose
+`one(a)`, and `oftype(a, n::Int)` and `convert(T, n::Int)`, the `Int` `n` as a value of the type (which may raise `InexactError`); so an `Int`
+is stored in a `Vector{T}`, a field or a result of the type. Laws: `*` is commutative; `one(a)` is its identity; `oftype(a, 0) == zero(a)`, `oftype(a, 1) == one(a)`; for the members whose
 arithmetic is exact, `*` is associative and distributes over `+`. Base's members: `IntegerLike` and `FloatLike`
 members, `Rational` of the integers, `Complex` of the integers, the floats and the rationals. A set of Base's.
 """
@@ -309,12 +332,23 @@ The least and the greatest value of a type (traits §10.6): `typemin(a)`, `typem
 Bounded
 
 """
-    IntegerLike <: All{Arithmetic, Equatable, Comparable}
+    Floatable
+
+A number that has a `Float64`: `Float64(x)`, the nearest one (traits §10.6). It rounds where the type holds more than a `Float64`
+does (`Float64(2^60 + 1)`); a conversion that keeps the value is `ConvertsTo{Float64}`'s. `convert(Float64, x)` is `Float64(x)`, so it is stored
+in a `Vector{Float64}`, a field or a result of that type. `Real` states no such thing: a dual
+number is a `Real` and refuses it, for its derivative would be lost. Base's members: `Bool`, the integers, the floats, `Rational` of the
+integers. It takes no arithmetic with it: write `Float64(x)` first. A set of Base's, exported by the library's BaseTraits.
+"""
+Floatable
+
+"""
+    IntegerLike <: All{Arithmetic, Equatable, Comparable, Floatable}
 
 An integer type's values (traits §10.1): `Arithmetic` (`n + m`, `n - m`, `n * m` with `m` of the same type, `zero(n)`,
 `one(n)`, `oftype(n, 3)`), mixed with an `Int` on either side through Julia's promotion (`n + 1`, a value known as `IntegerLike` only),
-`==` a `Bool` (`Equatable`), the order (`isless`, which sorting calls, `<` and `<=`), `==`, `<` and `<=` also beside an `Int`, `abs`, `iszero`, and `Int(n)` (which may raise
-`InexactError`). `+` wraps at a fixed-width member's width; the laws of the integers over ℤ (`isless(n, n + one(n))`, an
+`==` a `Bool` (`Equatable`), the order (`isless`, which sorting calls, `<` and `<=`), `==`, `<` and `<=` also beside an `Int`, `abs`, `iszero`, `Int(n)` (which may raise
+`InexactError`; so it is stored in a `Vector{Int}`) and `Float64(n)` (`Floatable`). `+` wraps at a fixed-width member's width; the laws of the integers over ℤ (`isless(n, n + one(n))`, an
 order kept by `+`) hold for the members that do not wrap, `BigInt`. Base's members: the fixed-width integers and
 `BigInt` (`Bool` is none: `true + true` is an `Int`). A set of Base's, exported by the library's BaseTraits.
 """
@@ -328,8 +362,10 @@ A floating-point type's values (traits §10.6): `Arithmetic` and what it determi
 - `isnan(a)`, `isfinite(a)`, `isinf(a)`, `iszero(a)`, `sign(a)`, `abs(a)`, `sqrt(a)`, `hypot(a, b)`, `float(a)`, which is `a`;
 - IEEE `a < b` and `a <= b` (a `NaN` compares false), `max` and `min`, also with an `Int` on either side, and `clamp`;
 - `eps(a)`, the gap to the next value, `typemax(a)`, the infinity; `eps(T)` and `typemax(T)` at the type;
-- `oftype(a, x::Float64)`, a literal or a `Float64` as a value of the type (a `Float32` member computes in `Float32`;
-  `x * a` at a `Float64` `x` is no operation: a `Float32`'s product with it is a `Float64`).
+- `oftype(a, x::Float64)` and `convert(T, x::Float64)`, a literal or a `Float64` as a value of the type (a `Float32` member computes
+  in `Float32`); so a `Float64` is stored in a `Vector{T}`, a field or a result of the type;
+- `+`, `-`, `*`, `/`, `max`, `min` with a `Float64` on either side: a value of the type or a `Float64`, the wider of the two (`0.5f0 * 0.5` is a
+  `Float64`, `big(0.5) * 0.5` a `BigFloat`); `==`, `<`, `<=` with a `Float64` on either side, a `Bool`.
 The elementary functions (`exp`, `log`, `sin`) are none: a number has them or not (`Elementary`). `==` is IEEE's, a `Bool`; the order is
 `isless`'s (`NaN` last). Laws: `isnan(a) == !(a == a)`; `eps(a) > zero(a)` where `a` is finite; no value is greater than
 `typemax(a)` but `NaN`; `+` and `*` are commutative, not associative. Base's members: `Float16`, `Float32`, `Float64`,
@@ -375,12 +411,13 @@ end
 # `Self` (traits §10.6: at a value known only by its trait `Self` is not the trait, so two boxes are two members), and
 # none at the type (no object to open) or with a default (the default takes the kept form, a member). `ops`: `(name, f,
 # args, result, forward[, default])`, `args` the arguments as `(name, type)`, the receiver first, each type `:Self`,
-# `:TypeSelf` (`Type{Self}`), the trait's own name, or a type of Base's; `forward` false where the kept forms forward the
+# `:TypeSelf` (`Type{Self}`), the trait's own name, a type of Base's or `:(Type{S})` of one; a result that names `Self` beside another type,
+# `:(Union{Self, Float64})`, is stated in the member's variable, so that a stand-in keeps it; `forward` false where the kept forms forward the
 # function as a family of sets (`isequal`, `typemax`), one method for both; `default` the default's method.
 function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
     xname = nameof(X)
     T = TypeVar(:T, X)
-    ty(s::Symbol) = (s === :Self || s === xname) ? X : s === :TypeSelf ? Type{T} : getglobal(Base, s)
+    ty(s) = (s === :Self || s === xname) ? X : s === :TypeSelf ? Type{T} : s isa Expr ? Type{getglobal(Base, s.args[2])} : getglobal(Base, s)
     for S in supers
         ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), X, S, Base, nothing, :self)
     end
@@ -391,17 +428,18 @@ function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
         default = length(op) >= 6 ? op[6] : nothing
         mark = result === :Self ? 1 : 0
         argtys = Any[]
-        attype = false
+        beside = result isa Expr                       # `Union{Self, S}`: the receiver's position is the member's variable too
+        attype = beside
         rcv = _receiver_position(args, xname)
         for i in 1:length(args)
             an, at = args[i]
             (at === :Self || at === :TypeSelf || (i == rcv && at === xname)) && (mark |= 1 << i)
             at === :TypeSelf && (attype = true)
-            push!(argtys, ty(at))
+            push!(argtys, beside && mark & (1 << i) != 0 && at !== :TypeSelf ? T : ty(at))
         end
-        sig = Tuple{typeof(f), argtys...}
+        sig = Tuple{Core.Typeof(f), argtys...}
         attype && (sig = UnionAll(T, sig))
-        push!(entries, Core.svec(f, sig, attype && result === :Self ? T : ty(result), default, mark))
+        push!(entries, Core.svec(f, sig, beside ? Union{T, getglobal(Base, result.args[3])} : attype && result === :Self ? T : ty(result), default, mark))
         push!(cops, Core.svec(name, f, Core.svec(Any[Core.svec(an, at === :TypeSelf ? :(Type{Self}) : at) for (an, at) in args]...),
                               false, rcv, result, Core.svec(), default !== nothing))
     end
@@ -446,10 +484,15 @@ Core.@latestworld
 _base_trait!(Arithmetic, (Additive,), ((:*, *, ((:a, :Arithmetic), (:b, :Self)), :Self, true),
                                        (:one, one, ((:a, :Arithmetic),), :Self, true),
                                        (:one, one, ((:t, :TypeSelf),), :Self, true),
-                                       (:oftype, oftype, ((:a, :Arithmetic), (:n, :Int)), :Self, true)))
+                                       (:oftype, oftype, ((:a, :Arithmetic), (:n, :Int)), :Self, true),
+                                       (:convert, convert, ((:t, :TypeSelf), (:n, :Int)), :Self, false)))
 Core.@latestworld
 _base_trait!(Comparable, (), ((:isless, isless, ((:a, :Comparable), (:b, :Self)), :Bool, false),
                               (:isequal, isequal, ((:a, :Comparable), (:b, :Self)), :Bool, false)))
+Core.@latestworld
+# (no kept form's method of `Float64` here, as of each operation below that the library forwards)
+_base_trait!(Floatable, (), ((:Float64, Float64, ((:a, :Floatable),), :Float64, false),
+                             (:convert, convert, ((:t, :(Type{Float64})), (:a, :Floatable)), :Float64, false)))
 Core.@latestworld
 _base_trait!(Bounded, (), ((:typemin, typemin, ((:a, :Bounded),), :Self, true),
                            (:typemax, typemax, ((:a, :Bounded),), :Self, false),
@@ -465,17 +508,19 @@ Core.@latestworld
 # loads none dispatches and infers over Base's own methods alone (`hasmethod(+, Tuple{Int, Any})` is a constant). `==` needs
 # none: `Equatable`'s kept forms open at an `Int` on the other side, an `Equatable` too.
 # (`==` beside an `Int` is stated, so that a member has it: Base's own at two types that no method compares is `===`, `false`.)
-_with_int(X::Symbol, fs, result::Symbol, forward::Bool = false) =
-    ((op for f in fs for op in ((nameof(f), f, ((:a, X), (:n, :Int)), result, forward),
-                                (nameof(f), f, ((:n, :Int), (:a, X)), result, false)))...,)
-_base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable),
+_with(S::Symbol, X::Symbol, fs, @nospecialize(result), forward::Bool = false) =
+    ((op for f in fs for op in ((nameof(f), f, ((:a, X), (:n, S)), result, forward),
+                                (nameof(f), f, ((:n, S), (:a, X)), result, false)))...,)
+_with_int(X::Symbol, fs, result::Symbol, forward::Bool = false) = _with(:Int, X, fs, result, forward)
+_base_trait!(IntegerLike, (Arithmetic, Equatable, Comparable, Floatable),
              (_with_int(:IntegerLike, (+, -, *), :IntegerLike, true)...,
               _with_int(:IntegerLike, (<, <=, ==), :Bool)...,
               (:<, <, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:<=, <=, ((:a, :IntegerLike), (:b, :Self)), :Bool, true),
               (:abs, abs, ((:a, :IntegerLike),), :Self, false),
               (:iszero, iszero, ((:a, :IntegerLike),), :Bool, false),
-              (:Int, Int, ((:a, :IntegerLike),), :Int, true)))
+              (:Int, Int, ((:a, :IntegerLike),), :Int, true),
+              (:convert, convert, ((:t, :(Type{Int})), (:a, :IntegerLike)), :Int, false)))
 Core.@latestworld
 _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
              ((:/, /, ((:a, :FloatLike), (:b, :Self)), :Self, true),
@@ -500,6 +545,10 @@ _base_trait!(FloatLike, (Arithmetic, Equatable, Comparable),
               (:hypot, hypot, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               (:float, float, ((:a, :FloatLike),), :Self, false),
               (:oftype, oftype, ((:a, :FloatLike), (:x, :Float64)), :Self, true),
+              (:convert, convert, ((:t, :TypeSelf), (:x, :Float64)), :Self, false),
+              # beside a `Float64` the wider of the two, which is one of them: `Float32` gives a `Float64`, `BigFloat` itself
+              _with(:Float64, :FloatLike, (+, -, *, /, max, min), :(Union{Self, Float64}))...,
+              _with(:Float64, :FloatLike, (<, <=, ==), :Bool)...,
               (:max, max, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               (:min, min, ((:a, :FloatLike), (:b, :Self)), :Self, true),
               _with_int(:FloatLike, (max, min), :Self)...,
@@ -573,8 +622,11 @@ let ints = (uniontypes(BitInteger)..., BigInt), floats = (uniontypes(IEEEFloat).
     member(S, X) = ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), S, X, Base, nothing, :self)
     for T in ints
         member(T, IntegerLike)
+        member(Rational{T}, Floatable)
     end
+    member(Bool, Floatable)
     for T in floats
+        member(T, Floatable)
         member(T, FloatLike)
         member(T, Elementary)
     end
