@@ -60,8 +60,8 @@ hides no method for some.
 struct BuildMethodTable <: MethodTableView
     world::UInt
     mt::MethodTable
-    absences::IdDict{Any,WorldRange}      # the worlds of each absence that a lookup in it relied on (`_findall`): the same few, asked again and again
-    BuildMethodTable(world::UInt, mt::MethodTable) = new(world, mt, IdDict{Any,WorldRange}())
+    absences::IdDict{Any,Pair{Any,WorldRange}}      # each absence that a lookup in it relied on, as listed and with its worlds (`_findall`): the same few, asked again and again
+    BuildMethodTable(world::UInt, mt::MethodTable) = new(world, mt, IdDict{Any,Pair{Any,WorldRange}}())
 end
 
 struct MethodMatchKey
@@ -155,7 +155,7 @@ function findall(@nospecialize(sig::Type), table::BuildMethodTable; limit::Int=-
 end
 
 function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, world::UInt, limit::Int,
-                  absences::Union{Nothing,IdDict{Any,WorldRange}} = nothing)
+                  absences::Union{Nothing,IdDict{Any,Pair{Any,WorldRange}}} = nothing)
     _min_val = RefValue{UInt}(typemin(UInt))
     _max_val = RefValue{UInt}(typemax(UInt))
     _ambig = RefValue{Int32}(0)
@@ -170,15 +170,20 @@ function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, worl
     isa(r, Vector) || return nothing
     worlds = WorldRange(_min_val[], _max_val[])
     if cells !== nothing
-        # the lookup relies on each dropped pair's absence: its result holds only where that does
+        # the lookup relies on each dropped pair's absence, or on no more memberships at it than there are: its result
+        # holds only where that does. A cell with memberships in force lists them, `svec(sig, method...)`
+        listed = Any[]
         for c in cells::SimpleVector
-            held = absences === nothing ? nothing : get(absences, c, nothing)
-            if held === nothing
-                held = absence_worlds(c, world)
-                absences === nothing || (absences[c] = held)
+            known = absences === nothing ? nothing : get(absences, c, nothing)
+            if known === nothing
+                met, held = absence_lookup(c, world)
+                known = Pair{Any,WorldRange}(isempty(met) ? c : svec(c, Any[(m::MethodMatch).method for m in met]...), held)
+                absences === nothing || (absences[c] = known)
             end
-            worlds = intersect(worlds, held::WorldRange)
+            worlds = intersect(worlds, known.second)
+            push!(listed, known.first)
         end
+        cells = svec(listed...)
     end
     return MethodLookupResult(r, worlds, _ambig[] != 0, cells)
 end

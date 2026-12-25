@@ -249,8 +249,8 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         sig = initial.callees[j+1]
                         nmatches = abs(edge)
                         fully_covers = edge > 0
-                        if nmatches == 0 && is_absence_sig(sig)
-                            min_valid2, max_valid2 = verify_absence(sig, world, matches)
+                        if edge <= 0 && is_absence_sig(sig)
+                            min_valid2, max_valid2 = verify_absence(sig, initial.callees, j+2, nmatches, world, matches)
                         else
                             min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches, kept)
                         end
@@ -648,16 +648,25 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
     return minworld[], maxworld[]
 end
 
-# Whether the pair of an absence edge is still absent (compiler §4.8). The lookup reads every membership's method, and many
-# instances rest on one pair: it is made only where no valid instance rests on the pair already.
-function verify_absence(@nospecialize(sig), world::UInt, matches::Vector{Any})
+# Whether an absence edge still holds (compiler §4.8): no membership is in force at its signature beside the `n` it lists,
+# mostly none. The lookup reads every membership's method, and many instances rest on one pair: it is made only where no
+# valid instance rests on the pair's absence already.
+function verify_absence(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, matches::Vector{Any})
     empty!(matches)
-    since = @ccall jl_absence_held_since(sig::Any)::UInt
-    UInt(0) < since ≤ world && return since, typemax(UInt)
+    if n == 0
+        since = @ccall jl_absence_held_since(sig::Any)::UInt
+        UInt(0) < since ≤ world && return since, typemax(UInt)
+    end
     met, worlds = absence_lookup(sig, world)
-    isempty(met) && return worlds.min_world, worlds.max_world
-    append!(matches, Any[(m::Core.MethodMatch).method for m in met])
-    return worlds.min_world, UInt(0)
+    for m in met
+        meth = (m::Core.MethodMatch).method
+        # (a membership declared again, by the package itself or a later one, is the same membership)
+        any(1:n) do k::Int
+            e = expecteds[i+k-1]
+            e === meth || (e::Method).sig == meth.sig
+        end || push!(matches, meth)
+    end
+    return worlds.min_world, isempty(matches) ? worlds.max_world : UInt(0)
 end
 
 # fast-path dispatch_status bit definitions (false indicates unknown)

@@ -805,6 +805,9 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
                 record_field_change((jl_value_t**)&ci->next, (jl_value_t*)kept);
             // inference's results beside the code (the record of its calls, compiler §3.4, the arguments' escapes): only a compiler reads them
             record_field_change((jl_value_t**)&ci->analysis_results, jl_nothing);
+            // what the code rests on: nothing is defined in a trimmed program, so nothing asks, and the edges would keep
+            // methods and types that the program does not use
+            record_field_change((jl_value_t**)&ci->edges, (jl_value_t*)jl_emptysvec);
         }
         if (s->incremental) {
             // make sure we don't serialize other reachable cache entries of foreign methods

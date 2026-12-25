@@ -577,7 +577,7 @@ static void absence_list_add(jl_typename_t *setname, jl_value_t *cell)
 
 // The signature at which a negative of the pair (`member`, the set `set`) is relied on (W-141; compiler
 // §4.8): `Tuple{typeof(implements), Type{<:X}, Type{S}}`, with `Type{<:S}` for a type that is not
-// concrete (an abstract type, a family, a union of the types a lookup dropped), whose negative says
+// concrete (an abstract type, a family, a union of the types a lookup dropped) or a kind (`DataType`), whose negative says
 // that no type under it is in the set. A membership's method that meets it ends the code
 // that recorded it, as a method ends a call that found none. One object per pair in a session, so that
 // a frame's edges compare by identity.
@@ -590,7 +590,8 @@ static jl_value_t *absence_sig(jl_value_t *member, jl_typename_t *setname)
     JL_GC_PUSH5(&tvx, &tvm, &px, &pm, &sig);
     tvx = (jl_value_t*)jl_new_typevar(jl_symbol("X"), jl_bottom_type, setname->wrapper);
     px = jl_apply_type1((jl_value_t*)jl_type_type, tvx);
-    if (abstract_member(member) || !jl_is_concrete_type(member))
+    // (a kind is concrete, and `Type{S}` is under it: the entries for type values, §4.10)
+    if (abstract_member(member) || !jl_is_concrete_type(member) || jl_is_kind(member))
         tvm = (jl_value_t*)jl_new_typevar(jl_symbol("S"), jl_bottom_type, member);
     pm = jl_apply_type1((jl_value_t*)jl_type_type, tvm ? tvm : member);
     jl_value_t *params[3] = {ft, px, pm};
@@ -637,17 +638,11 @@ static jl_value_t *membership_absence(jl_value_t *member, jl_value_t *set)
     JL_GC_POP();
     return sig;
 }
-// The cell of a pair that code relies on being absent. An edge that names a pair says that the pair is absent (a valid
-// instance that rests on it is the proof: jl_absence_held_since), so a pair met in the query world gets the cell of every
-// membership of the set, which says only that none was added.
+// The cell of the memberships that code relies on, of the types under `member` in the set: no more are in force than the
+// code was compiled with. Mostly there is none, and the pair is absent. Who records the cell lists those in force beside it
+// (add_absence_edge!), and an image's validation compares them.
 JL_DLLEXPORT jl_value_t *jl_membership_final_cell(jl_value_t *member, jl_value_t *set)
 {
-    jl_typename_t *setname = jl_is_typename(set) ? (jl_typename_t*)set : ((jl_datatype_t*)jl_unwrap_unionall(set))->name;
-    size_t world = jl_membership_query_world();
-    if (world == 0)
-        world = jl_atomic_load_acquire(&jl_world_counter);
-    if (member != (jl_value_t*)jl_any_type && intersection_met(member, setname, world))
-        member = (jl_value_t*)jl_any_type;
     return membership_absence(member, set);
 }
 
