@@ -5057,6 +5057,32 @@ static int could_lower_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
     return 1;
 }
 
+// What a cache holds of the instances `oldmi`, which the new method shadows, ends
+static void method_cache_shadow(jl_methcache_t *mc, jl_array_t *oldmi, jl_typemap_entry_t *newentry, size_t max_world)
+{
+    // drop leafcache and search mc->cache and drop anything that might overlap with the new method
+    // this is very cheap, so we don't mind being very conservative at over-approximating this
+    struct invalidate_mt_env mt_cache_env;
+    mt_cache_env.max_world = max_world;
+    mt_cache_env.shadowed = oldmi;
+    mt_cache_env.newentry = newentry;
+    mt_cache_env.stats = NULL;
+
+    jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
+    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
+    size_t i, l = leafcache->length;
+    for (i = 1; i < l; i += 2) {
+        jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
+        if (entry) {
+            while (entry != jl_nothing) {
+                jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
+                entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
+            }
+        }
+    }
+    jl_atomic_store_relaxed(&mc->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
+}
+
 void jl_method_table_activate(jl_typemap_entry_t *newentry)
 {
     JL_TIMING(ADD_METHOD, ADD_METHOD);
@@ -5218,31 +5244,16 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
     struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL};
     invalidate_missing_backedges(&typename_env);
     invalidated |= typename_env.invalidated;
-    if (oldmi && jl_array_nrows(oldmi)) {
-        // drop leafcache and search mc->cache and drop anything that might overlap with the new method
-        // this is very cheap, so we don't mind being very conservative at over-approximating this
-        struct invalidate_mt_env mt_cache_env;
-        mt_cache_env.max_world = max_world;
-        mt_cache_env.shadowed = oldmi;
-        mt_cache_env.newentry = newentry;
-        mt_cache_env.stats = NULL;
-
-        jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
-        jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-        size_t i, l = leafcache->length;
-        for (i = 1; i < l; i += 2) {
-            jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
-            if (entry) {
-                while (entry != jl_nothing) {
-                    jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
-                    entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
-                }
-            }
-        }
-        jl_atomic_store_relaxed(&mc->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
-    }
+    if (oldmi && jl_array_nrows(oldmi))
+        method_cache_shadow(mc, oldmi, newentry, max_world);
     JL_UNLOCK(&mc->writelock);
     JL_GC_POP(); // could_search
+    }
+    if (mt != jl_method_table && oldmi && jl_array_nrows(oldmi)) {
+        // a lookup in another table is kept in that table's own cache
+        JL_LOCK(&mt->cache->writelock);
+        method_cache_shadow(mt->cache, oldmi, newentry, max_world);
+        JL_UNLOCK(&mt->cache->writelock);
     }
     if (invalidated && _jl_debug_method_invalidation) {
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)method);
