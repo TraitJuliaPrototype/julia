@@ -85,6 +85,15 @@ struct AnalysisResults
 end
 const NULL_ANALYSIS_RESULTS = AnalysisResults(nothing)
 
+# What an answer of inference rests on that no edge names (compiler §7.6): what it read of a closed program. One value for each
+# kind, set or type; `closed_note!` says what each kind means where the answer is held
+struct AnswerNote
+    kind::Symbol
+    subject::Any
+    value::Any
+    AnswerNote(kind::Symbol, @nospecialize(subject), @nospecialize(value)) = new(kind, subject, value)
+end
+
 """
     result::InferenceResult
 
@@ -111,6 +120,7 @@ mutable struct InferenceResult
     analysis_results::AnalysisResults # AnalysisResults with e.g. result::ArgEscapeCache if optimized, otherwise NULL_ANALYSIS_RESULTS
     is_src_volatile::Bool             # `src` has been cached globally as the compressed format already, allowing `src` to be used destructively
     tombstone::Bool
+    notes::Union{Nothing,Vector{AnswerNote}} # of an answer with no code of its own: who takes the answer takes them (`take_notes!`)
 
     #=== uninitialized fields ===#
     ci::CodeInstance                  # CodeInstance if this result may be added to the cache
@@ -121,7 +131,7 @@ mutable struct InferenceResult
         ipo_effects = effects = Effects()
         analysis_results = NULL_ANALYSIS_RESULTS
         return new(mi, argtypes, overridden_by_const, result, exc_result, src,
-            valid_worlds, ipo_effects, effects, analysis_results, #=is_src_volatile=#false, false)
+            valid_worlds, ipo_effects, effects, analysis_results, #=is_src_volatile=#false, #=tombstone=#false, #=notes=#nothing)
     end
 end
 function InferenceResult(mi::MethodInstance, 𝕃::AbstractLattice=fallback_lattice)
@@ -534,8 +544,8 @@ mutable struct ClosedCheck
     # a program's check: the owner of its code that holds for every program checked against the same Base, which is the
     # table of the build's replacements itself, or `nothing`: every code is the check's own (§7.6)
     kept::Union{Nothing,MethodTable}
-    # the instances whose inference used what holds for this program alone, and the results of such frames that are not
-    # cached (`note_reads_program!`): their code, and what rests on it, is not kept (`closed_keep!`)
+    # the instances whose inference used what holds for this program alone (`note_reads_program!`): their code, and what
+    # rests on it, is not kept (`closed_keep!`)
     reads::IdSet{Any}
     # frames in progress with a call that is consistent only because the program's memberships are final (`program_consistent!`)
     consistent::IdSet{Any}
@@ -547,6 +557,9 @@ mutable struct ClosedCheck
     # whose types were limited: `svec(instance, edges)`. With them the check's code says all that a question's inference went
     # through, and so whether code kept from another question hid a recursion from it
     uncached::Vector{Any}
+    # of these, the instances inferred at their own types that got no code because a recursion above them was limited: an
+    # inference that begins with nothing gives them none either
+    limited::IdSet{Any}
     function ClosedCheck(unopt::Bool)
         c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
@@ -557,6 +570,7 @@ mutable struct ClosedCheck
         c.made = Any[]
         c.noted = nothing
         c.uncached = Any[]
+        c.limited = IdSet{Any}()
         return c
     end
 end

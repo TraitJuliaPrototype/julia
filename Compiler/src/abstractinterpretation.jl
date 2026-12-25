@@ -1495,12 +1495,8 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
     end
     # a check kept between calls replays the note while the code that holds it holds (open issue 258)
     if interp isa NativeInterpreter && interp.mode.owner isa ClosedCheck && sv isa AbsIntState
-        mi = frame_instance(closed_holding_frame(sv))
-        if mi isa MethodInstance
-            v = get!(() -> Any[], (interp.mode.owner::ClosedCheck).results, mi)
-            for x in notes
-                push!(v, x, P)
-            end
+        for x in notes
+            closed_note!(sv, AnswerNote(:result, x, P))
         end
     end
     n = closed_tables().used_pairs
@@ -1824,65 +1820,105 @@ end
 # at a set checked at its definition saw none. The instances whose inference met an operation's call
 # at a set are noted here, and inferred again when the build compiles, with every member
 # (`closed_build_reinfer!`).
-# Where the frame's result is not cached (a constant's inference, an IR's), also the nearest caller whose result is:
-# its code holds the result, and a check that keeps its code infers it again only so (`closed_holding_frame`).
 function note_closed_operation!(sv::AbsIntState)
     note_reads_program!(sv, :members)
-    closed_note_holders!(mi -> push!(closed_tables().operation_instances, mi), sv)
+    closed_note!(sv, AnswerNote(:operation, nothing, nothing))
     return nothing
 end
-function closed_note_holders!(note!, sv::AbsIntState)
+# `sv`'s inference read something of the closed program that no edge names. The note belongs to the answer: to the code of the
+# frame, or, where the frame's result gets no code (a constant's inference, an IR's), to that result, and so to its nearest
+# caller whose result does, whose code holds what the frame found. A caller that takes such a result later, from the inference
+# cache, takes its notes (`take_notes!`): every kind is handed on alike, and `closed_hold_note!` alone tells the kinds apart.
+function closed_note!(sv::AbsIntState, note::AnswerNote)
     frame = sv
     while true
-        mi = frame_instance(frame)
-        mi isa MethodInstance && note!(mi)
-        (frame isa InferenceState && is_cached(frame)) && break
-        frame = frame_parent(frame)
-        frame === nothing && break
+        parent = frame_parent(frame)
+        holds = parent === nothing || frame isa InferenceState && is_cached(frame)
+        closed_hold_note!(frame, note, holds)
+        holds && break
+        frame isa InferenceState && add_note!(frame.result, note)
+        frame = parent
+    end
+    return nothing
+end
+function add_note!(result::InferenceResult, note::AnswerNote)
+    notes = result.notes
+    notes === nothing && (notes = result.notes = AnswerNote[])
+    for n in notes
+        n.kind === note.kind && n.subject === note.subject && n.value === note.value && return nothing
+    end
+    push!(notes, note)
+    return nothing
+end
+# `sv` takes an answer that another frame's inference found and that has no code of its own to name in an edge
+function take_notes!(sv::AbsIntState, answer::InferenceResult)
+    notes = answer.notes
+    notes === nothing || for note in notes
+        closed_note!(sv, note)
+    end
+    return nothing
+end
+# What a note means at a frame it reaches, by its kind: at the frame that holds the answer (`holds`), and at those between it and
+# the frame that read, whose instances have code of their own at wider types, which is inferred again with them.
+# - `:operation`: it met an operation's call or a split; its instance is inferred again where a set grows (`closed_build_reinfer!`)
+# - `:members`, a set and its members as read: inferred again where the set has others (`closed_outgrown`)
+# - `:no_member`: it met a split with no member before that is a fact
+# - `:result`, a type or a site and the place it flows to: replayed while the code holds (`closed_check(…; keep)`)
+# - `:program`, with why: the answer is this program's alone (`closed_keep!`)
+function closed_hold_note!(frame::AbsIntState, note::AnswerNote, holds::Bool)
+    mi = frame_instance(frame)
+    mi isa MethodInstance || return nothing
+    kind = note.kind
+    t = closed_tables()
+    if kind === :operation
+        push!(t.operation_instances, mi)
+    elseif kind === :members
+        read = get!(() -> IdDict{Any,Vector{Any}}(), t.members_read, mi)
+        # (the fewest members read count: another frame of the instance, or an answer it takes, may have read them earlier)
+        cands = note.value::Vector{Any}
+        old = get(read, note.subject, nothing)
+        (old === nothing || length(cands) < length(old)) && (read[note.subject] = cands)
+    elseif kind === :no_member
+        push!(t.no_member_read, mi)
+    elseif holds && frame isa InferenceState
+        c = cache_owner(frame.interp)
+        c isa ClosedCheck || return nothing
+        if kind === :result
+            v = get!(() -> Any[], c.results, mi)
+            for k in 1:2:length(v)-1
+                v[k] === note.subject && v[k+1] === note.value && return nothing
+            end
+            push!(v, note.subject, note.value)
+        elseif c.kept !== nothing && is_cached(frame)     # (`:program`)
+            push!(c.reads, mi)
+            c.noted === nothing || push!(c.noted::Vector{Any}, Pair{Any,Any}(mi, note.value))
+        end
     end
     return nothing
 end
 # The members `cands` of the set `X` are read by `sv`'s inference (compiler §7.6): a build's round compares each set's number of
 # members (`closed_candidates_grew`); a check infers an instance again only where a set it read has other members since
-# (`closed_outgrown`). The first members read count: another frame of the instance may read more later, while its code holds these.
+# (`closed_outgrown`).
 function closed_read_members!(sv::AbsIntState, @nospecialize(X), cands::Vector{Any})
     t = closed_tables()
     t.candidate_counts[X] = length(cands)
-    closed_active() isa ClosedCheck || return nothing
-    closed_note_holders!(sv) do mi
-        read = get!(() -> IdDict{Any,Vector{Any}}(), t.members_read, mi)
-        haskey(read, X) || (read[X] = cands)
-    end
+    closed_active() isa ClosedCheck && closed_note!(sv, AnswerNote(:members, X, cands))
     return nothing
 end
 # `sv`'s inference met a split with no member, before "no member" is a fact: it is inferred again once it is one
 function closed_meets_no_member!(sv::AbsIntState)
-    t = closed_tables()
-    t.no_member_met = true
-    closed_active() isa ClosedCheck && closed_note_holders!(mi -> push!(t.no_member_read, mi), sv)
+    closed_tables().no_member_met = true
+    closed_active() isa ClosedCheck && closed_note!(sv, AnswerNote(:no_member, nothing, nothing))
     return nothing
 end
 # A program's check leaves its code to the checks after it, of this program and of others, where the code holds for every
 # program checked against the same Base (compiler §7.6). An instance whose inference used what holds for this program alone
 # is noted here: its members, a split over them, the errors it can raise; an answer that holds because the program's
 # memberships are final, where a session, which records what an answer rests on, would not have given it. What rests on
-# such code names it in its edges (`closed_keep!`). Where the frame's result is not cached, its callers hold it, as above,
-# and those that read it from the check's inference cache (`return_localcache_result`).
+# such code names it in its edges (`closed_keep!`).
 function note_reads_program!(sv::AbsIntState, why::Symbol)
-    frame = sv
-    while true
-        if frame isa InferenceState
-            interp = frame.interp
-            c = interp isa NativeInterpreter ? interp.mode.owner : nothing
-            (c isa ClosedCheck && c.kept !== nothing) || return nothing
-            cached = is_cached(frame)
-            push!(c.reads, cached ? frame.linfo : frame.result)
-            (cached && c.noted !== nothing) && push!(c.noted::Vector{Any}, Pair{Any,Any}(frame.linfo, why))
-            cached && break
-        end
-        frame = frame_parent(frame)
-        frame === nothing && break
-    end
+    c = closed_active()
+    c isa ClosedCheck && c.kept !== nothing && closed_note!(sv, AnswerNote(:program, nothing, why))
     return nothing
 end
 # An answer the session would not rely on, taken in a closed program, whose memberships are final: `true`, and noted
@@ -1911,17 +1947,6 @@ function program_consistent_result!(me::InferenceState, ipo_effects::Effects)
     return nothing
 end
 
-# the frame whose cached code holds what `sv`'s inference found: `sv`, or, where its result is not cached, its nearest
-# caller whose result is
-function closed_holding_frame(sv::AbsIntState)
-    frame = sv
-    while !(frame isa InferenceState && is_cached(frame))
-        parent = frame_parent(frame)
-        parent === nothing && return frame
-        frame = parent
-    end
-    return frame
-end
 # Ends a code instance of a closed build in the build's world, as `jl_invalidate_code_instance` does; also
 # one whose worlds end at a world later than the build's (a world opened while the build compiled, where
 # the instance's worlds were not left open)
@@ -3696,8 +3721,7 @@ end
 
 # return cached result of constant analysis
 function return_localcache_result(interp::AbstractInterpreter, inf_result::InferenceResult, sv::AbsIntState)
-    c = interp isa NativeInterpreter ? interp.mode.owner : nothing
-    c isa ClosedCheck && inf_result in c.reads && note_reads_program!(sv, :local)
+    take_notes!(sv, inf_result)
     return const_prop_result(inf_result)
 end
 

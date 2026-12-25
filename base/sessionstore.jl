@@ -12,7 +12,7 @@ its code is used. The list is the store, the image its cache.
 """
 module SessionStore
 
-using ..Base: PkgId, UUID, JLOptions, module_build_id, moduleroot, is_root_module, in_sysimage,
+using ..Base: PkgId, UUID, JLOptions, gethostname, module_build_id, moduleroot, is_root_module, in_sysimage,
     require_lock, assert_havelock, ocachefile_from_cachefile, isvalid_cache_header, parse_cache_header,
     isvalid_file_crc, isvalid_pkgimage_crc, check_clone_targets, maybe_loaded_precompile, EXT_PRIMED,
     create_expr_cache, Linking, _crc32c, CacheFlags, _cacheflag_to_uint8, julia_cmd, load_path, IdSet
@@ -321,10 +321,19 @@ end
 
 const FILEWATCHING = PkgId(UUID("7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"), "FileWatching")
 
-"Run `f` under the pidfile `path`, or return `nothing` where another process holds it."
+"Run `f` under the pidfile `path`, or return `false` where another process holds it."
 function trylock(f, path::String)
     FW = Base.require(FILEWATCHING)
-    return @invokelatest FW.Pidfile.trymkpidlock(f, path; stale_age = 3600)
+    @invokelatest(lives(FW.Pidfile, path)) && return false
+    # (its holder touches the file each half of `stale_age`. A killed writer's goes after a minute on its own host, where the
+    # process is asked for; on another host after five without a touch)
+    return @invokelatest FW.Pidfile.trymkpidlock(f, path; stale_age = LOCK_STALE)
+end
+const LOCK_STALE = 60
+# whether a process of this host holds the pidfile, also one too busy to touch it (after an hour the number may be another's)
+function lives(P::Module, path::String)
+    pid, host, age = P.parse_pidfile(path)
+    return host == gethostname() && age < 3600 && P.isvalidpid(host, pid)
 end
 
 function write_lists(args::Vector{String})

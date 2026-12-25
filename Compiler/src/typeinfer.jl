@@ -745,6 +745,10 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         # const-prop work that would hit the same limit.
         result.src = nothing
         result.tombstone = true
+        if is_cached(me)
+            check = cache_owner(interp)
+            check isa ClosedCheck && push!(check.limited, me.linfo)
+        end
         me.cache_mode &= ~CACHE_MODE_GLOBAL
         set_inlineable!(me.src, false)
         # (a frame inference limited keeps no record: no code instance takes it)
@@ -2928,6 +2932,7 @@ function closed_drop!(owner::ClosedCheck, world::UInt)
         closed_unlink_code!(ci)
     end
     empty!(owner.codes)
+    empty!(owner.limited)
     return nothing
 end
 

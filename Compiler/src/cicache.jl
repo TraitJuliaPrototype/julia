@@ -22,6 +22,7 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
     # none of it, traits §14.1, "the check leaves nothing in the world")
     if isa(cache.owner, ClosedCheck)
         push!((cache.owner::ClosedCheck).codes, ci)
+        delete!((cache.owner::ClosedCheck).limited, mi)
     elseif isa(m, Method)
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
     end
