@@ -79,11 +79,15 @@ candidates (compiler §7.2): `info` is the call at the receiver narrowed to thei
 inliner branches over them; the last branch is the dynamic call. Each branch's result not known to
 be a `rt`, the declared result, is asserted to it.
 
-The split records no edges of its own: its result is the declared result, as an operation's call
-that is not split (`DeclaredResultInfo`) records none. The inliner records the edge of each branch it
-makes a static call or inlines; a branch called through a `:caller_world` pointer, and the table,
-dispatch in the caller's world and record none, so an invalidation below a candidate stops there
-(open issue 167).
+A session's split records no edges of its own: its result is the declared result, as an operation's call
+that is not split (`DeclaredResultInfo`) records none. The inliner records the edges of each branch it
+makes a static call or inlines, as an ordinary call's at the branch's type (`split_case_edges!`); a
+branch called through a `:caller_world` pointer, and the table, dispatch in the caller's world and
+record none, so an invalidation below a candidate stops there (open issue 167).
+
+A closed build's split (`closed`) leaves nothing to dispatch: its result is the branches', and a member that
+no method takes raises `MethodError`. It rests on every lookup of `info`, as an ordinary call does, and
+records them.
 """
 struct SplitCallInfo <: CallInfo
     info::CallInfo
@@ -91,7 +95,7 @@ struct SplitCallInfo <: CallInfo
     closed::Bool    # a closed build's split over every member of a set whose members can be listed (§7.6)
 end
 SplitCallInfo(info::CallInfo, @nospecialize(rt)) = SplitCallInfo(info, rt, false)
-add_edges_impl(::Vector{Any}, ::SplitCallInfo) = nothing
+add_edges_impl(edges::Vector{Any}, info::SplitCallInfo) = info.closed ? add_edges!(edges, info.info) : nothing
 nsplit_impl(info::SplitCallInfo) = nsplit(info.info)
 getsplit_impl(info::SplitCallInfo, idx::Int) = getsplit(info.info, idx)
 getresult_impl(info::SplitCallInfo, idx::Int) = getresult(info.info, idx)
