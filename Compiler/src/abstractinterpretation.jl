@@ -901,6 +901,7 @@ function closed_raised_others()
         from = get(closed_tables().flows, P, nothing)
         from === nothing || append!(work, from)
     end
+    closed_unknown_in(seen) === nothing || push!(out, Any)
     for T in closed_tables().used_types
         T <: Exception && continue
         closed_reaches(T, seen) && !any(x -> x === T, out) && push!(out, T)
@@ -956,17 +957,8 @@ function closed_site(@nospecialize(key), k::Int, @nospecialize(T))
     return s
 end
 closed_place_type(@nospecialize(P)) = P isa ClosedSite ? get(closed_tables().site_types, P, Any) : P
-# the site of the field `i` of the concrete struct type `T`; its values flow to the field's site of `T`'s family too,
-# which a read at a type of the family that is not concrete names (`getfield(d, :object)` at `d::Dynamic{<:X}`)
-function closed_field_site(T::DataType, i::Int)
-    F = fieldtype(T, i)
-    s = closed_site(T, i, F)
-    if s isa ClosedSite
-        fam = closed_site(T.name, i, F)
-        fam isa ClosedSite && note_closed_flow!(s, fam)
-    end
-    return s
-end
+# the site of the field `i` of the concrete struct type `T` (a field of an object whose type is not known: `WideField`)
+closed_field_site(T::DataType, i::Int) = closed_site(T, i, fieldtype(T, i))
 
 # A global variable is a place (compiler §7.6): its binding, the one its module declares (a name imported is its owner's
 # binding), named by the owner's `GlobalRef` (a binding itself would print its backedges), typed by its declared type. Its values are those the output's code stores there, and the value the image
@@ -1051,9 +1043,12 @@ end
 # keeps the value's type
 function note_closed_flow!(@nospecialize(S), @nospecialize(P))
     if S isa Union
-        note_closed_flow!(S.a, P)
-        note_closed_flow!(S.b, P)
+        # (part by part: a value of a type that is a part of both stays at that part's place)
+        for s in uniontypes(S)
+            P isa Union && any(@nospecialize(p) -> p === s, uniontypes(P)) ? nothing : note_closed_flow!(s, P)
+        end
     elseif P isa Union
+        any(@nospecialize(p) -> p === S, uniontypes(P)) && return nothing
         note_closed_flow!(S, P.a)
         note_closed_flow!(S, P.b)
     elseif (S isa ClosedSite || (S isa Type && S !== Union{} && !closed_keeps_type(S))) &&
@@ -1093,6 +1088,14 @@ function closed_used_reset!(t::ClosedTables = closed_tables())
     empty!(t.site_types)
     empty!(t.globals_read)
     empty!(t.globals_at_startup)
+    empty!(t.counted)
+    empty!(t.walked)
+    empty!(t.walked_globals)
+    empty!(t.wide)
+    empty!(t.wide_places)
+    empty!(t.unknown)
+    empty!(t.task_functions)
+    empty!(t.saturated)
     t.used_pairs = 0
     closed_memo_reset!(t)
     return nothing
@@ -1111,6 +1114,10 @@ function closed_reaching_places(@nospecialize(p))
             push!(work, Q)
         end
     end
+    return closed_places_into!(R, work)
+end
+# `R` with the places whose values flow to those of `work`, the rule repeating
+function closed_places_into!(R::IdSet{Any}, work::Vector{Any})
     while !isempty(work)
         Q = pop!(work)
         from = get(closed_tables().flows, Q, nothing)
@@ -1165,20 +1172,44 @@ end
 # types under it that reach a place typed by `p` (`closed_reaching_places`): its members by use; of a
 # subset, its members. With them the kept form `Dynamic{…}` where the build forgets a box at such a place.
 # The callers keep those of `p`'s type. `nothing` where the members cannot be listed.
-# A set or site is saturated (compiler §7.6) where it still grows after the build's last round, or where its members
-# pass `MAX_CLOSED_MEMBERS`: its members are no longer listed, so a call at it stays dynamic, and the build names it
-# (`closed_report_saturated`). Kept for the build, with the members it had and why.
-function closed_note_saturated!(@nospecialize(X), n::Int, why::Symbol)
+# A set or site is saturated (compiler §7.6) where it still grows after the last round, where its members pass
+# `MAX_CLOSED_MEMBERS`, or where a value of a type that nothing in the program names reaches it (`closed_note_unknown!`): its
+# members are not listed, so a call at it stays dynamic, and is refused with the reason (`closed_saturated_reason`). Kept for
+# the check or build, with the members it had and why: `:growing`, `:bound`, or the place such a value reaches, with who
+# makes it.
+function closed_note_saturated!(@nospecialize(X), n::Int, @nospecialize(why))
     haskey(closed_tables().saturated, X) && return nothing
-    closed_tables().saturated[X] = Pair{Int,Symbol}(n, why)
+    closed_tables().saturated[X] = Pair{Int,Any}(n, why)
     return nothing
 end
+"Why the members of the set `X` cannot be listed, for the user; `nothing` where they can."
+function closed_saturated_reason(@nospecialize(X))
+    v = get(closed_tables().saturated, X, nothing)
+    v === nothing && return nothing
+    v = v::Pair{Int,Any}
+    why = v.second
+    why === :growing && return Any["it still has new members after the last of 16 rounds (", v.first, " so far)"]
+    why === :bound && return Any["it has ", v.first, " members, more than the 1024 a build lists"]
+    why = why::Pair{Any,Any}
+    who = why.second
+    return Any["a value made by the C function `", who isa Symbol ? String(who) : who, "`, whose type the program does not name, can reach it, by ",
+               closed_place_name(why.first)...]
+end
+# a place, in words
+function closed_place_name(@nospecialize(P))
+    P isa ClosedSite || return Any["a value typed `", P, "`"]
+    key = P.key
+    key isa MethodInstance && return P.k == 0 ? Any["the result of `", key, "`"] : Any["the argument ", P.k - 1, " of `", key, "`"]
+    key isa Forgotten && return closed_place_name(ClosedSite(key.mi, P.k))
+    key isa GlobalRef && return Any["the global `", key, "`"]
+    key isa WideField && return Any["a field of a value typed `", key.object, "`"]
+    key isa DataType && P.k > 0 && return Any["the field `", fieldname(key, P.k), "` of `", key, "`"]
+    key isa DataType && key <: GenericMemoryRef && return Any["the elements of a memory of `", key.parameters[2], "`"]
+    return Any["its result"]
+end
 function closed_report_saturated()
-    for (X, v) in closed_tables().saturated
-        v = v::Pair{Int,Symbol}
-        Core.println(Core.stderr, "closed build: saturated: ", X, " (", v.first, " members, ",
-                     v.second === :growing ? "still growing after the last round" : "past the bound of 1024",
-                     "): the calls at it stay dynamic")
+    for (X, _) in closed_tables().saturated
+        Core.println(Core.stderr, "closed build: saturated: ", X, ": ", closed_saturated_reason(X)..., ": the calls at it stay dynamic")
     end
     return nothing
 end
@@ -1199,12 +1230,17 @@ function closed_candidates(@nospecialize(p))
         # a closed abstract type with a contract (`IO`): its members by use, the types under it that reach a place
         # typed by it, as an entry at an abstract type has them
         R = closed_reaching_places(p)
+        unknown = closed_unknown_in(R)
+        unknown === nothing || (closed_note_saturated!(p, 0, unknown); return nothing)
         out = Any[]
         for T in closed_tables().used_types
             T <: p && closed_reaches(T, R) && push!(out, T)
         end
     elseif X !== nothing
         R = closed_reaching_places(p)
+        # (a set whose every member is listed by an entry of its own has no other)
+        unknown = closed_unknown_in(R)
+        unknown === nothing || closed_listed(X, 0) || (closed_note_saturated!(p, 0, unknown); return nothing)
         out = closed_candidates_in(X, R, Any[], 0)
         if out !== nothing
             box = (Core.Dynamic::UnionAll).body.name
@@ -1248,6 +1284,8 @@ function closed_record_candidates(@nospecialize(p))
             push!(work, S)
         end
     end
+    unknown = closed_unknown_in(R)
+    unknown === nothing || (closed_note_saturated!(p, 0, unknown); return nothing)
     out = Any[]
     for T in closed_tables().used_types
         T <: p && closed_reaches(T, R) && push!(out, T)
@@ -1313,6 +1351,16 @@ function closed_candidates_in(@nospecialize(X), R::IdSet{Any}, out::Vector{Any},
     end
     return out
 end
+# whether each entry of the set `X`, and of the sets it takes its members from, is of one type
+function closed_listed(@nospecialize(X), depth::Int)
+    depth > 4 && return false
+    for m in ccall(:jl_set_member_patterns, Any, (Any,), X)::Vector{Any}
+        (isconcretetype(m) || closed_type_value(m)) && !closed_entry_free(m, X) && continue
+        u = unwrap_unionall(m)
+        (u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0 && closed_listed(u.name.wrapper, depth + 1)) || return false
+    end
+    return true
+end
 closed_type_value(@nospecialize(m)) = isType(m) && !has_free_typevars(m)
 # the number of members each closed split was inferred with, by the set type it splits at: where a later
 # round adds one, the build infers the noted instances again (`closed_candidates_grew`)
@@ -1320,8 +1368,8 @@ function closed_candidates_grew()
     grew = false
     for (X, n) in closed_tables().candidate_counts
         c = closed_candidates(X)
-        c === nothing && continue
-        length(c) > n && (grew = true)
+        # (or its members are no longer listed: saturated since)
+        (c === nothing || length(c) > n) && (grew = true)
     end
     return grew
 end
@@ -1332,27 +1380,35 @@ function closed_outgrown()
     for (mi, read) in closed_tables().members_read
         for (X, old) in read
             c = closed_candidates(X)
-            (c === nothing || c === old) && continue
-            (length(c) == length(old) && all(@nospecialize(T) -> any(@nospecialize(S) -> S === T, old), c)) && continue
+            c === old && continue
+            (c !== nothing && length(c) == length(old) && all(@nospecialize(T) -> any(@nospecialize(S) -> S === T, old), c)) && continue
             push!(out, mi)
             break
         end
     end
     return out
 end
-# after the last round: each set still growing is saturated (compiler §7.6); whether one was
+# after the last round: each set still growing is saturated (compiler §7.6); whether one was. A build compares each set's number
+# of members in the round, a check what each instance read
 function closed_saturate_grown!()
-    any = false
-    for (X, n) in closed_tables().candidate_counts
-        c = closed_candidates(X)
-        c === nothing && continue
-        if length(c) > n
-            closed_note_saturated!(X, length(c), :growing)
-            any = true
+    grown = Any[]
+    if closed_active() isa ClosedCheck
+        for (_, read) in closed_tables().members_read, (X, old) in read
+            c = closed_candidates(X)
+            c !== nothing && length(c) > length(old) && push!(grown, Pair{Any,Int}(X, length(c)))
+        end
+    else
+        for (X, n) in closed_tables().candidate_counts
+            c = closed_candidates(X)
+            c !== nothing && length(c) > n && push!(grown, Pair{Any,Int}(X, length(c)))
         end
     end
-    any && closed_memo_reset!()
-    return any
+    for x in grown
+        x = x::Pair{Any,Int}
+        closed_note_saturated!(x.first, x.second, :growing)
+    end
+    isempty(grown) || closed_memo_reset!()
+    return !isempty(grown)
 end
 
 # The set `X` where `T` is the wrapper of a value known only by its trait, `Compiled{Z} where Z<:X`
@@ -1471,45 +1527,6 @@ function closed_drop_boxes(@nospecialize(U))
         (C isa DataType && C.name === (Core.Dynamic::UnionAll).body.name) || (V = Union{V, C})
     end
     return V
-end
-
-# The result of an operation's call is typed by the declared result (§7.1): in a closed build the branches'
-# results are values forgotten at a place of that type (compiler §7.6). Noted while inferring: the optimizer
-# may inline a lone branch, after which no statement of the code forgets its value (`linfactor(ls, W)`, its
-# result typed `Solvable{Float64}`, the one member's `LU` passed straight to `ldiv!`).
-function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(interp = nothing), @nospecialize(sv = nothing),
-                             @nospecialize(info = nothing))
-    R = widenconst(rt)
-    (R isa Type && P isa Type && R !== Union{} && !has_free_typevars(P)) || return nothing
-    # what flows: the result's types where it keeps them; else each branch's result, as its site (the branches' join,
-    # `Any` where no branch is listed yet, would name every value of its type)
-    notes = Any[R]
-    if !closed_keeps_type(R) && info isa CallInfo
-        es = Any[]
-        add_edges!(es, info)
-        for e in es
-            mi = e isa CodeInstance ? get_ci_mi(e) : e
-            mi isa MethodInstance && push!(notes, closed_site(mi, 0, R))
-        end
-        length(notes) > 1 && (notes[1] = Union{})
-    end
-    # a check kept between calls replays the note while the code that holds it holds (open issue 258)
-    if interp isa NativeInterpreter && interp.mode.owner isa ClosedCheck && sv isa AbsIntState
-        for x in notes
-            closed_note!(sv, AnswerNote(:result, x, P))
-        end
-    end
-    n = closed_tables().used_pairs
-    # the report names the code being inferred, whose operation's call this is
-    noting = closed_tables().noting
-    closed_report() && sv isa AbsIntState && (closed_tables().noting = frame_instance(sv))
-    note_used_type!(R, P)
-    for x in notes
-        x === Union{} || note_closed_flow!(x, P)
-    end
-    closed_tables().noting = noting
-    closed_tables().used_pairs > n && closed_memo_reset!()
-    return nothing
 end
 
 # A closed build's call at a value known only by its trait, with no member of the value's type (compiler
@@ -1863,7 +1880,6 @@ end
 # - `:operation`: it met an operation's call or a split; its instance is inferred again where a set grows (`closed_build_reinfer!`)
 # - `:members`, a set and its members as read: inferred again where the set has others (`closed_outgrown`)
 # - `:no_member`: it met a split with no member before that is a fact
-# - `:result`, a type or a site and the place it flows to: replayed while the code holds (`closed_check(…; keep)`)
 # - `:program`, with why: the answer is this program's alone (`closed_keep!`)
 function closed_hold_note!(frame::AbsIntState, note::AnswerNote, holds::Bool)
     mi = frame_instance(frame)
@@ -1883,13 +1899,7 @@ function closed_hold_note!(frame::AbsIntState, note::AnswerNote, holds::Bool)
     elseif holds && frame isa InferenceState
         c = cache_owner(frame.interp)
         c isa ClosedCheck || return nothing
-        if kind === :result
-            v = get!(() -> Any[], c.results, mi)
-            for k in 1:2:length(v)-1
-                v[k] === note.subject && v[k+1] === note.value && return nothing
-            end
-            push!(v, note.subject, note.value)
-        elseif c.kept !== nothing && is_cached(frame)     # (`:program`)
+        if c.kept !== nothing && is_cached(frame)         # (`:program`)
             push!(c.reads, mi)
             c.noted === nothing || push!(c.noted::Vector{Any}, Pair{Any,Any}(mi, note.value))
         end
@@ -1901,7 +1911,9 @@ end
 # (`closed_outgrown`).
 function closed_read_members!(sv::AbsIntState, @nospecialize(X), cands::Vector{Any})
     t = closed_tables()
-    t.candidate_counts[X] = length(cands)
+    # (the smallest number a round read: a set that grows within a round was split with fewer before)
+    n = length(cands)
+    t.candidate_counts[X] = min(n, get(t.candidate_counts, X, n))
     closed_active() isa ClosedCheck && closed_note!(sv, AnswerNote(:members, X, cands))
     return nothing
 end
@@ -2123,8 +2135,6 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # compiled in each session for each declared result)
         drtbox = RefValue{Any}(drt)
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
-            # (a closed build: the branches' results are forgotten at the declared result, a place)
-            closed && closed_note_result!(call.rt, drtbox[], interp, sv, call.info)
             CallMeta(drtbox[], Any, opeffects, SplitCallInfo(call.info, drtbox[], closed))
         end
     end
@@ -5587,8 +5597,6 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         S = Sbox[]
         # (no signature: the join of the branches, nothing to assert)
         S === nothing && return CallMeta(call.rt, Any, Effects(), SplitCallInfo(call.info, Any, true))
-        # (called for its effect: no branch's result goes on)
-        S === Nothing || closed_note_result!(call.rt, S, interp, sv, call.info)
         rt = widenconst(call.rt) <: S ? call.rt : S
         CallMeta(rt, Any, Effects(), SplitCallInfo(call.info, S, true))
     end

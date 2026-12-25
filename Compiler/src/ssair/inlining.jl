@@ -60,11 +60,13 @@ struct UnionSplit
     bbs::Vector{Int}
     fallback_rt::Any # an operation's split (compiler §7.2): its declared result, else nothing
     table::Any       # and the table of its last branch (§7.3), or nothing for the dynamic call
+    counted::Any     # a closed build's split at a set (§7.6): the call's types with each set's counted members, or nothing
     trusted::UInt32  # the call's `IR_FLAGS_TRUSTED` (§7.4): the fallback's result is checked, and a case's at an
                      # instance of wider types; a `Callable`'s split: its check's kind
     UnionSplit(handled_all_cases::Bool, fully_covered::Bool, atype::DataType, cases::Vector{InliningCase},
-               @nospecialize(fallback_rt = nothing), @nospecialize(table = nothing), trusted::UInt32 = UInt32(0)) =
-        new(handled_all_cases, fully_covered, atype, cases, Int[], fallback_rt, table, trusted)
+               @nospecialize(fallback_rt = nothing), @nospecialize(table = nothing), trusted::UInt32 = UInt32(0),
+               @nospecialize(counted = nothing)) =
+        new(handled_all_cases, fully_covered, atype, cases, Int[], fallback_rt, table, counted, trusted)
 end
 
 struct InliningEdgeTracker
@@ -618,7 +620,7 @@ assuming their order stays the same post-discovery in `ml_matches`.
 function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::Vector{Any},
                                union_split::UnionSplit, boundscheck::Symbol,
                                todo_bbs::Vector{Tuple{Int,Int}}, interp::AbstractInterpreter)
-    (; handled_all_cases, fully_covered, atype, cases, bbs, fallback_rt, table, trusted) = union_split
+    (; handled_all_cases, fully_covered, atype, cases, bbs, fallback_rt, table, counted, trusted) = union_split
     stmt, typ, line = compact.result[idx][:stmt], compact.result[idx][:type], compact.result[idx][:line]
     join_bb = bbs[end]
     pn = PhiNode()
@@ -777,6 +779,9 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
         insert_node_here!(compact, NewInstruction(GotoNode(join_bb), Any, line))
         finish_current_bb!(compact, 0)
     elseif !fully_covered
+        # (a value of a type not counted is the build's fault, and says so: no method was asked for it)
+        ex = split_rest_call(counted, argexprs, interp)
+        ex === nothing || insert_node_here!(compact, NewInstruction(ex, Nothing, line))
         insert_node_here!(compact, NewInstruction(Expr(:call, GlobalRef(Core, :throw_methoderror), argexprs...), Union{}, line))
         insert_node_here!(compact, NewInstruction(ReturnNode(), Union{}, line))
         finish_current_bb!(compact, 0)
@@ -1726,6 +1731,8 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
         # a closed build's call at a set with no member (compiler §7.6): it raises `MethodError`; no value
         # reaches it, so the verifier lists it as no "no method"
         inst = ir[SSAValue(idx)]
+        ex = split_rest_call(split_counted_types(sig.argtypes, state.interp), stmt.args, state.interp)
+        ex === nothing || insert_node!(ir, SSAValue(idx), NewInstruction(ex, Nothing, NoCallInfo(), inst[:line], IR_FLAG_NULL))
         inst[:stmt] = Expr(:call, GlobalRef(Core, :throw_methoderror), stmt.args...)
         inst[:type] = Union{}
         inst[:info] = NoCallInfo()
@@ -1777,7 +1784,37 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
     # raises the `MethodError`, and no call is left to dispatch when the program runs
     closed = split && (info::SplitCallInfo).closed && handled_all_cases
     handle_cases!(todo, ir, idx, stmt, atype, cases, fallback_rt === nothing ? handled_all_cases : closed,
-                  fallback_rt === nothing ? fully_covered : false, joint_effects, fallback_rt, table, kind)
+                  fallback_rt === nothing ? fully_covered : false, joint_effects, fallback_rt, table, kind,
+                  closed ? split_counted_types(sig.argtypes, state.interp) : nothing)
+end
+
+# A closed build's split at a set (compiler §7.6): the call's types, with each set's members as they are counted; `nothing`
+# where no argument is typed by a set that was split. And the call `Core._split_rest` that asks for them past the branches:
+# a value of another type is one the build missed
+function split_counted_types(argtypes::Vector{Any}, interp::AbstractInterpreter)
+    closed_program(interp) || return nothing
+    t = closed_tables()
+    types = Any[]
+    some = false
+    for a in argtypes
+        isvarargtype(a) && return nothing
+        T = widenconst(a)
+        um = get(t.member_unions, T, nothing)
+        um === nothing || (some = true)
+        push!(types, um === nothing ? T : (um::Tuple{Any,Int})[1])
+    end
+    some || return nothing
+    # (`Tuple{…, Union{}, …}` is no type: a set with no member yet)
+    for T in types
+        T === Union{} && return Union{}
+    end
+    return argtypes_to_type(types)
+end
+function split_rest_call(@nospecialize(counted), argexprs::Vector{Any}, interp::AbstractInterpreter)
+    (counted === nothing || !isdefined(Core, :_split_rest)) && return nothing
+    match, _ = _findsup(Tuple{typeof(Core._split_rest), Any, Vararg{Any}}, nothing, get_inference_world(interp))
+    match === nothing && return nothing
+    return Expr(:invoke, specialize_method(match::MethodMatch), GlobalRef(Core, :_split_rest), counted, argexprs...)
 end
 
 """
@@ -1905,7 +1942,7 @@ end
 function handle_cases!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, stmt::Expr,
     @nospecialize(atype), cases::Vector{InliningCase}, handled_all_cases::Bool, fully_covered::Bool,
     joint_effects::Effects, @nospecialize(fallback_rt = nothing), @nospecialize(table = nothing),
-    kind::UInt32 = UInt32(0))
+    kind::UInt32 = UInt32(0), @nospecialize(counted = nothing))
     # If we only have one case and that case is fully covered, we may either
     # be able to do the inlining now (for constant cases), or push it directly
     # onto the todo list
@@ -1916,7 +1953,7 @@ function handle_cases!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, stmt::
         for case in cases
             isa(case.sig, DataType) || return nothing
         end
-        push!(todo, idx=>UnionSplit(handled_all_cases, fully_covered, atype, cases, fallback_rt, table, kind))
+        push!(todo, idx=>UnionSplit(handled_all_cases, fully_covered, atype, cases, fallback_rt, table, kind, counted))
     else
         add_flag!(ir[SSAValue(idx)], flags_for_effects(joint_effects))
     end

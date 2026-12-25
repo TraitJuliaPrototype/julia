@@ -1,0 +1,446 @@
+14:04:12 [build.sh] runtime source newer than the first image stage (llvm-demote-float16.cpp): every image stage is rebuilt
+14:04:12 [build.sh] start: load 55.73, 128 cores, make -j32 (default target), git 580bb7066a
+14:04:12 make: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia'
+14:04:13 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/deps'
+14:04:15 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/deps'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/stdlib'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/base'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/cli'
+14:04:15 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/cli'
+14:04:15 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:15 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:16 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:16 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:16 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/stdlib'
+14:04:16 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:16 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/base'
+14:04:17 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia/src'
+14:04:17 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia'
+14:04:17 find: '/p/projects/coen/julia-trait-bound/wt/mem-julia/JuliaSyntax/src': No such file or directory
+14:04:18 find: '/p/projects/coen/julia-trait-bound/wt/mem-julia/usr/share/julia/JuliaLowering/src': No such file or directory
+14:04:18     [32;1mJULIA[0m [37;1musr/lib/julia/basecompiler-o.a[0m
+14:04:18 coreio.jl
+14:04:18 exports.jl
+14:04:18 docs/core.jl
+14:04:18 public.jl
+14:04:18 essentials.jl
+14:04:18 ctypes.jl
+14:04:18 gcutils.jl
+14:04:18 generator.jl
+14:04:18 runtime_internals.jl
+14:04:19 options.jl
+14:04:19 promotion.jl
+14:04:19 tuple.jl
+14:04:19 expr.jl
+14:04:19 pair.jl
+14:04:19 traits.jl
+14:04:19 range.jl
+14:04:19 error.jl
+14:04:19 bool.jl
+14:04:19 number.jl
+14:04:19 int.jl
+14:04:19 operators.jl
+14:04:19 pointer.jl
+14:04:19 refvalue.jl
+14:04:19 cmem.jl
+14:04:19 rounding.jl
+14:04:19 float.jl
+14:04:20 strings/lazy.jl
+14:04:20 checked.jl
+14:04:20 indices.jl
+14:04:20 genericmemory.jl
+14:04:20 array.jl
+14:04:20 abstractarray.jl
+14:04:21 baseext.jl
+14:04:21 c.jl
+14:04:21 abstractset.jl
+14:04:21 bitarray.jl
+14:04:21 bitset.jl
+14:04:21 abstractdict.jl
+14:04:21 iddict.jl
+14:04:21 idset.jl
+14:04:21 ntuple.jl
+14:04:21 iterators.jl
+14:04:21 namedtuple.jl
+14:04:21 anyall.jl
+14:04:21 ordering.jl
+14:04:21 coreir.jl
+14:04:21 module.jl
+14:04:22 ../usr/share/julia/Compiler/src/Compiler.jl
+14:04:22 ../usr/share/julia/Compiler/src/timing.jl
+14:04:22 ../usr/share/julia/Compiler/src/sort.jl
+14:04:22 ../usr/share/julia/Compiler/src/cicache.jl
+14:04:22 ../usr/share/julia/Compiler/src/methodtable.jl
+14:04:22 ../usr/share/julia/Compiler/src/effects.jl
+14:04:22 ../usr/share/julia/Compiler/src/types.jl
+14:04:22 ../usr/share/julia/Compiler/src/utilities.jl
+14:04:22 ../usr/share/julia/Compiler/src/validation.jl
+14:04:22 ../usr/share/julia/Compiler/src/ssair/basicblock.jl
+14:04:22 ../usr/share/julia/Compiler/src/ssair/domtree.jl
+14:04:22 ../usr/share/julia/Compiler/src/ssair/ir.jl
+14:04:22 ../usr/share/julia/Compiler/src/ssair/tarjan.jl
+14:04:22 ../usr/share/julia/Compiler/src/abstractlattice.jl
+14:04:23 ../usr/share/julia/Compiler/src/stmtinfo.jl
+14:04:23 ../usr/share/julia/Compiler/src/splittable.jl
+14:04:23 ../usr/share/julia/Compiler/src/inferenceresult.jl
+14:04:23 ../usr/share/julia/Compiler/src/inferencestate.jl
+14:04:23 ../usr/share/julia/Compiler/src/typeutils.jl
+14:04:23 ../usr/share/julia/Compiler/src/typelimits.jl
+14:04:23 ../usr/share/julia/Compiler/src/typelattice.jl
+14:04:23 ../usr/share/julia/Compiler/src/tfuncs.jl
+14:04:23 ../usr/share/julia/Compiler/src/abstractinterpretation.jl
+14:04:24 ../usr/share/julia/Compiler/src/facts.jl
+14:04:24 ../usr/share/julia/Compiler/src/callrecord.jl
+14:04:24 ../usr/share/julia/Compiler/src/forgotten.jl
+14:04:24 ../usr/share/julia/Compiler/src/typeinfer.jl
+14:04:25 ../usr/share/julia/Compiler/src/optimize.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/heap.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/slot2ssa.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/inlining.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/verify.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/legacy.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/EscapeAnalysis.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/disjoint_set.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/passes.jl
+14:04:25 ../usr/share/julia/Compiler/src/ssair/irinterp.jl
+14:04:25 ../usr/share/julia/Compiler/src/bootstrap.jl
+14:04:26 ../usr/share/julia/Compiler/src/precompile.jl
+14:04:26 ../usr/share/julia/Compiler/src/reflection_interface.jl
+14:04:26 ../usr/share/julia/Compiler/src/opaque_closure.jl
+14:04:26 ../usr/share/julia/Compiler/src/reinfer.jl
+14:04:26 ../usr/share/julia/Compiler/src/bindinginvalidations.jl
+14:04:26 Compiling the compiler. This may take several minutes ...
+14:09:31 Base.Compiler ──── 305.47543406486511 seconds
+14:09:33 flfrontend.jl
+14:10:11     [34;1mLINK[0m [37;1musr/lib/julia/basecompiler.so[0m
+14:10:11     [32;1mJULIA[0m [37;1musr/lib/julia/sysbase-o.a[0m
+14:10:12 Base.jl
+14:10:12 splittarget.jl
+14:10:12 reflection.jl
+14:10:12 refpointer.jl
+14:10:12 ./build_h.jl
+14:10:12 ./version_git.jl
+14:10:12 meta.jl
+14:10:12 multimedia.jl
+14:10:12 char.jl
+14:10:12 strings/basic.jl
+14:10:12 strings/string.jl
+14:10:12 strings/substring.jl
+14:10:12 strings/cstring.jl
+14:10:12 cartesian.jl
+14:10:12 hashing.jl
+14:10:13 osutils.jl
+14:10:13 subarray.jl
+14:10:13 views.jl
+14:10:13 div.jl
+14:10:13 twiceprecision.jl
+14:10:13 complex.jl
+14:10:13 rational.jl
+14:10:13 multinverses.jl
+14:10:13 abstractarraymath.jl
+14:10:13 arraymath.jl
+14:10:13 slicearray.jl
+14:10:13 simdloop.jl
+14:10:13 reduce.jl
+14:10:13 reshapedarray.jl
+14:10:13 reinterpretarray.jl
+14:10:14 some.jl
+14:10:14 dict.jl
+14:10:14 hamt.jl
+14:10:14 set.jl
+14:10:14 io.jl
+14:10:14 iobuffer.jl
+14:10:14 linked_list.jl
+14:10:14 condition.jl
+14:10:14 threads.jl
+14:10:14 threadingconstructs.jl
+14:10:14 locks-mt.jl
+14:10:14 lock.jl
+14:10:14 intfuncs.jl
+14:10:14 strings/strings.jl
+14:10:14 strings/annotated.jl
+14:10:15 strings/search.jl
+14:10:15 strings/unicode.jl
+14:10:15 strings/util.jl
+14:10:15 strings/io.jl
+14:10:15 strings/annotated_io.jl
+14:10:15 regex.jl
+14:10:15 pcre.jl
+14:10:15 ./pcre_h.jl
+14:10:16 parse.jl
+14:10:16 shell.jl
+14:10:16 stacktraces.jl
+14:10:16 show.jl
+14:10:17 ../usr/share/julia/Compiler/src/ssair/show.jl
+14:10:18 ../usr/share/julia/Compiler/src/verifytrim.jl
+14:10:18 ../usr/share/julia/Compiler/src/recordshadow.jl
+14:10:18 arrayshow.jl
+14:10:18 methodshow.jl
+14:10:18 multidimensional.jl
+14:10:19 broadcast.jl
+14:10:19 missing.jl
+14:10:19 version.jl
+14:10:19 WARNING: ignoring non-zero build number for VERSION
+14:10:19 sysinfo.jl
+14:10:19 libc.jl
+14:10:19 ./errno_h.jl
+14:10:20 libdl.jl
+14:10:20 atomics.jl
+14:10:20 channels.jl
+14:10:20 partr.jl
+14:10:20 task.jl
+14:10:20 threads_overloads.jl
+14:10:20 weakkeydict.jl
+14:10:20 scopedvalues.jl
+14:10:20 logging/logging.jl
+14:10:20 logging/ConsoleLogger.jl
+14:10:20 env.jl
+14:10:20 libuv.jl
+14:10:20 ./uv_constants.jl
+14:10:20 asyncevent.jl
+14:10:20 iostream.jl
+14:10:20 stream.jl
+14:10:21 iotrait.jl
+14:10:21 filesystem.jl
+14:10:21 path.jl
+14:10:21 stat.jl
+14:10:21 file.jl
+14:10:21 ./file_constants.jl
+14:10:21 cmd.jl
+14:10:21 process.jl
+14:10:22 terminfo.jl
+14:10:22 terminfo_data.jl
+14:10:23 Terminals.jl
+14:10:23 secretbuffer.jl
+14:10:23 floatfuncs.jl
+14:10:23 math.jl
+14:10:23 special/cbrt.jl
+14:10:23 special/exp.jl
+14:10:23 special/hyperbolic.jl
+14:10:23 special/trig.jl
+14:10:23 special/rem_pio2.jl
+14:10:23 special/rem2pi.jl
+14:10:23 special/log.jl
+14:10:23 special/pow.jl
+14:10:23 reducedim.jl
+14:10:24 accumulate.jl
+14:10:25 permuteddimsarray.jl
+14:10:25 sort.jl
+14:10:25 fastmath.jl
+14:10:25 Enums.jl
+14:10:25 gmp.jl
+14:10:25 ryu/Ryu.jl
+14:10:25 ryu/utils.jl
+14:10:26 ryu/shortest.jl
+14:10:26 ryu/fixed.jl
+14:10:26 ryu/exp.jl
+14:10:26 mpfr.jl
+14:10:26 rawbigfloats.jl
+14:10:26 combinatorics.jl
+14:10:26 irrationals.jl
+14:10:27 mathconstants.jl
+14:10:27 experimental.jl
+14:10:27 opaque_closure.jl
+14:10:27 splittable.jl
+14:10:27 deepcopy.jl
+14:10:27 download.jl
+14:10:27 summarysize.jl
+14:10:27 errorshow.jl
+14:10:27 util.jl
+14:10:28 initdefs.jl
+14:10:28 threadcall.jl
+14:10:28 uuid.jl
+14:10:28 pkgid.jl
+14:10:28 toml/toml.jl
+14:10:28 toml/parser.jl
+14:10:28 toml/printer.jl
+14:10:29 linking.jl
+14:10:29 loading.jl
+14:10:30 sessionstore.jl
+14:10:30 WARNING: Imported binding Base.in_sysimage was undeclared at import time during import to SessionStore.
+14:10:31 binaryplatforms.jl
+14:10:31 cpuid.jl
+14:10:31 features_h.jl
+14:10:32 timing.jl
+14:10:32 client.jl
+14:10:32 asyncmap.jl
+14:10:32 deprecated.jl
+14:10:33 declared.jl
+14:10:36 docs/basedocs.jl
+14:10:36 docs/intrinsicsdocs.jl
+14:10:36 docs/Docs.jl
+14:10:36 docs/bindings.jl
+14:10:36 docs/utils.jl
+14:10:38 precompilation.jl
+14:10:38 JuliaSyntax/src/JuliaSyntax.jl
+14:10:45 Base  ────────── 32.937004 seconds
+14:10:49 FileWatching  ──  3.726444 seconds
+14:10:49 Libdl  ─────────  0.008243 seconds
+14:10:49 Artifacts  ─────  0.248973 seconds
+14:10:49 SHA  ───────────  0.196890 seconds
+14:10:49 Sockets  ───────  0.223471 seconds
+14:10:55 LinearAlgebra  ─  6.122995 seconds
+14:10:56 Random  ────────  0.898442 seconds
+14:10:56 Stdlibs total  ─ 11.429916 seconds
+14:10:56 Sysimage built. Summary:
+14:10:56 Base ────────  32.937004 seconds 74.2352%
+14:10:56 Stdlibs ─────  11.429916 seconds 25.7614%
+14:10:56 Total ───────  44.368448 seconds
+14:12:59     [34;1mLINK[0m [37;1musr/lib/julia/sysbase.so[0m
+14:12:59     [32;1mJULIA[0m [37;1musr/lib/julia/sys-o.a[0m
+14:12:59     [32;1mJULIA[0m [37;1musr/lib/julia/sysfacts-o.a[0m
+14:13:00 Collecting precompile statements
+14:13:07 Executing precompile statements
+14:13:08 Collecting precompile statements
+14:13:09 ┌ Warning: Failed to precompile expression
+14:13:09 │   form = precompile(Tuple{typeof(Base.Compiler.closed_wide_flow!), Bool, Any, Base.Compiler.var"#closed_wide_at!##2#closed_wide_at!##3"{Type{Memory{__CheckedProgram.Entry}}, Int64}, Any})
+14:13:09 │   exception = (UndefVarError(:__CheckedProgram, 0x000000000000a1fe, Main.anonymous), Union{Ptr{Nothing}, Base.InterpreterIP}[Ptr{Nothing}(0x00007feb9e7bca17), Ptr{Nothing}(0x00007feb9e744037), Ptr{Nothing}(0x00007feb9e7441d0), Ptr{Nothing}(0x00007feb9e745370), Ptr{Nothing}(0x00007feb9e7465d5), Base.InterpreterIP in top-level CodeInfo for Main.anonymous at statement 13, Ptr{Nothing}(0x00007feb9e766fc8), Ptr{Nothing}(0x00007feb9e767b55), Ptr{Nothing}(0x00007feb9e768174), Ptr{Nothing}(0x00007feb8c69fc82), Ptr{Nothing}(0x00007feb85666281), Ptr{Nothing}(0x00007feb8566825f), Ptr{Nothing}(0x00007feb9e744ad7), Ptr{Nothing}(0x00007feb9e7444b7), Ptr{Nothing}(0x00007feb9e745533), Ptr{Nothing}(0x00007feb9e7465d5), Base.InterpreterIP in top-level CodeInfo for Base.__precompile_script at statement 393, Ptr{Nothing}(0x00007feb9e766fc8), Ptr{Nothing}(0x00007feb9e7678bb), Ptr{Nothing}(0x00007feb9e767274), Ptr{Nothing}(0x00007feb9e767b55), Ptr{Nothing}(0x00007feb9e768174), Ptr{Nothing}(0x00007feb8c69fc82), Ptr{Nothing}(0x00007feb8d5681f2), Ptr{Nothing}(0x00007feb9e744ad7), Ptr{Nothing}(0x00007feb9e7444b7), Ptr{Nothing}(0x00007feb9e745533), Ptr{Nothing}(0x00007feb9e7465d5), Base.InterpreterIP in top-level CodeInfo for Main at statement 66, Ptr{Nothing}(0x00007feb9e766fc8), Ptr{Nothing}(0x00007feb9e7678bb), Ptr{Nothing}(0x00007feb9e7674bc), Ptr{Nothing}(0x00007feb9e767b55), Ptr{Nothing}(0x00007feb9e768174), Ptr{Nothing}(0x00007feb8c69fc82), Ptr{Nothing}(0x00007feb8d217f1a), Ptr{Nothing}(0x00007feb8d547a53), Ptr{Nothing}(0x00007feb8c689242), Ptr{Nothing}(0x00007feb8cd43479), Ptr{Nothing}(0x00007feb8d2155c2), Ptr{Nothing}(0x00007feb8d216028), Ptr{Nothing}(0x00007feb9e7990d7), Ptr{Nothing}(0x00007feb9e799dfa), Ptr{Nothing}(0x0000000000401058), Ptr{Nothing}(0x00007feb9f1df5cf), Ptr{Nothing}(0x00007feb9f1df67f), Ptr{Nothing}(0x0000000000401084)])
+14:13:09 └ @ nothing nothing:0
+14:13:09 ┌ Warning: Failed to precompile expression
+14:13:09 │   form = precompile(Tuple{typeof(Base.Compiler.closed_wide_flow!), Bool, Any, Base.Compiler.var"#closed_wide_at!##2#closed_wide_at!##3"{Type{Array{__CheckedProgram.Entry, 1}}, Int64}, Any})
+14:13:09 │   exception = (UndefVarError(:__CheckedProgram, 0x000000000000a1fe, Main.anonymous), Union{Ptr{Nothing}, Base.InterpreterIP}[Ptr{Nothing}(0x00007feb9e7bca17), Ptr{Nothing}(0x00007feb9e744037), Ptr{Nothing}(0x00007feb9e7441d0), Ptr{Nothing}(0x00007feb9e745370), Ptr{Nothing}(0x00007feb9e7465d5), Base.InterpreterIP in top-level CodeInfo for Main.anonymous at statement 13, Ptr{Nothing}(0x00007feb9e766fc8), Ptr{Nothing}(0x00007feb9e767b55), Ptr{Nothing}(0x00007feb9e768174), Ptr{Nothing}(0x00007feb8c69fc82), Ptr{Nothing}(0x00007feb85666281), Ptr{Nothing}(0x00007feb8566825f), Ptr{Nothing}(0x00007feb9e744ad7), Ptr{Nothing}(0x00007feb9e7444b7), Ptr{Nothing}(0x00007feb9e745533), Ptr{Nothing}(0x00007feb9e7465d5), Base.InterpreterIP in top-level CodeInfo for Base.__precompile_script at statement 393, Ptr{Nothing}(0x00007feb9e766fc8), Ptr{Nothing}(0x00007feb9e7678bb), Ptr{Nothing}(0x00007feb9e767274), Ptr{Nothing}(0x00007feb9e767b55), Ptr{Nothing}(0x00007feb9e768174), Ptr{Nothing}(0x00007feb8c69fc82), Ptr{Nothing}(0x00007feb8d5681f2), Ptr{Nothing}(0x00007feb9e744ad7), Ptr{Nothing}(0x00007feb9e7444b7), Ptr{Nothing}(0x00007feb9e745533), Ptr{Nothing}(0x00007feb9e7465d5), Base.InterpreterIP in top-level CodeInfo for Main at statement 66, Ptr{Nothing}(0x00007feb9e766fc8), Ptr{Nothing}(0x00007feb9e7678bb), Ptr{Nothing}(0x00007feb9e7674bc), Ptr{Nothing}(0x00007feb9e767b55), Ptr{Nothing}(0x00007feb9e768174), Ptr{Nothing}(0x00007feb8c69fc82), Ptr{Nothing}(0x00007feb8d217f1a), Ptr{Nothing}(0x00007feb8d547a53), Ptr{Nothing}(0x00007feb8c689242), Ptr{Nothing}(0x00007feb8cd43479), Ptr{Nothing}(0x00007feb8d2155c2), Ptr{Nothing}(0x00007feb8d216028), Ptr{Nothing}(0x00007feb9e7990d7), Ptr{Nothing}(0x00007feb9e799dfa), Ptr{Nothing}(0x0000000000401058), Ptr{Nothing}(0x00007feb9f1df5cf), Ptr{Nothing}(0x00007feb9f1df67f), Ptr{Nothing}(0x0000000000401084)])
+14:13:09 └ @ nothing nothing:0
+14:13:10 Executed 456 precompile statements (2 failed)
+14:13:10 Precompilation complete. Summary:
+14:13:10 Total ───────   9.586269 seconds
+14:13:10 Outputting sysimage file...
+14:14:01 Executing precompile statements
+14:14:07 ┌ Warning: Failed to precompile expression
+14:14:07 │   form = precompile(Tuple{typeof(Base.Compiler.closed_wide_flow!), Bool, Any, Base.Compiler.var"#closed_wide_at!##2#closed_wide_at!##3"{Type{Memory{__CheckedProgram.Entry}}, Int64}, Any})
+14:14:07 │   exception = (UndefVarError(:__CheckedProgram, 0x000000000000a1fe, Main.anonymous), Union{Ptr{Nothing}, Base.InterpreterIP}[Ptr{Nothing}(0x00007f1694fbaa17), Ptr{Nothing}(0x00007f1694f42037), Ptr{Nothing}(0x00007f1694f421d0), Ptr{Nothing}(0x00007f1694f43370), Ptr{Nothing}(0x00007f1694f445d5), Base.InterpreterIP in top-level CodeInfo for Main.anonymous at statement 13, Ptr{Nothing}(0x00007f1694f64fc8), Ptr{Nothing}(0x00007f1694f65b55), Ptr{Nothing}(0x00007f1694f66174), Ptr{Nothing}(0x00007f167c2d43da), Ptr{Nothing}(0x00007f167c2d4406), Ptr{Nothing}(0x00007f166b82df03), Ptr{Nothing}(0x00007f166b83033f), Ptr{Nothing}(0x00007f1694f42ad7), Ptr{Nothing}(0x00007f1694f424b7), Ptr{Nothing}(0x00007f1694f43533), Ptr{Nothing}(0x00007f1694f445d5), Base.InterpreterIP in top-level CodeInfo for Base.__precompile_script at statement 393, Ptr{Nothing}(0x00007f1694f64fc8), Ptr{Nothing}(0x00007f1694f658bb), Ptr{Nothing}(0x00007f1694f65274), Ptr{Nothing}(0x00007f1694f65b55), Ptr{Nothing}(0x00007f1694f66174), Ptr{Nothing}(0x00007f167c2d43da), Ptr{Nothing}(0x00007f167c2d4406), Ptr{Nothing}(0x00007f1694f42ad7), Ptr{Nothing}(0x00007f1694f424b7), Ptr{Nothing}(0x00007f1694f43533), Ptr{Nothing}(0x00007f1694f445d5), Base.InterpreterIP in top-level CodeInfo for Main at statement 66, Ptr{Nothing}(0x00007f1694f64fc8), Ptr{Nothing}(0x00007f1694f658bb), Ptr{Nothing}(0x00007f1694f654bc), Ptr{Nothing}(0x00007f1694f65b55), Ptr{Nothing}(0x00007f1694f66174), Ptr{Nothing}(0x00007f167c2d43da), Ptr{Nothing}(0x00007f166baaa0c5), Ptr{Nothing}(0x00007f166ba67e31), Ptr{Nothing}(0x00007f167c2e70a7), Ptr{Nothing}(0x00007f167c2dd93a), Ptr{Nothing}(0x00007f167c2250a8), Ptr{Nothing}(0x00007f167c22568f), Ptr{Nothing}(0x00007f1694f970d7), Ptr{Nothing}(0x00007f1694f97dfa), Ptr{Nothing}(0x0000000000401058), Ptr{Nothing}(0x00007f16959dd5cf), Ptr{Nothing}(0x00007f16959dd67f), Ptr{Nothing}(0x0000000000401084)])
+14:14:07 └ @ nothing nothing:0
+14:14:07 ┌ Warning: Failed to precompile expression
+14:14:07 │   form = precompile(Tuple{typeof(Base.Compiler.closed_wide_flow!), Bool, Any, Base.Compiler.var"#closed_wide_at!##2#closed_wide_at!##3"{Type{Array{__CheckedProgram.Entry, 1}}, Int64}, Any})
+14:14:07 │   exception = (UndefVarError(:__CheckedProgram, 0x000000000000a1fe, Main.anonymous), Union{Ptr{Nothing}, Base.InterpreterIP}[Ptr{Nothing}(0x00007f1694fbaa17), Ptr{Nothing}(0x00007f1694f42037), Ptr{Nothing}(0x00007f1694f421d0), Ptr{Nothing}(0x00007f1694f43370), Ptr{Nothing}(0x00007f1694f445d5), Base.InterpreterIP in top-level CodeInfo for Main.anonymous at statement 13, Ptr{Nothing}(0x00007f1694f64fc8), Ptr{Nothing}(0x00007f1694f65b55), Ptr{Nothing}(0x00007f1694f66174), Ptr{Nothing}(0x00007f167c2d43da), Ptr{Nothing}(0x00007f167c2d4406), Ptr{Nothing}(0x00007f166b82df03), Ptr{Nothing}(0x00007f166b83033f), Ptr{Nothing}(0x00007f1694f42ad7), Ptr{Nothing}(0x00007f1694f424b7), Ptr{Nothing}(0x00007f1694f43533), Ptr{Nothing}(0x00007f1694f445d5), Base.InterpreterIP in top-level CodeInfo for Base.__precompile_script at statement 393, Ptr{Nothing}(0x00007f1694f64fc8), Ptr{Nothing}(0x00007f1694f658bb), Ptr{Nothing}(0x00007f1694f65274), Ptr{Nothing}(0x00007f1694f65b55), Ptr{Nothing}(0x00007f1694f66174), Ptr{Nothing}(0x00007f167c2d43da), Ptr{Nothing}(0x00007f167c2d4406), Ptr{Nothing}(0x00007f1694f42ad7), Ptr{Nothing}(0x00007f1694f424b7), Ptr{Nothing}(0x00007f1694f43533), Ptr{Nothing}(0x00007f1694f445d5), Base.InterpreterIP in top-level CodeInfo for Main at statement 66, Ptr{Nothing}(0x00007f1694f64fc8), Ptr{Nothing}(0x00007f1694f658bb), Ptr{Nothing}(0x00007f1694f654bc), Ptr{Nothing}(0x00007f1694f65b55), Ptr{Nothing}(0x00007f1694f66174), Ptr{Nothing}(0x00007f167c2d43da), Ptr{Nothing}(0x00007f166baaa0c5), Ptr{Nothing}(0x00007f166ba67e31), Ptr{Nothing}(0x00007f167c2e70a7), Ptr{Nothing}(0x00007f167c2dd93a), Ptr{Nothing}(0x00007f167c2250a8), Ptr{Nothing}(0x00007f167c22568f), Ptr{Nothing}(0x00007f1694f970d7), Ptr{Nothing}(0x00007f1694f97dfa), Ptr{Nothing}(0x0000000000401058), Ptr{Nothing}(0x00007f16959dd5cf), Ptr{Nothing}(0x00007f16959dd67f), Ptr{Nothing}(0x0000000000401084)])
+14:14:07 └ @ nothing nothing:0
+14:14:08 Executed 910 precompile statements (2 failed)
+14:14:08 Precompilation complete. Summary:
+14:14:08 Total ───────  59.909736 seconds
+14:14:08 Outputting sysimage file...
+14:15:08 Output ────── 117.913639 seconds
+14:15:08     [34;1mLINK[0m [37;1musr/lib/julia/sys.so[0m
+14:17:16 Output ────── 187.661010 seconds
+14:17:16     [34;1mLINK[0m [37;1musr/lib/julia/sysfacts.so[0m
+14:17:17 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia'
+14:17:17 make[1]: Entering directory '/p/projects/coen/julia-trait-bound/wt/mem-julia'
+14:17:19     [32;1mJULIA[0m [37;1mstdlib/release.image[0m
+14:17:20 Precompiling for 2 compilation configurations...
+14:17:20    0.4 s  ✓ PCRE2_jll -g2 -O3
+14:17:20    0.4 s  ✓ dSFMT_jll -g2 -O3
+14:17:20    0.4 s  ✓ dSFMT_jll -g2 --check-bounds=yes -O3
+14:17:20    0.4 s  ✓ PCRE2_jll -g2 --check-bounds=yes -O3
+14:17:21    0.3 s  ✓ UUIDs -g2 -O3
+14:17:21    0.3 s  ✓ UUIDs -g2 --check-bounds=yes -O3
+14:17:21    0.5 s  ✓ Statistics -g2 -O3
+14:17:21    0.5 s  ✓ Statistics -g2 --check-bounds=yes -O3
+14:17:21    0.4 s  ✓ Base64 -g2 -O3
+14:17:21    0.4 s  ✓ Base64 -g2 --check-bounds=yes -O3
+14:17:21    0.4 s  ✓ CompilerSupportLibraries_jll -g2 -O3
+14:17:21    0.4 s  ✓ CompilerSupportLibraries_jll -g2 --check-bounds=yes -O3
+14:17:22    0.3 s  ✓ Logging -g2 -O3
+14:17:22    0.3 s  ✓ Logging -g2 --check-bounds=yes -O3
+14:17:22    0.3 s  ✓ CRC32c -g2 -O3
+14:17:22    0.3 s  ✓ CRC32c -g2 --check-bounds=yes -O3
+14:17:22    0.3 s  ✓ OpenSSL_jll -g2 -O3
+14:17:22    0.3 s  ✓ OpenSSL_jll -g2 --check-bounds=yes -O3
+14:17:23    0.3 s  ✓ LLVMLibUnwind_jll -g2 -O3
+14:17:23    0.3 s  ✓ LLVMLibUnwind_jll -g2 --check-bounds=yes -O3
+14:17:23    0.3 s  ✓ Future -g2 -O3
+14:17:23    0.3 s  ✓ Future -g2 --check-bounds=yes -O3
+14:17:23    0.5 s  ✓ Serialization -g2 -O3
+14:17:24    0.5 s  ✓ Serialization -g2 --check-bounds=yes -O3
+14:17:24    0.3 s  ✓ Zlib_jll -g2 -O3
+14:17:24    0.3 s  ✓ Zlib_jll -g2 --check-bounds=yes -O3
+14:17:24    0.3 s  ✓ Unicode -g2 -O3
+14:17:24    0.3 s  ✓ Unicode -g2 --check-bounds=yes -O3
+14:17:25    1.0 s  ✓ ArgTools -g2 -O3
+14:17:25    1.0 s  ✓ ArgTools -g2 --check-bounds=yes -O3
+14:17:25    0.3 s  ✓ LibUV_jll -g2 -O3
+14:17:26    0.3 s  ✓ LibUV_jll -g2 --check-bounds=yes -O3
+14:17:26    0.3 s  ✓ MozillaCACerts_jll -g2 -O3
+14:17:26    5.1 s  ✓ StyledStrings -g2 -O3
+14:17:26    0.3 s  ✓ MozillaCACerts_jll -g2 --check-bounds=yes -O3
+14:17:26    5.4 s  ✓ StyledStrings -g2 --check-bounds=yes -O3
+14:17:26    0.4 s  ✓ NetworkOptions -g2 -O3
+14:17:26    0.4 s  ✓ Mmap -g2 -O3
+14:17:26    0.4 s  ✓ NetworkOptions -g2 --check-bounds=yes -O3
+14:17:26    0.4 s  ✓ Mmap -g2 --check-bounds=yes -O3
+14:17:27    0.3 s  ✓ p7zip_jll -g2 -O3
+14:17:27    0.3 s  ✓ GMP_jll -g2 -O3
+14:17:27    0.4 s  ✓ SuiteSparse_jll -g2 -O3
+14:17:27    0.3 s  ✓ Zstd_jll -g2 -O3
+14:17:27    0.3 s  ✓ nghttp2_jll -g2 -O3
+14:17:27    0.3 s  ✓ OpenLibm_jll -g2 -O3
+14:17:27    0.3 s  ✓ p7zip_jll -g2 --check-bounds=yes -O3
+14:17:27    0.3 s  ✓ GMP_jll -g2 --check-bounds=yes -O3
+14:17:27    0.4 s  ✓ SuiteSparse_jll -g2 --check-bounds=yes -O3
+14:17:27    0.3 s  ✓ Zstd_jll -g2 --check-bounds=yes -O3
+14:17:27    0.3 s  ✓ nghttp2_jll -g2 --check-bounds=yes -O3
+14:17:28    0.3 s  ✓ OpenLibm_jll -g2 --check-bounds=yes -O3
+14:17:28    0.3 s  ✓ LibUnwind_jll -g2 -O3
+14:17:28    0.3 s  ✓ LibSSH2_jll -g2 -O3
+14:17:28    0.3 s  ✓ LibUnwind_jll -g2 --check-bounds=yes -O3
+14:17:28    0.3 s  ✓ LibSSH2_jll -g2 --check-bounds=yes -O3
+14:17:28    0.4 s  ✓ Printf -g2 -O3
+14:17:29    1.3 s  ✓ Distributed -g2 -O3
+14:17:29    0.4 s  ✓ Printf -g2 --check-bounds=yes -O3
+14:17:29    1.4 s  ✓ Distributed -g2 --check-bounds=yes -O3
+14:17:29    0.5 s  ✓ Tar -g2 -O3
+14:17:29    0.5 s  ✓ Tar -g2 --check-bounds=yes -O3
+14:17:30    1.1 s  ✓ JuliaSyntaxHighlighting -g2 -O3
+14:17:30    0.4 s  ✓ DelimitedFiles -g2 -O3
+14:17:30    1.2 s  ✓ JuliaSyntaxHighlighting -g2 --check-bounds=yes -O3
+14:17:31    0.4 s  ✓ DelimitedFiles -g2 --check-bounds=yes -O3
+14:17:31    0.3 s  ✓ MPFR_jll -g2 -O3
+14:17:31    0.3 s  ✓ libLLVM_jll -g2 -O3
+14:17:31    0.3 s  ✓ MPFR_jll -g2 --check-bounds=yes -O3
+14:17:31    2.7 s  ✓ Profile -g2 -O3
+14:17:32    0.3 s  ✓ libLLVM_jll -g2 --check-bounds=yes -O3
+14:17:32    2.9 s  ✓ Profile -g2 --check-bounds=yes -O3
+14:17:32    0.3 s  ✓ LibGit2_jll -g2 -O3
+14:17:32    0.3 s  ✓ LibCURL_jll -g2 -O3
+14:17:32    0.3 s  ✓ LibGit2_jll -g2 --check-bounds=yes -O3
+14:17:33    0.3 s  ✓ LibCURL_jll -g2 --check-bounds=yes -O3
+14:17:33    0.5 s  ✓ SharedArrays -g2 -O3
+14:17:34    3.2 s  ✓ SparseArrays -g2 -O3
+14:17:34    1.6 s  ✓ Dates -g2 -O3
+14:17:34    0.5 s  ✓ SharedArrays -g2 --check-bounds=yes -O3
+14:17:34    3.1 s  ✓ SparseArrays -g2 --check-bounds=yes -O3
+14:17:35    1.7 s  ✓ Dates -g2 --check-bounds=yes -O3
+14:17:35    0.3 s  ✓ LLD_jll -g2 -O3
+14:17:35    0.4 s  ✓ LLD_jll -g2 --check-bounds=yes -O3
+14:17:36    0.5 s  ✓ LibCURL -g2 -O3
+14:17:37    1.8 s  ✓ LibGit2 -g2 -O3
+14:17:37    0.5 s  ✓ LibCURL -g2 --check-bounds=yes -O3
+14:17:37    3.1 s  ✓ Markdown -g2 -O3
+14:17:37    1.8 s  ✓ LibGit2 -g2 --check-bounds=yes -O3
+14:17:37    3.2 s  ✓ Markdown -g2 --check-bounds=yes -O3
+14:17:38    0.6 s  ✓ Statistics → SparseArraysExt -g2 -O3
+14:17:38    0.5 s  ✓ Statistics → SparseArraysExt -g2 --check-bounds=yes -O3
+14:17:39    1.6 s  ✓ TOML -g2 -O3
+14:17:39    1.7 s  ✓ TOML -g2 --check-bounds=yes -O3
+14:17:40    1.1 s  ✓ InteractiveUtils -g2 -O3
+14:17:40    2.2 s  ✓ Downloads -g2 -O3
+14:17:40    2.2 s  ✓ Downloads -g2 --check-bounds=yes -O3
+14:17:40    1.1 s  ✓ InteractiveUtils -g2 --check-bounds=yes -O3
+14:17:43    2.9 s  ✓ Test -g2 -O3
+14:17:46    3.0 s  ✓ Test -g2 --check-bounds=yes -O3
+14:18:09   29.6 s  ✓ REPL -g2 -O3
+14:18:16   30.5 s  ✓ REPL -g2 --check-bounds=yes -O3
+14:18:25   44.4 s  ✓ Pkg -g2 -O3
+14:18:25    0.7 s  ✓ LazyArtifacts -g2 -O3
+14:18:27    2.4 s  ✓ Pkg → REPLExt -g2 -O3
+14:18:28   48.0 s  ✓ Pkg -g2 --check-bounds=yes -O3
+14:18:29    0.8 s  ✓ LazyArtifacts -g2 --check-bounds=yes -O3
+14:18:31    2.6 s  ✓ Pkg → REPLExt -g2 --check-bounds=yes -O3
+14:18:31   108 dependency configurations successfully precompiled in 72 seconds
+14:18:31 make[1]: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia'
+14:18:31 make: Leaving directory '/p/projects/coen/julia-trait-bound/wt/mem-julia'
+14:18:32 [build.sh] done: wall 860 s, peak RSS of the largest process 9552 MB (sampled), narrowed 0
+BUILD EXIT 0

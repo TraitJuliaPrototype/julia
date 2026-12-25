@@ -1075,7 +1075,7 @@ function optimize(interp::AbstractInterpreter, opt::OptimizationState, caller::I
 end
 # the passes, and the dynamic calls they leave (compiler §2.7)
 function optimize_passes(interp::AbstractInterpreter, opt::OptimizationState, caller::InferenceResult)
-    @zone "CC: OPTIMIZER" ir = run_passes_ipo_safe(opt.src, opt)
+    @zone "CC: OPTIMIZER" ir = run_passes_ipo_safe(opt.src, opt, nothing, closed_build(interp) ? caller : nothing)
     note_dynamic_calls!(ir, caller)
     return ir
 end
@@ -1107,7 +1107,8 @@ matchpass(::Nothing, _, _) = false
 function run_passes_ipo_safe(
     ci::CodeInfo,
     sv::OptimizationState,
-    optimize_until::Union{Nothing, Int, String} = nothing)  # run all passes by default
+    optimize_until::Union{Nothing, Int, String} = nothing,  # run all passes by default
+    forgets::Union{Nothing, InferenceResult} = nothing)     # a closed build: the answer whose code this is (compiler §7.6)
     if optimize_until isa String && !contains_is(ALL_PASS_NAMES, optimize_until)
         error("invalid `optimize_until` argument, no such optimization pass")
     elseif optimize_until isa Int && (optimize_until < 1 || optimize_until > length(ALL_PASS_NAMES))
@@ -1120,6 +1121,8 @@ function run_passes_ipo_safe(
     @pass "CC: SLOT2REG"  ir = slot2reg(ir, ci, sv)
     # TODO: Domsorting can produce an updated domtree - no need to recompute here
     @pass "CC: COMPACT_1" ir = compact!(ir)
+    # (before the first pass that uses a set's count)
+    forgets === nothing || read_forgotten!(ir, forgets)
     @pass "CC: INLINING"  ir = ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds)
     # @zone "CC: VERIFY 2" verify_ir(ir)
     @pass "CC: COMPACT_2" ir = compact!(ir)

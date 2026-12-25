@@ -617,6 +617,35 @@ JL_CALLABLE(jl_f_throw_methoderror)
     return jl_nothing;
 }
 
+// Past the branches of a closed build's split at a set (`Core._split_rest`): `args`, the function first, are of the types
+// `counted` that the build counted; else the build missed a member, and the error says so.
+JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *args)
+{
+    if (jl_isa(args, counted))
+        return;
+    size_t i, n = jl_nfields(args);
+    jl_value_t *x = NULL, *f = jl_get_nth_field(args, 0);
+    JL_GC_PUSH2(&x, &f);
+    for (i = 0; i < n; i++) {
+        x = jl_get_nth_field(args, i);
+        if (counted == jl_bottom_type || i >= jl_nparams(counted) || !jl_isa(x, jl_tparam(counted, i)))
+            break;
+    }
+    ios_t t, g;
+    ios_mem(&t, 256);
+    ios_mem(&g, 64);
+    jl_static_show((JL_STREAM*)&t, (jl_value_t*)jl_typeof(x));
+    jl_static_show((JL_STREAM*)&g, f);
+    ios_putc(0, &t);
+    ios_putc(0, &g);
+    x = jl_pchar_to_string(t.buf, strlen(t.buf));
+    f = jl_pchar_to_string(g.buf, strlen(g.buf));
+    ios_close(&t);
+    ios_close(&g);
+    jl_errorf("the build of this program missed a member: a value of type %s reached a call of %s that was built for other "
+              "types alone. This is a fault of the build, not of the program", jl_string_data(x), jl_string_data(f));
+}
+
 JL_CALLABLE(jl_f_ifelse)
 {
     JL_NARGS(ifelse, 3, 3);
