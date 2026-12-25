@@ -1719,9 +1719,11 @@ end
 function handle_call!(todo::Vector{Pair{Int,Any}},
     ir::IRCode, idx::Int, stmt::Expr, @nospecialize(info::CallInfo), flag::UInt32, sig::Signature,
     state::InliningState)
-    # an operation's split (compiler §7.2, open issue 167): its cases' edges are collected apart, and a
-    # branch keeps its edge only where it is inlined or stays a direct call
+    # a session's split of an operation (compiler §7.2, open issue 167): its cases' edges are collected apart, and a
+    # branch keeps its edge only where it is inlined or stays a direct call. A closed build's (§7.6) leaves nothing to
+    # dispatch: its edges are an ordinary call's
     split = info isa SplitCallInfo
+    apart = split && !(info::SplitCallInfo).closed
     if split && closed_no_member_info(info::SplitCallInfo)
         # a closed build's call at a set with no member (compiler §7.6): it raises `MethodError`; no value
         # reaches it, so the verifier lists it as no "no method"
@@ -1732,7 +1734,7 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
         inst[:flag] = IR_FLAG_NO_MEMBER
         return nothing
     end
-    estate = split ? InliningState(Any[], state.world, state.interp, state.opt_cache, state.cycle_results) : state
+    estate = apart ? InliningState(Any[], state.world, state.interp, state.opt_cache, state.cycle_results) : state
     cases = compute_inlining_cases(info, flag, sig, estate)
     if cases === nothing
         # an operation's call that is not split: the dynamic call, asserted (in a package's check one a program's
@@ -1757,7 +1759,7 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
         return nothing
     end
     table = fallback_rt === nothing ? nothing : split_fallback_table(sig, fallback_rt, closed_build(state.interp))
-    if split
+    if apart
         for i in 1:length(cases)
             c = cases[i]
             item = c.item
