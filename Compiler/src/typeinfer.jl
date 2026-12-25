@@ -2089,6 +2089,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                         code_cache(interp)[mi] = callee
                     else
                         # Use an existing CI from the cache, if there is available one that is compatible
+                        closed_active() === nothing || push!(closed_tables().made_again, callee)
                         callee = cached
                     end
                 end
@@ -2230,6 +2231,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         # (a closed build's rounds: see below)
         empty!(closed_tables().candidate_counts)
         empty!(closed_tables().task_functions)
+        empty!(closed_tables().made_again)
         invokelatest_queue = CompilationQueue(;
             interp = NativeInterpreter(get_world_counter(); inf_params)
         )
@@ -2411,6 +2413,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # (a round infers again code that read the members: what its records reach is decided again)
             empty!(owner.below)
             empty!(closed_tables().task_functions)
+            empty!(closed_tables().made_again)
             codeinfos = []
             empty!(interp.inf_cache)
             empty!(interp.other_cache)

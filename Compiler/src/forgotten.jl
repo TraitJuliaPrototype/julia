@@ -285,8 +285,22 @@ function taken_answer!(out::Vector{Any}, @nospecialize(res), @nospecialize(edge)
     elseif edge !== nothing
         taken_answer!(out, edge)
     elseif match !== nothing && !has_free_typevars(match.spec_types)
-        taken_answer!(out, specialize_method(match; preexisting = true))
+        # (inference did not ask it: the optimizer names its instance)
+        taken_answer!(out, specialize_method(match))
     end
+    isempty(out) || taken_compiled!(out, (out[end]::TakenAnswer).mi)
+    return nothing
+end
+# where a parameter of the method is not known, the code that runs is the instance at the compileable signature
+# (`compileable_specialization`), which may forget more of the arguments
+function taken_compiled!(out::Vector{Any}, mi::MethodInstance)
+    m = mi.def
+    m isa Method && any(@nospecialize(p) -> p isa TypeVar, mi.sparam_vals) || return nothing
+    sig = get_compileable_sig(m, mi.specTypes, mi.sparam_vals)
+    (sig === nothing || sig === mi.specTypes) && return nothing
+    sp_ = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::SimpleVector
+    wide = specialize_method(m, sig, sp_[2]::SimpleVector)
+    wide === nothing || wide === mi || taken_answer!(out, wide)
     return nothing
 end
 function taken_matches!(out::Vector{Any}, info::MethodMatchInfo, results, base::Int)
@@ -1246,12 +1260,19 @@ function closed_count_wide!()
             closed_note_parameters!(t.used_types[k]::DataType)
         end
         a = ClosedArrivals()
+        sites = closed_field_sites()
         for n in 1:length(t.wide)
             length(t.wide_done) < n && push!(t.wide_done, BitSet())
             x = t.wide[n]::Pair{Any,Any}
             w = x.first::WideField
             P = x.second
+            w.how === :read || closed_same_object!(w, P, sites)
             w.name === :element! && (closed_count_elements!(w, P, t.wide_done[n]::BitSet); continue)
+            O = w.object
+            if isconcretetype(O)            # (a field whose name the code does not know, or an object made at one of two types)
+                closed_wide_at!(w, O::DataType, P)
+                continue
+            end
             w.how === :made && continue
             O = closed_objects_place(w)
             if O isa ClosedSite
@@ -1262,6 +1283,32 @@ function closed_count_wide!()
                     closed_count_objects!(w, P, closed_arrivals!(a, Q), t.wide_done[n]::BitSet)
                 end
             end
+        end
+    end
+    return nothing
+end
+# the fields and elements that code reads or stores to at a concrete type, by the type's name (not a tuple's: a concrete tuple type
+# names its values' types)
+function closed_field_sites()
+    sites = IdDict{Any,Any}()
+    for (S, _) in closed_tables().site_types
+        S isa ClosedSite || continue
+        T = S.key
+        T isa DataType && isconcretetype(T) && (S.k > 0 || T <: GenericMemoryRef) || continue
+        push!(get!(() -> Any[], sites, T.name)::Vector{Any}, S)
+    end
+    return sites
+end
+# an object that is made, or a memory stored to, at a type that is not concrete may be read where its type is known: what is put in it is there too
+function closed_same_object!(w::WideField, @nospecialize(P), sites::IdDict{Any,Any})
+    O = unwrap_unionall(w.object)
+    (w.how === :made ? O isa DataType && !(O <: Tuple) : w.name === :element! && O isa DataType) && !isconcretetype(O) || return nothing
+    for p in sites
+        (isabstracttype(O) || p.first === O.name) || continue
+        for S in p.second::Vector{Any}
+            T = S.key::DataType
+            T <: w.object || continue
+            (w.name === :element! ? S.k == 0 : S.k > 0 && (w.name === nothing || closed_field_index(T, w.name) == S.k)) && closed_pass!(P, S)
         end
     end
     return nothing
@@ -1373,7 +1420,7 @@ function closed_note_used!(codeinfos::Vector{Any})
     n = t.used_pairs
     roots = Any[]
     starts = Any[]
-    for item in codeinfos
+    for items in (codeinfos, t.made_again), item in items
         item isa CodeInstance || continue
         use_const_api(item) || push!(roots, item)
         # (code run at the program's start: each module's `__init__` in the output, and what its code calls)
@@ -1420,7 +1467,7 @@ function closed_note_used!(codeinfos::Vector{Any})
                 closed_note_constant!(a, P)
             elseif kind === FG_WIDE
                 at = get!(() -> Any[], t.wide_places, a)
-                any(@nospecialize(Q) -> Q === P, at) || (push!(at, P); push!(t.wide, Pair{Any,Any}(a, P)))
+                contains_is(at::Vector{Any}, P) || (push!(at, P); push!(t.wide, Pair{Any,Any}(a, P)))
             elseif kind === FG_UNKNOWN
                 closed_note_unknown!(a, P)
             end
@@ -1487,7 +1534,7 @@ function closed_missed_set(@nospecialize(T), world::UInt)
         for (X, _) in closed_tables().candidate_counts
             (X === ClosedRaised || !(T <: X)) && continue
             c = closed_candidates(X)
-            c === nothing || any(@nospecialize(C) -> C === T, c::Vector{Any}) || return X
+            c === nothing || contains_is(c::Vector{Any}, T) || return X
         end
         return nothing
     finally

@@ -1100,6 +1100,7 @@ function closed_used_reset!(t::ClosedTables = closed_tables())
     empty!(t.wide_done)
     empty!(t.unknown)
     empty!(t.task_functions)
+    empty!(t.made_again)
     empty!(t.saturated)
     t.used_pairs = 0
     closed_memo_reset!(t)

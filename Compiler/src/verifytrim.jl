@@ -70,12 +70,15 @@ function verify_failed_member_note(@nospecialize(stmt), codeinfo::CodeInfo, spty
     return ""
 end
 
+# (in the latest world: a package's method of `print` ends no code of the verifier)
+note_text(@nospecialize(xs...)) = Core.invokelatest(Base.string, xs...)::Base.String
+
 # A call left to dispatch at a set whose members the build cannot list (compiler §7.6): the set, and why
 function verify_saturated_note(@nospecialize(stmt), codeinfo::CodeInfo, sptypes::Vector{VarState})
     for a in (stmt::Expr).args
         t = widenconst(argextype(a, codeinfo, sptypes))
         why = closed_saturated_reason(t)
-        why === nothing || return Base.string(": the members of `", t, "` cannot be listed: ", why...)
+        why === nothing || return note_text(": the members of `", t, "` cannot be listed: ", why...)
     end
     return ""
 end
@@ -90,7 +93,7 @@ function verify_missed_member(interp::NativeInterpreter, types::Vector{Any})
     end
     for k in 2:length(types)
         X = closed_missed_set(types[k], get_inference_world(interp))
-        X === nothing || return Base.string("the build missed a member: a `", types[k], "` reaches a call built for the members of `", X,
+        X === nothing || return note_text("the build missed a member: a `", types[k], "` reaches a call built for the members of `", X,
             "`, and was not counted as one. This is a fault of the build, not of the program")
     end
     return ""
