@@ -193,7 +193,7 @@ forgotten_elements!(r::ForgottenReader, @nospecialize(R)) = forgotten_site!(r, R
 function closed_field_index(T::DataType, @nospecialize(name))
     nf = datatype_fieldcount(T)
     nf === nothing && return 0
-    i = name isa Symbol ? (T <: Tuple ? 0 : fieldindex(T, name, false)) : name isa Int ? name : 0
+    i = (name isa Symbol ? (T <: Tuple ? 0 : fieldindex(T, name, false)) : name isa Int ? name : 0)::Int
     return 1 <= i <= nf ? i : 0
 end
 # The place of the field `nm` (its type in the lattice) of an object typed `O`, read or stored to: a concrete type's own
@@ -218,12 +218,14 @@ end
 function closed_wide_type(w::WideField)
     T = unwrap_unionall(w.object)
     T isa DataType || return Any
+    T = T::DataType
     if w.name === :element!
         return T <: GenericMemoryRef ? rewrap_unionall(T.parameters[2], w.object) : Any
     end
     if T <: Tuple && !isempty(T.parameters) && isvarargtype(T.parameters[end])
         n = length(T.parameters)
-        k = w.name isa Int ? w.name : n == 1 ? 1 : 0
+        name = w.name
+        k = name isa Int ? name : n == 1 ? 1 : 0
         F = k == 0 ? Any : k < n ? T.parameters[k] : unwrapva(T.parameters[n])
         return rewrap_unionall(F, w.object)
     end
@@ -375,7 +377,7 @@ function forgotten_origins!(out::Vector{Any}, r::ForgottenReader, @nospecialize(
         T = forgotten_type(r, x)
         m = r.result.linfo.def
         key = forgotten_key(r.result)
-        push!(out, !(m isa Method && x.n >= 1) ? T : m.isva && x.n >= Int(m.nargs) ? forgotten_objects!(r, closed_tail(r.result.linfo), :made, key) :
+        push!(out, !(m isa Method && x.n >= 1) ? T : m.isva && x.n >= Int((m::Method).nargs) ? forgotten_objects!(r, closed_tail(r.result.linfo), :made, key) :
                    forgotten_site!(r, key, x.n, T))
         return out
     elseif x isa GlobalRef
@@ -544,8 +546,9 @@ end
 function forgotten_applied!(r::ForgottenReader, @nospecialize(x))
     for O in uniontypes(forgotten_type(r, x))
         O isa DataType && O <: Tuple && !isconcretetype(O) || continue
-        for i in 1:length(O.parameters)
-            F = O.parameters[i]
+        ps = (O::DataType).parameters
+        for i in 1:length(ps)
+            F = ps[i]
             isvarargtype(F) && (F = unwrapva(F))
             F isa Type && closed_typed_by_set(F) && forgotten_field_into!(r, x, O, i, F)
         end
@@ -1116,7 +1119,7 @@ end
 function closed_wide_at!(w::WideField, T::DataType, @nospecialize(P))
     if w.name === :element!
         R = T <: GenericMemoryRef ? T : T <: GenericMemory ? memoryref_type(T) : T <: Array ? fieldtype(T, :ref) : return nothing
-        R <: w.object && closed_wide_flow!(w.how !== :read, R.parameters[2], R, 0, P)
+        R <: w.object && closed_wide_flow!(w.how !== :read, (R::DataType).parameters[2], R, 0, P)
         return nothing
     end
     (T <: w.object && isstructtype(T) && !(T <: Type)) || return nothing
@@ -1306,6 +1309,7 @@ function closed_same_object!(w::WideField, @nospecialize(P), sites::IdDict{Any,A
     for p in sites
         (isabstracttype(O) || p.first === O.name) || continue
         for S in p.second::Vector{Any}
+            S = S::ClosedSite
             T = S.key::DataType
             T <: w.object || continue
             (w.name === :element! ? S.k == 0 : S.k > 0 && (w.name === nothing || closed_field_index(T, w.name) == S.k)) && closed_pass!(P, S)

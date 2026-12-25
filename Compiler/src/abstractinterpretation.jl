@@ -1008,7 +1008,7 @@ function closed_place(@nospecialize(P))
         for Q in closed_tables().unionall_places
             v = unwrap_unionall(Q)
             (u isa DataType && v isa DataType && u.name !== v.name) && continue
-            if Q == P
+            if (Q::Type) == (P::Type)
                 closed_tables().place_of[P] = Q
                 return Q
             end
@@ -1144,6 +1144,8 @@ function closed_inputs_differ(@nospecialize(Q), @nospecialize(p))
     uq = unwrap_unionall(Q)
     up = unwrap_unionall(p)
     (uq isa DataType && up isa DataType && uq.name === up.name) || return false
+    uq = uq::DataType
+    up = up::DataType
     inputs = getfield(up.name, :input_params)::UInt8
     inputs == 0x00 && return false
     n = length(up.parameters)
