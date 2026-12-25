@@ -911,16 +911,18 @@ end
 # whose members by use are the exceptions the program raises; with other values raised, the union of them all; `exct` where
 # a value raised is not known. The frame reads the program's members, and is inferred again where they grow.
 function closed_caught_type(interp::AbstractInterpreter, @nospecialize(exct), sv::InferenceState)
-    (closed_program(interp) && closed_by_use(Exception) && !closed_keeps_type(exct)) || return exct
+    # (an exception made in the guarded code may be known by its fields: `PartialStruct`)
+    T = widenconst(exct)
+    (closed_program(interp) && closed_by_use(Exception) && !closed_keeps_type(T)) || return exct
     note_closed_operation!(sv)
     others = closed_candidates(ClosedRaised)::Vector{Any}
     closed_read_members!(sv, ClosedRaised, others)
     any(x -> x === Any, others) && return exct
-    isempty(others) && return exct === Any ? Exception : typeintersect(exct, Exception)
+    isempty(others) && return T === Any ? Exception : typeintersect(T, Exception)
     c = closed_candidates(Exception)
     (c === nothing || length(c) + length(others) > MAX_CLOSED_SPLITS) && return exct
     closed_read_members!(sv, Exception, c)
-    return typeintersect(exct, Union{c..., others...})
+    return typeintersect(T, Union{c..., others...})
 end
 # A place a build names by its site, not by its type (compiler §7.6): an instance's argument (`k ≥ 1`) or result
 # (`k = 0`), a struct type's field, a memory's elements, where the place is typed by an abstract type that is no
