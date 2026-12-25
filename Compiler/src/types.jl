@@ -507,6 +507,7 @@ mutable struct ClosedTables
     walked_globals::IdSet{Any}               # the globals whose value in the image is walked
     wide::Vector{Any}                        # the fields of objects of unknown types, each with its place
     wide_places::IdDict{Any,Any}             # each of them, with its places
+    wide_done::Vector{Any}                   # by number in `wide`: what it has been joined with (`closed_count_wide!`)
     unknown::IdDict{Any,Any}                 # a place that a value of a type nothing names reaches, with who makes it
     task_functions::IdSet{Any}               # the types of the functions that a task may run, compiled in this round (`closed_task_functions!`)
 end
@@ -515,7 +516,7 @@ ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,Id
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
                               IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(),
                               IdDict{MethodInstance,IdDict{Any,Vector{Any}}}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[],
-                              IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), Any[], IdDict{Any,Any}(), IdDict{Any,Any}(),
+                              IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), Any[], IdDict{Any,Any}(), Any[], IdDict{Any,Any}(),
                               IdSet{Any}())
 const SESSION_TABLES = ClosedTables()
 

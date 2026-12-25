@@ -873,6 +873,10 @@ function closed_note_runtime!()
         end
         p.first === Exception && note_closed_flow!(closed_raised_site(), Exception)
     end
+    # (a type's parameters, a method's signature: what the runtime itself puts in a `svec`)
+    for T in Any[DataType, UnionAll, Union, Core.TypeofBottom, TypeVar, Core.TypeofVararg, Symbol, Int, Bool]
+        note_used_type!(T, closed_site(SimpleVector, 0, Any))
+    end
     return nothing
 end
 # The place of what a program raises: each `throw`'s value goes there, and a caught value comes from it
@@ -1093,6 +1097,7 @@ function closed_used_reset!(t::ClosedTables = closed_tables())
     empty!(t.walked_globals)
     empty!(t.wide)
     empty!(t.wide_places)
+    empty!(t.wide_done)
     empty!(t.unknown)
     empty!(t.task_functions)
     empty!(t.saturated)
@@ -1206,6 +1211,10 @@ function closed_place_name(@nospecialize(P))
     key isa WideField && return Any["a field of a value typed `", key.object, "`"]
     key isa DataType && P.k > 0 && return Any["the field `", fieldname(key, P.k), "` of `", key, "`"]
     key isa DataType && key <: GenericMemoryRef && return Any["the elements of a memory of `", key.parameters[2], "`"]
+    key === ClosedRaised && return Any["an exception raised"]
+    key === SimpleVector && return Any["an element of a `svec`"]
+    key === IdDict && return Any["a value of an `IdDict`"]
+    key === Ptr && return Any["an object read from its address"]
     return Any["its result"]
 end
 closed_place_text(@nospecialize(P)) = P isa ClosedSite ? closed_place_name(P) : Any[P]
