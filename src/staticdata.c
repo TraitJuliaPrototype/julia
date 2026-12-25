@@ -801,6 +801,8 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
             jl_code_instance_t *next = jl_atomic_load_relaxed(&ci->next), *kept = trimmed_kept_code(mi, next);
             if (kept != next)
                 record_field_change((jl_value_t**)&ci->next, (jl_value_t*)kept);
+            // inference's results beside the code (the record of its calls, compiler §3.4, the arguments' escapes): only a compiler reads them
+            record_field_change((jl_value_t**)&ci->analysis_results, jl_nothing);
         }
         if (s->incremental) {
             // make sure we don't serialize other reachable cache entries of foreign methods
