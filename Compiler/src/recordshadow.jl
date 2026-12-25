@@ -111,7 +111,7 @@ function shadow_target_record(@nospecialize(t), @nospecialize(owner), cmap::IdDi
     isdefined(t, :cache) || return nothing
     c = t.cache
     while true
-        c.owner === owner && return Compiler.call_record(c)
+        Compiler.reads_owner(c.owner, owner) && return Compiler.call_record(c)
         isdefined(c, :next) || return nothing
         c = c.next
     end

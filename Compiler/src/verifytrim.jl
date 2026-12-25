@@ -19,7 +19,7 @@ using ..Compiler:
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
      IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, has_standin, declared_typename,
-     closed_drop_kept_bindings,
+     closed_drop_kept_bindings, reads_owner,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -1038,7 +1038,7 @@ function get_verify_typeinf_trim(codeinfos::Vector{Any}, @nospecialize(owner = n
             push!(inspected, item)
             src = codeinfos[i + 1]
             src isa CodeInfo && (srcs[item] = src)
-            if item.owner === owner && item.min_world <= this_world <= item.max_world
+            if reads_owner(item.owner, owner) && item.min_world <= this_world <= item.max_world
                 mi = get_ci_mi(item)
                 if mi === item.def
                     caches[mi] = item

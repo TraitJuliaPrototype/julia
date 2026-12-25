@@ -498,6 +498,14 @@ int jl_policy_mask(jl_method_instance_t *mi, int policy) JL_NOTSAFEPOINT
     int facts = policy < 0 ? mi_policy_facts_at(mi, JL_REACH_RUNTIME) : policy != 0;
     return (facts ? JL_CODE_FACTS : 0) | (output ? JL_CODE_OUTPUT : 0);
 }
+// The owner of a CodeInstance changed: a program's check, at its end, leaves what holds for every program to the checks
+// after it (`closed_keep!`, compiler §7.6). Neither owner is Julia's, so no code that runs is looked up under either
+JL_DLLEXPORT void jl_ci_set_owner(jl_code_instance_t *ci, jl_value_t *owner) JL_NOTSAFEPOINT
+{
+    ci->owner = owner;
+    jl_gc_wb(ci, owner);
+}
+
 // Records the policy a new CodeInstance is compiled in, before it is published. -1 leaves the one it was made with.
 JL_DLLEXPORT void jl_ci_set_policy(jl_code_instance_t *ci, int facts) JL_NOTSAFEPOINT
 {
@@ -5128,6 +5136,32 @@ static int could_lower_mt_cache(jl_typemap_entry_t *oldentry, void *closure0)
     return 1;
 }
 
+// What a cache holds of the instances `oldmi`, which the new method shadows, ends
+static void method_cache_shadow(jl_methcache_t *mc, jl_array_t *oldmi, jl_typemap_entry_t *newentry, size_t max_world)
+{
+    // drop leafcache and search mc->cache and drop anything that might overlap with the new method
+    // this is very cheap, so we don't mind being very conservative at over-approximating this
+    struct invalidate_mt_env mt_cache_env;
+    mt_cache_env.max_world = max_world;
+    mt_cache_env.shadowed = oldmi;
+    mt_cache_env.newentry = newentry;
+    mt_cache_env.stats = NULL;
+
+    jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
+    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
+    size_t i, l = leafcache->length;
+    for (i = 1; i < l; i += 2) {
+        jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
+        if (entry) {
+            while (entry != jl_nothing) {
+                jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
+                entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
+            }
+        }
+    }
+    jl_atomic_store_relaxed(&mc->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
+}
+
 void jl_method_table_activate(jl_typemap_entry_t *newentry)
 {
     JL_TIMING(ADD_METHOD, ADD_METHOD);
@@ -5289,31 +5323,16 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
     struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL};
     invalidate_missing_backedges(&typename_env);
     invalidated |= typename_env.invalidated;
-    if (oldmi && jl_array_nrows(oldmi)) {
-        // drop leafcache and search mc->cache and drop anything that might overlap with the new method
-        // this is very cheap, so we don't mind being very conservative at over-approximating this
-        struct invalidate_mt_env mt_cache_env;
-        mt_cache_env.max_world = max_world;
-        mt_cache_env.shadowed = oldmi;
-        mt_cache_env.newentry = newentry;
-        mt_cache_env.stats = NULL;
-
-        jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
-        jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-        size_t i, l = leafcache->length;
-        for (i = 1; i < l; i += 2) {
-            jl_value_t *entry = jl_genericmemory_ptr_ref(leafcache, i);
-            if (entry) {
-                while (entry != jl_nothing) {
-                    jl_atomic_store_relaxed(&((jl_typemap_entry_t*)entry)->max_world, max_world);
-                    entry = (jl_value_t*)jl_atomic_load_relaxed(&((jl_typemap_entry_t*)entry)->next);
-                }
-            }
-        }
-        jl_atomic_store_relaxed(&mc->leafcache, (jl_genericmemory_t*)jl_an_empty_memory_any);
-    }
+    if (oldmi && jl_array_nrows(oldmi))
+        method_cache_shadow(mc, oldmi, newentry, max_world);
     JL_UNLOCK(&mc->writelock);
     JL_GC_POP(); // could_search
+    }
+    if (mt != jl_method_table && oldmi && jl_array_nrows(oldmi)) {
+        // a lookup in another table is kept in that table's own cache
+        JL_LOCK(&mt->cache->writelock);
+        method_cache_shadow(mt->cache, oldmi, newentry, max_world);
+        JL_UNLOCK(&mt->cache->writelock);
     }
     if (invalidated && _jl_debug_method_invalidation) {
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)method);
@@ -10389,11 +10408,13 @@ static int member_cache_allowed(jl_tupletype_t *tt, jl_method_t *m, jl_svec_t *s
 // member's check has failed, so the call is left to dispatch, which raises the failure. A member with no answer yet is
 // noted for the compile queue, which asks the hook before the code runs; 2 where such a member, noted inside a check,
 // stands past the queue's bound (`member_note_comparison`, `more_complex` the compiler's measure): it is not queued,
-// and the call is left to dispatch, which asks the hook at the member's first use (compiler §10.4).
+// and the call is left to dispatch, which asks the hook at the member's first use (compiler §10.4). 3 where a member was
+// noted for the queue, 4 where every member's check has passed: the call is resolved, and rests on the answer; 0 where it
+// rests on none.
 // One (member type `a`, set `X`) of the call (jl_member_note_use, below): its answer read, or the member noted for the
 // queue; `*failed` or `*left` set as the call's answer. `args` the five roots of the caller's frame.
 static void member_note_pair(jl_value_t *a, jl_value_t *X, jl_value_t *caller, jl_value_t *caller_mi,
-                             jl_value_t *more_complex, jl_value_t **args, int *failed, int *left)
+                             jl_value_t *more_complex, jl_value_t **args, int *failed, int *left, int *rests)
 {
     jl_task_t *ct = jl_current_task;
     jl_value_t *nT = jl_nothing, *nX = jl_nothing, *t0, *x0;
@@ -10402,6 +10423,10 @@ static void member_note_pair(jl_value_t *a, jl_value_t *X, jl_value_t *caller, j
     args[3] = args[4] = jl_nothing;
     JL_LOCK(&jl_member_state_lock);
     jl_value_t *st = member_state_get(a, X);
+    if (st == jl_true)
+        *rests |= 1;
+    else
+        *rests |= 2;
     if (st == jl_false) {
         *failed = 1;
         if (jl_is_method_instance(caller_mi))
@@ -10463,14 +10488,14 @@ static void member_note_pair(jl_value_t *a, jl_value_t *X, jl_value_t *caller, j
 // 348), nothing where an alternative holds by the answers kept, else the pairs of each alternative with no kept failure,
 // or of every alternative where each holds one (the call is then left to dispatch, which raises).
 static void member_note_list(jl_array_t *l, jl_value_t *caller, jl_value_t *caller_mi, jl_value_t *more_complex,
-                             jl_value_t **args, int *failed, int *left)
+                             jl_value_t **args, int *failed, int *left, int *rests)
 {
     for (size_t i = 0; i + 1 < jl_array_nrows(l); i += 2) {
         jl_value_t *a = jl_array_ptr_ref(l, i), *X = jl_array_ptr_ref(l, i + 1);
         JL_GC_PROMISE_ROOTED(a); // held by the pairs, which the caller roots and which only grow
         JL_GC_PROMISE_ROOTED(X);
         if (a != jl_nothing) {
-            member_note_pair(a, X, caller, caller_mi, more_complex, args, failed, left);
+            member_note_pair(a, X, caller, caller_mi, more_complex, args, failed, left, rests);
             continue;
         }
         jl_array_t *G = (jl_array_t*)X;
@@ -10483,6 +10508,7 @@ static void member_note_list(jl_array_t *l, jl_value_t *caller, jl_value_t *call
             nclear += !member_list_failed(S);
         }
         JL_UNLOCK(&jl_member_state_lock);
+        *rests |= 1;
         if (holds)
             continue;
         for (size_t k = 0; k < n; k++) {
@@ -10492,7 +10518,7 @@ static void member_note_list(jl_array_t *l, jl_value_t *caller, jl_value_t *call
             int f = member_list_failed(S);
             JL_UNLOCK(&jl_member_state_lock);
             if (nclear == 0 || !f)
-                member_note_list(S, caller, caller_mi, more_complex, args, failed, left);
+                member_note_list(S, caller, caller_mi, more_complex, args, failed, left, rests);
         }
     }
 }
@@ -10515,7 +10541,7 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         return 0;
     if (more_complex == jl_nothing)
         more_complex = NULL;
-    int failed = 0, left = 0;
+    int failed = 0, left = 0, rests = 0;
     jl_value_t **args;
     // the measure's call (the measure, the member, the type compared with, the noter's type), the noter's set; the pairs;
     // the match's static parameters
@@ -10525,7 +10551,7 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
         member_pairs_tuple(spec, sig, 1, 0, &env);
     }
     if (args[5] != NULL)
-        member_note_list((jl_array_t*)args[5], caller, caller_mi, more_complex, args, &failed, &left);
+        member_note_list((jl_array_t*)args[5], caller, caller_mi, more_complex, args, &failed, &left, &rests);
     if (boxS != NULL) {
         JL_GC_PROMISE_ROOTED(boxS); // a parameter of the call's types, which the caller roots
         jl_value_t *a = jl_tparam(spec, 1);
@@ -10535,7 +10561,7 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
             for (size_t i = 0; i < k; i++) {
                 jl_value_t *X = sets[i];
                 JL_GC_PROMISE_ROOTED(X); // a set's wrapper, rooted by its type name
-                member_note_pair(a, X, caller, caller_mi, more_complex, args, &failed, &left);
+                member_note_pair(a, X, caller, caller_mi, more_complex, args, &failed, &left, &rests);
             }
         }
     }
@@ -10546,7 +10572,7 @@ JL_DLLEXPORT int jl_member_note_use(jl_value_t *spec, jl_method_t *m, jl_value_t
     // among them): its entry is lowered all the same
     if ((failed || left) && jl_is_dispatch_tupletype(spec))
         member_hook_uncache((jl_tupletype_t*)spec);
-    return failed ? 1 : left ? 2 : 0;
+    return failed ? 1 : left ? 2 : rests & 2 ? 3 : rests ? 4 : 0;
 }
 
 // A failed check: the code inferred with the member's use resolved is invalidated, with its callers.

@@ -22,6 +22,7 @@ function setindex!(cache::InternalCodeCache, ci::CodeInstance, mi::MethodInstanc
     # none of it, traits §14.1, "the check leaves nothing in the world")
     if isa(cache.owner, ClosedCheck)
         push!((cache.owner::ClosedCheck).codes, ci)
+        delete!((cache.owner::ClosedCheck).limited, mi)
     elseif isa(m, Method)
         ccall(:jl_push_newly_inferred, Cvoid, (Any,), ci)
     end
@@ -80,7 +81,12 @@ end
 function get(wvc::WorldView{InternalCodeCache}, mi::MethodInstance, default)
     r = ccall(:jl_rettype_inferred_policy, Any, (Any, Any, UInt, UInt, Cint), wvc.cache.owner, mi, first(wvc.worlds), last(wvc.worlds), wvc.cache.policy)
     if r === nothing
-        return default
+        # (a program's check reads also what the checks before it left for every program, compiler §7.6)
+        o = wvc.cache.owner
+        k = o isa ClosedCheck ? o.kept : nothing
+        k === nothing && return default
+        r = ccall(:jl_rettype_inferred_policy, Any, (Any, Any, UInt, UInt, Cint), k, mi, first(wvc.worlds), last(wvc.worlds), wvc.cache.policy)
+        r === nothing && return default
     end
     return r::CodeInstance
 end

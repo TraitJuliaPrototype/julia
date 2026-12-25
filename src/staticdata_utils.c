@@ -538,7 +538,7 @@ static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_ca
         debug_ext = e != NULL && e[0] == '1';
     }
     size_t n_replaced = 0, n_nohash = 0, n_noinferred = 0, n_internal = 0, n_found1 = 0, n_g2 = 0, n_dropped = 0, n_found2 = 0;
-    size_t n_dropped_facts = 0;
+    size_t n_dropped_facts = 0, n_kept = 0;
     for (i = n0; i-- > 0; ) {
         jl_code_instance_t *ci = (jl_code_instance_t*)jl_array_ptr_ref(list, i);
         assert(jl_is_code_instance(ci));
@@ -577,6 +577,12 @@ static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_ca
                 n_g2++;
                 jl_array_ptr_1d_push(new_ext_cis, (jl_value_t*)ci);
             }
+            else if (found == 0 && jl_is_mtable(ci->owner)) {
+                // code of a program's check that holds for every program, whose owner is the table of the build's
+                // replacements (compiler §7.6): nothing the image runs calls it, and a check in a session reads it
+                n_kept++;
+                jl_array_ptr_1d_push(new_ext_cis, (jl_value_t*)ci);
+            }
             else if (found == 0) {
                 n_dropped++;
                 if (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FACTS)
@@ -596,9 +602,9 @@ static jl_array_t *queue_external_cis(jl_array_t *list, jl_query_cache *query_ca
         }
     }
     if (debug_ext)
-        jl_printf(JL_STDERR, "external CIs: %zu newly inferred; kept %zu by a backedge or a tag, %zu by G2; dropped %zu "
+        jl_printf(JL_STDERR, "external CIs: %zu newly inferred; kept %zu by a backedge or a tag, %zu by G2, %zu a check's; dropped %zu "
                   "with no backedge to the worklist (%zu of them facts), %zu replaced methods, %zu without a hash, "
-                  "%zu without inferred code, %zu internal, %zu other\n", n0, n_found1, n_g2, n_dropped,
+                  "%zu without inferred code, %zu internal, %zu other\n", n0, n_found1, n_g2, n_kept, n_dropped,
                   n_dropped_facts, n_replaced, n_nohash, n_noinferred, n_internal, n_found2);
     htable_free(&visited);
     arraylist_free(&stack);

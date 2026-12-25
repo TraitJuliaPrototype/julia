@@ -220,7 +220,7 @@ function get((; wvc, owner, opt_cache)::OptimizerCache, mi::MethodInstance, defa
         codeinst = opt_cache[mi]
         @assert codeinst.min_world ≤ wvc.worlds.min_world &&
                 wvc.worlds.max_world ≤ codeinst.max_world &&
-                codeinst.owner === owner
+                reads_owner(codeinst.owner, owner)
         @assert isdefined(codeinst, :inferred) && codeinst.inferred === nothing
         return codeinst
     end
