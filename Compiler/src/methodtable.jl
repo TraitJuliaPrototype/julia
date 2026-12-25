@@ -167,10 +167,15 @@ function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, worl
     isa(r, Vector) || return nothing
     worlds = WorldRange(_min_val[], _max_val[])
     if cells !== nothing
-        # the lookup relies on each dropped pair's absence: its result holds only where that does
+        # the lookup relies on each dropped pair's absence, or on no more memberships at it than there are: its result
+        # holds only where that does. A cell with memberships in force lists them, `svec(sig, method...)`
+        listed = Any[]
         for c in cells::SimpleVector
-            worlds = intersect(worlds, absence_worlds(c, world))
+            met, held = absence_lookup(c, world)
+            worlds = intersect(worlds, held)
+            push!(listed, isempty(met) ? c : svec(c, Any[(m::MethodMatch).method for m in met]...))
         end
+        cells = svec(listed...)
     end
     return MethodLookupResult(r, worlds, _ambig[] != 0, cells)
 end

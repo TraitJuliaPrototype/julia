@@ -173,13 +173,23 @@ end
 absence_worlds(@nospecialize(sig), world::UInt) = absence_lookup(sig, world)[2]
 # The edge of a negative the code relied on (W-141; compiler §4.8): the signature of `Core.implements` at
 # the pair, with no method. As a call that found no method, it holds a backedge at the method table
-# (`sig, Core.methodtable`) and is validated by a lookup (`0, sig`).
-function add_absence_edge!(edges::Vector{Any}, @nospecialize(sig))
+# (`sig, Core.methodtable`) and is validated by a lookup (`0, sig`). A record of a drop may have memberships in force at its
+# signature (`svec(sig, method...)`, `_findall`): the edge lists their methods as a call's does (`-n, sig, method...`), and the
+# code holds where there is no other.
+function add_absence_edge!(edges::Vector{Any}, @nospecialize(cell))
+    sig = cell isa SimpleVector ? cell[1] : cell
     for i in 2:length(edges)
         edges[i] === Core.methodtable && edges[i-1] === sig && return nothing
     end
     push!(edges, sig, Core.methodtable)
-    push!(edges, 0, sig)
+    if cell isa SimpleVector
+        push!(edges, 1 - length(cell), sig)
+        for i in 2:length(cell)
+            push!(edges, cell[i])
+        end
+    else
+        push!(edges, 0, sig)
+    end
     return nothing
 end
 # Whether an open set occurs in the type a lattice element stands for, in the type it holds as a constant, or in
