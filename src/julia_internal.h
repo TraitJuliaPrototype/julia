@@ -1113,6 +1113,8 @@ JL_DLLEXPORT int jl_sig_lower_bounds_have_memberships(jl_value_t *sig) JL_NOTSAF
 // set where the method enters its table. Whether a lookup's entry `func` at `sig` has such a bound that holds membership
 // entries (compiler §5.3, §5.5): a method without the mark has none, and nothing is walked.
 #define JL_METHOD_SIG_LOWER_BOUND 4
+// Bit 3: the signature relates two places by a variable that one of its own types bounds by a set (`sig_relates_arguments`).
+#define JL_METHOD_SIG_BOUNDED 8
 STATIC_INLINE int jl_method_sig_lower_bounds(jl_value_t *func, jl_value_t *sig) JL_NOTSAFEPOINT
 {
     if (func != NULL && jl_is_method(func) && !(((jl_method_t*)func)->declared_covers & JL_METHOD_SIG_LOWER_BOUND))
