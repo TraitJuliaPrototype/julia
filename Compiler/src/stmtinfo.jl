@@ -34,20 +34,14 @@ the call (§6.8): its result is checked by `Core._declared_result`, whose error 
 the declaration; a declared result `Nothing` is not used, and the call's value is `nothing`.
 With `open`, in a package's check (§2.7), the call at a set with no member yet, which a program's build
 branches over the members it has; the check's verifier takes it as resolved.
-
-A declaration rests on no lookup, so the call records no edge. Where `rt` is no declaration but what inference
-found for the call (a package's check, a call its programs branch over), `info` is that call, with its edges.
 """
 struct DeclaredResultInfo <: CallInfo
     rt::Any
     declared::Bool
     open::Bool
-    info::CallInfo
-    DeclaredResultInfo(@nospecialize(rt), declared::Bool, open::Bool, @nospecialize(info::CallInfo) = NoCallInfo()) =
-        new(rt, declared, open, info)
 end
 DeclaredResultInfo(@nospecialize(rt)) = DeclaredResultInfo(rt, false, false)
-add_edges_impl(edges::Vector{Any}, info::DeclaredResultInfo) = add_edges!(edges, info.info)
+add_edges_impl(::Vector{Any}, ::DeclaredResultInfo) = nothing
 
 """
     info::MemberLeftInfo <: CallInfo

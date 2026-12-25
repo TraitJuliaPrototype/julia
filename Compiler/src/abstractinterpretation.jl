@@ -2219,7 +2219,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
             rt = widenconst(call.rt)
             wX === nothing || (rt = typeintersect(rt, wX))
-            CallMeta(rt, Any, Effects(), DeclaredResultInfo(rt, false, true, call.info))
+            CallMeta(rt, Any, Effects(), DeclaredResultInfo(rt, false, true))
         end
     end
 
