@@ -643,7 +643,8 @@ JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *args)
     ios_close(&t);
     ios_close(&g);
     jl_errorf("the build of this program missed a member: a value of type %s reached a call of %s that was built for other "
-              "types alone. This is a fault of the build, not of the program", jl_string_data(x), jl_string_data(f));
+              "types alone. This is a fault of the build, not of the program (unless code that the program evaluates at run time, "
+              "which a build does not see, made the value)", jl_string_data(x), jl_string_data(f));
 }
 
 JL_CALLABLE(jl_f_ifelse)

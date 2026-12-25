@@ -108,14 +108,16 @@ const CLOSED_RUNTIME_STORES = IdDict{Symbol,Vector{Pair{Int,Symbol}}}(
     :jl_eqtable_put => [2 => :any_memory, 3 => :any_memory], :jl_idset_put_key => [2 => :any_memory],
     :jl_gc_new_weakref_th => [2 => :weakref], :jl_gc_new_weakref => [1 => :weakref],
     :jl_new_task => [1 => :task_code, 2 => :task_done], :jl_set_nth_field => [3 => :any_field])
-# the runtime's functions that make a value of a type they are given, or run code that the build does not see (the compiler,
-# `jl_call_in_typeinf_world`, gives types, methods and code, no value of a program's)
+# the runtime's functions that make a value of a type they are given, or call a function that the build does not see called (the
+# compiler, `jl_call_in_typeinf_world`, gives types, methods and code, no value of a program's)
 const CLOSED_RUNTIME_MAKES = IdSet{Any}()
-for s in (:jl_new_structv, :jl_new_structt, :jl_new_struct, :jl_new_struct_uninit, :jl_new_bits, :jl_load_, :jl_load, :jl_toplevel_eval,
-          :jl_toplevel_eval_in, :jl_toplevel_eval_flex, :jl_eval_string, :jl_call, :jl_call0, :jl_call1,
-          :jl_call2, :jl_call3, :jl_call4, :jl_invoke, :jl_apply_generic, :jl_get_global, :jl_eval_globalref)
+for s in (:jl_new_structv, :jl_new_structt, :jl_new_struct, :jl_new_struct_uninit, :jl_new_bits, :jl_call, :jl_call0, :jl_call1,
+          :jl_call2, :jl_call3, :jl_call4, :jl_invoke, :jl_apply_generic)
     push!(CLOSED_RUNTIME_MAKES, s)
 end
+# (Not the functions that run code given as an expression or a file, `jl_toplevel_eval_in`, `jl_load_`. A closed build is of the code it is
+# given: that no other method is defined and no other code runs is its premise, as it is for every call it resolves, compiler
+# §7.6. A value that such code makes is counted at its type's place alone.)
 
 # ## the reading
 
@@ -194,9 +196,17 @@ function forgotten_element!(r::ForgottenReader, @nospecialize(R), @nospecialize(
     R isa DataType && isconcretetype(R) && R <: GenericMemoryRef && return forgotten_elements!(r, R)
     return forgotten_wide!(r, WideField(R, :element!, store), T)
 end
-# a global variable's place, `nothing` for a constant's; where the module or the name is not known, the type `Any`'s
+# the places of a global variable whose module or name the code does not know, read and assigned: every one that the code knows
+# flows to the first, and the second to it (`closed_note_used!`)
+const ANY_GLOBAL_READ = ClosedSite(Module, 1)
+const ANY_GLOBAL_ASSIGNED = ClosedSite(Module, 2)
+# a global variable's place, `nothing` for a constant's
 function forgotten_global!(r::ForgottenReader, @nospecialize(M), @nospecialize(s), store::Bool)
-    (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return Any
+    if !(M isa Const && M.val isa Module && s isa Const && s.val isa Symbol)
+        P = store ? ANY_GLOBAL_ASSIGNED : ANY_GLOBAL_READ
+        forgotten_note!(r, FG_SITE, P, Any)
+        return P
+    end
     bt = closed_global_binding(M.val::Module, s.val::Symbol)
     bt === nothing && return nothing
     P = forgotten_site!(r, bt.first, 0, bt.second)
@@ -644,7 +654,10 @@ end
 function forgotten_foreign!(r::ForgottenReader, stmt::Expr, @nospecialize(T))
     closed_keeps_type(T) && return T
     name = foreigncall_name(stmt.args[1])
-    name !== nothing && closed_runtime_function(name) && !(name in CLOSED_RUNTIME_MAKES) && return T
+    if name !== nothing && closed_runtime_function(name)
+        (name === :jl_get_global || name === :jl_eval_globalref) && return forgotten_global!(r, nothing, nothing, false)
+        name in CLOSED_RUNTIME_MAKES || return T
+    end
     what = name === nothing ? foreigncall_library(stmt.args[1]) : name
     P = forgotten_site!(r, what, 0, T)
     if name !== nothing && name in CLOSED_RUNTIME_MAKES && length(stmt.args) >= 6
@@ -878,12 +891,12 @@ end
 # ## the count
 
 # Whether what the constant `v` holds is walked: an object with fields or elements that may forget a type. What is left out
-# holds the runtime's own objects alone: types, modules, methods, code, bindings
+# holds the runtime's own objects alone: types, modules, methods, code, bindings; and tasks, which no image can hold
 closed_walks(@nospecialize(v)) =
     (T = typeof(v); T isa DataType && !isbitstype(T)) &&
     !(v isa Type || v isa Module || v isa Symbol || v isa String || v isa Core.Builtin || v isa Method || v isa MethodInstance ||
       v isa CodeInstance || v isa CodeInfo || v isa Core.TypeName || v isa Core.Binding || v isa Core.BindingPartition ||
-      v isa Core.MethodTable || v isa Core.MethodCache || v isa GlobalRef || v isa TypeVar || v isa Core.TypeofVararg)
+      v isa Core.MethodTable || v isa Core.MethodCache || v isa GlobalRef || v isa TypeVar || v isa Core.TypeofVararg || v isa Task)
 # a type whose values hold no value of a type they forget: an isbits type (no reference in it)
 closed_holds_none(@nospecialize(T)) = T isa DataType && isbitstype(T)
 """
@@ -1108,6 +1121,10 @@ function closed_note_used!(codeinfos::Vector{Any})
                 note_closed_flow!(a, P)
             elseif kind === FG_GLOBAL
                 t.globals_read[a] = P
+            end
+            if kind === FG_GLOBAL || kind === FG_ASSIGNED
+                note_closed_flow!(P, ANY_GLOBAL_READ)
+                note_closed_flow!(ANY_GLOBAL_ASSIGNED, P)
             elseif kind === FG_CONSTANT
                 closed_note_constant!(a, P)
             elseif kind === FG_WIDE
