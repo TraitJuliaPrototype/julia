@@ -1192,7 +1192,7 @@ function closed_saturated_reason(@nospecialize(X))
     why === :bound && return Any["it has ", v.first, " members, more than the 1024 a build lists"]
     why = why::Pair{Any,Any}
     who = why.second
-    return Any["a value made by the C function `", who isa Symbol ? String(who) : who, "`, whose type the program does not name, can reach it, by ",
+    return Any["a value made by the C function `", who isa Symbol ? symbol_text(who) : who, "`, whose type the program does not name, can reach it, by ",
                closed_place_name(why.first)...]
 end
 # a place, in words
@@ -1207,6 +1207,7 @@ function closed_place_name(@nospecialize(P))
     key isa DataType && key <: GenericMemoryRef && return Any["the elements of a memory of `", key.parameters[2], "`"]
     return Any["its result"]
 end
+closed_place_text(@nospecialize(P)) = P isa ClosedSite ? closed_place_name(P) : Any[P]
 function closed_report_saturated()
     for (X, _) in closed_tables().saturated
         Core.println(Core.stderr, "closed build: saturated: ", X, ": ", closed_saturated_reason(X)..., ": the calls at it stay dynamic")

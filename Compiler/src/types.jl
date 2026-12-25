@@ -508,7 +508,7 @@ mutable struct ClosedTables
     wide::Vector{Any}                        # the fields of objects of unknown types, with their places and what each has been matched with
     wide_places::IdDict{Any,Any}             # each of them, with its places
     unknown::IdDict{Any,Any}                 # a place that a value of a type nothing names reaches, with who makes it
-    task_functions::IdSet{Any}               # the types of the functions that a task may run (`closed_task_functions!`)
+    task_functions::IdSet{Any}               # the types of the functions that a task may run, compiled in this round (`closed_task_functions!`)
 end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
@@ -525,8 +525,8 @@ The state of one closed build's check in a session (compiler §2.7, §7.6), and 
 """
 mutable struct ClosedCheck
     # the instances whose inference met an operation's call or a split, so read the program's members (where the
-    # frame's result is not cached, its nearest caller's whose result is): the notes of those that still hold are
-    # replayed at each call of a check kept between calls (`closed_check(...; keep)`)
+    # frame's result is not cached, its nearest caller's whose result is): what those whose code ended had read is dropped
+    # at each call of a check kept between calls (`closed_check(...; keep)`)
     opinsts::IdSet{MethodInstance}
     # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
     # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)

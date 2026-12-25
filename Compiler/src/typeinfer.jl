@@ -1695,7 +1695,6 @@ queue_item_mi(@nospecialize item) = item isa CodeInstance ? get_ci_mi(item) : it
 function closed_task_functions!(queue::CompilationQueue)
     t = closed_tables()
     P = ClosedSite(Task, fieldindex(Task, :code, false))
-    haskey(t.flows, P) || return false
     more = false
     R = IdSet{Any}()
     push!(R, P)
@@ -1905,6 +1904,7 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             mi = compileable_specialization_for_call(workqueue.interp, atype)
             mi === nothing && continue
 
+            isexpr(stmt, :cfunction) && closed_build(workqueue.interp) && closed_called_by_c!(mi)
             push!(workqueue, mi)
         end
     end
@@ -2210,7 +2210,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         interp = NativeInterpreter(get_world_counter(); inf_params)
     )
 
-    # a closed build (compiler §7.6): its output is inferred by its rules, none of it before this
+    # a closed build (compiler §7.6): its output is inferred by its rules
     if trim_mode != TRIM_NO
         latest = UInt(0)        # (the compiler's own world has no `maximum`)
         for w in worlds
@@ -2229,6 +2229,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     while true
         # (a closed build's rounds: see below)
         empty!(closed_tables().candidate_counts)
+        empty!(closed_tables().task_functions)
         invokelatest_queue = CompilationQueue(;
             interp = NativeInterpreter(get_world_counter(); inf_params)
         )
@@ -2299,7 +2300,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         for (P, from) in closed_tables().flows
             for S in from
                 site = get(closed_tables().flow_sites, Pair{Any,Any}(S, P), nothing)
-                Core.println(Core.stderr, "  flow: ", S, " -> ", P, site === nothing ? "" : "   (in ", site, ")")
+                Core.println(Core.stderr, "  flow: ", closed_place_text(S)..., " -> ", closed_place_text(P)..., site === nothing ? "" : "   (in ", site, ")")
             end
         end
         nflows = 0
@@ -2409,6 +2410,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         while true
             # (a round infers again code that read the members: what its records reach is decided again)
             empty!(owner.below)
+            empty!(closed_tables().task_functions)
             codeinfos = []
             empty!(interp.inf_cache)
             empty!(interp.other_cache)

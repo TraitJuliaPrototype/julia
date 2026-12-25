@@ -87,7 +87,7 @@ The builtins that put no argument's value anywhere: they ask, or make a value of
 arguments go to the method's (`forgotten_call!`); and those that define a type or a binding, which hold no value of a program's.
 """
 const CLOSED_KEEPS = IdSet{Any}()
-for f in Any[===, <:, isa, typeof, sizeof, nfields, isdefined, isdefinedglobal, fieldtype, Core.declared_fieldtype, applicable, apply_type,
+for f in Any[===, <:, isa, typeof, Core.sizeof, nfields, isdefined, isdefinedglobal, fieldtype, Core.declared_fieldtype, applicable, apply_type,
              getfield, getglobal, Core.memorynew, Core.memoryrefnew, Core.memoryrefget, Core.memoryref_isassigned, Core.memoryrefoffset,
              Core._svec_len, Core._svec_ref, Core.current_scope, Core.donotdelete, Core.get_binding_type,
              Core._apply_iterate, invoke, Core.invokelatest, Core.invoke_in_world, Core._call_in_world_total, Core.finalizer,
@@ -626,15 +626,20 @@ function foreigncall_name(@nospecialize(name))
     isexpr(name, :tuple) && return length(name.args) == 1 ? foreigncall_name(name.args[1]) : nothing    # (a library's)
     name isa QuoteNode && (name = name.value)
     name isa Tuple && return length(name) == 1 ? foreigncall_name(name[1]) : nothing
-    name isa String && return Symbol(name)
+    name isa String && return ccall(:jl_symbol, Ref{Symbol}, (Ptr{UInt8},), name)
     return name isa Symbol ? name : nothing
 end
 # a library's function, as its first name stands in the code
 foreigncall_library(@nospecialize(name)) =
     isexpr(name, :tuple) ? foreigncall_library(name.args[1]) : name isa QuoteNode ? foreigncall_library(name.value) :
     name isa Tuple && !isempty(name) ? foreigncall_library(name[1]) : name isa Symbol || name isa String ? name : :unnamed
-closed_runtime_function(name::Symbol) = (s = String(name); n = sizeof(s); (n > 3 && codeunit(s, 1) == 0x6a && codeunit(s, 2) == 0x6c && codeunit(s, 3) == 0x5f) ||
-                                               (n > 4 && codeunit(s, 1) == 0x69 && codeunit(s, 2) == 0x6a && codeunit(s, 3) == 0x6c && codeunit(s, 4) == 0x5f))
+# a symbol's text (the compiler's own world has no `String(::Symbol)`)
+symbol_text(s::Symbol) = ccall(:jl_cstr_to_string, Ref{String}, (Ptr{UInt8},), ccall(:jl_symbol_name, Ptr{UInt8}, (Any,), s))
+function closed_runtime_function(name::Symbol)
+    p = ccall(:jl_symbol_name, Ptr{UInt8}, (Any,), name)
+    return ccall(:strncmp, Cint, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), p, "jl_", 3) == 0 ||
+           ccall(:strncmp, Cint, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), p, "ijl_", 4) == 0
+end
 # the place a `ccall`'s result comes from, typed `T`
 function forgotten_foreign!(r::ForgottenReader, stmt::Expr, @nospecialize(T))
     closed_keeps_type(T) && return T
@@ -674,8 +679,8 @@ function forgotten_foreigncall!(r::ForgottenReader, idx::Int, stmt::Expr)
         (A isa Type && !closed_keeps_type(A) && 5 + i <= length(stmt.args) && !has_free_typevars(A)) || continue
         x = stmt.args[5 + i]
         forgotten_value!(r, x, A)
-        # (a C library's function may keep what it is given, in any object)
-        ours || forgotten_value!(r, x, forgotten_wide!(r, WideField(Any, nothing, true), Any))
+        # (a C library's function may keep an object it is given, in any other; one typed otherwise it is given as plain data)
+        ours || A !== Any || forgotten_value!(r, x, forgotten_wide!(r, WideField(Any, nothing, true), Any))
         rows === nothing && continue
         for row in rows
             row.first == i || continue
@@ -1126,6 +1131,20 @@ function closed_note_used!(codeinfos::Vector{Any})
     grew && closed_memo_reset!()
     return grew
 end
+# The instance `mi` is a `@cfunction`'s: C code calls it, with values that Julia code gave it at the types the C code takes. So
+# each argument is of those that reach its type's place
+function closed_called_by_c!(mi::MethodInstance)
+    ps = forgotten_parameters(mi)
+    m = mi.def
+    m isa Method || return nothing
+    for n in 2:length(ps)
+        P = ps[n]
+        isvarargtype(P) || closed_keeps_type(P) || (m.isva && n >= Int(m.nargs)) || note_closed_flow!(P, closed_site(mi, n, P))
+    end
+    closed_memo_reset!()
+    return nothing
+end
+
 # a site read, with its type: whether it was known at a narrower one
 function closed_count_site!(s::ClosedSite, @nospecialize(T))
     t = closed_tables()
