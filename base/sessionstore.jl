@@ -155,20 +155,36 @@ function image_requires(id::PkgId)
     return out
 end
 
-# the key's packages, or `nothing` where a module is no package's in an image
+# The module a package is loaded as, or `nothing`. The packages that Julia loads for itself (`require_stdlib`: at a prompt
+# those of the REPL, `Dates` among them) are in no table that a name is looked up in (`loaded_modules`), but a package that
+# requires one takes it. So the complete list is asked too, whose last module is the one `require` would take.
+function loaded_as(id::PkgId)
+    m = get(Base.loaded_modules, id, nothing)
+    m === nothing || return m
+    ms = get(Base.loaded_precompiles, id, nothing)
+    return ms === nothing || isempty(ms) ? nothing : last(ms)
+end
+
+# the packages by which another process finds a module that is not Julia's own: its package, or an extension's parent and
+# triggers; `nothing` where it has no name there
+function named_by(m::Module)
+    (is_root_module(m) && in_image(m)) || return nothing
+    id = PkgId(m)
+    (id.uuid !== nothing && loaded_as(id) === m) || return nothing
+    ids = get(EXT_PRIMED, id, nothing)
+    ids === nothing && return PkgId[id]
+    return all(id -> loaded_as(id) !== nothing, ids) ? ids : nothing
+end
+
+# the key's packages, or `nothing` where a module has no name in another process
 function packages_of(mods::Set{Module})
     ids = Set{PkgId}()
     for m in mods
-        m === Main && return nothing                # the session's own code: no name in another process
+        m === Main && return nothing                # the session's own code
         julia_own(m) && continue
-        (!is_root_module(m) || !in_image(m)) && return nothing
-        id = PkgId(m)
-        id.uuid === nothing && return nothing
-        trig = get(EXT_PRIMED, id, nothing)
-        trig === nothing ? push!(ids, id) : union!(ids, trig)    # an extension: its parent and triggers
-    end
-    for id in ids
-        haskey(Base.loaded_modules, id) || return nothing
+        by = named_by(m)
+        by === nothing && return nothing
+        union!(ids, by)
     end
     # a package that another package of the key requires adds nothing: its build is fixed by the other's image
     req = Set{PkgId}()
@@ -251,7 +267,7 @@ cpu_target() = something(get(ENV, "JULIA_CPU_TARGET", nothing), unsafe_string(JL
 function buildsname(key::String, pkgs::Vector{PkgId})
     b = String[string(module_build_id(Base), base = 16), cpu_target()]
     for p in pkgs
-        m = get(Base.loaded_modules, p, nothing)
+        m = loaded_as(p)
         m === nothing && return nothing
         push!(b, string(module_build_id(m), base = 16))
     end
@@ -536,7 +552,7 @@ function after_load()
     dir = storedir()
     for (key, pkgs) in lists()
         key in TAKEN && continue
-        all(id -> haskey(Base.loaded_modules, id), pkgs) || continue
+        all(id -> loaded_as(id) !== nothing, pkgs) || continue
         push!(TAKEN, key)                                        # taken under the lock, before the load
         try
             load_list(dir, key, pkgs) || push!(BEHIND, key)

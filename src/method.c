@@ -1240,7 +1240,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     m->max_varargs = UINT8_MAX;
     m->declared_result = NULL;
     m->declared_covers = 0;
-    m->facts = 0;
+    m->facts = (module->trait_options & JL_MODULE_CHECKED) ? JL_METHOD_AFTER_CHECK : 0;
     JL_MUTEX_INIT(&m->writelock, "method->writelock");
     return m;
 }
