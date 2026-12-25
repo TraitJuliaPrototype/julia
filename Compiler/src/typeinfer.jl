@@ -1516,6 +1516,12 @@ function ci_has_source(interp::AbstractInterpreter, code::CodeInstance)
     if code.owner === nothing || (interp isa NativeInterpreter && reads_owner(code.owner, cache_owner(interp)))
         # (also the code of a closed build's check, §2.7: the native interpreter's, under its own owner)
         if isa(inf, CodeInfo)
+            # (a stored tree keeps no types of its arguments: a check, which reads them, has them from the instance)
+            if code.owner !== nothing && inf.slottypes === nothing
+                mi = get_ci_mi(code)
+                𝕃 = typeinf_lattice(interp)
+                mi.def isa Method && (inf.slottypes = va_process_argtypes(𝕃, matching_cache_argtypes(𝕃, mi), inf.nargs, inf.isva))
+            end
             codegen[code] = inf
             return true
         end
