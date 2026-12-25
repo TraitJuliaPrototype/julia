@@ -3162,6 +3162,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     }
     if (jl_options.trim) {
         jl_rebuild_methtables(&MIs, &new_methtables);
+        jl_drop_relating_methods();
     }
 
     nsym_tag = 0;

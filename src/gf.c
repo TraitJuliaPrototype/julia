@@ -3061,6 +3061,23 @@ JL_DLLEXPORT jl_value_t *jl_open_set_methods_of(jl_value_t *set)
 }
 
 
+// A trimmed image defines no membership: its index leaves out the methods listed for a membership's walk alone (the key
+// `jl_emptysvec`, most of them of Base), which it would otherwise hold for that reason only.
+void jl_drop_relating_methods(void)
+{
+    jl_array_t *kept = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&kept);
+    JL_LOCK(&open_set_methods_lock);
+    for (size_t i = 0; open_set_methods && i + 1 < jl_array_nrows(open_set_methods); i += 2)
+        if (jl_array_ptr_ref(open_set_methods, i) != (jl_value_t*)jl_emptysvec) {
+            jl_array_ptr_1d_push(kept, jl_array_ptr_ref(open_set_methods, i));
+            jl_array_ptr_1d_push(kept, jl_array_ptr_ref(open_set_methods, i + 1));
+        }
+    open_set_methods = kept;
+    JL_UNLOCK(&open_set_methods_lock);
+    JL_GC_POP();
+}
+
 // used by §7/§8: copy out the methods indexed under `tn`
 static jl_array_t *jl_methods_at_set(jl_typename_t *tn)
 {
@@ -6275,12 +6292,21 @@ struct related_calls_env {
     int any;             // the largest of the methods at an abstract function type: every function's calls
     int unnamed;         // collect the calls that name no set, not those that name one
 };
+static int related_calls_at(struct related_calls_env *env, jl_typename_t *name) JL_NOTSAFEPOINT
+{
+    void *of = name == NULL ? HT_NOTFOUND : ptrhash_get(env->functions, name);
+    int related = of == HT_NOTFOUND ? 0 : (int)((intptr_t)of >> 1);
+    return related < env->any ? env->any : related;
+}
 static int related_calls_of(struct related_calls_env *env, jl_value_t *sig) JL_NOTSAFEPOINT
 {
     jl_datatype_t *ft = jl_nth_argument_datatype(sig, 1);
-    void *of = ft == NULL ? HT_NOTFOUND : ptrhash_get(env->functions, ft->name);
-    int related = of == HT_NOTFOUND ? 0 : (int)((intptr_t)of >> 1);
-    return related < env->any ? env->any : related;
+    return related_calls_at(env, ft == NULL ? NULL : ft->name);
+}
+static int related_calls_function(jl_value_t *name, void *env0) JL_NOTSAFEPOINT
+{
+    struct related_calls_env *env = (struct related_calls_env*)env0;
+    return related_calls_at(env, (jl_typename_t*)name) > env->unnamed;
 }
 // `related`: the function's `related_calls_of`
 static void related_calls_push(struct related_calls_env *env, jl_value_t *call, int related)
@@ -6353,7 +6379,7 @@ static void related_calls_collect(jl_array_t *out, jl_array_t *ms, int unnamed)
                 ptrhash_put(&functions, ft->name, (void*)((intptr_t)related << 1));
         }
     }
-    jl_typemap_visitor(jl_atomic_load_relaxed(&jl_method_table->defs), related_calls_method, (void*)&env);
+    jl_typemap_function_visitor(jl_atomic_load_relaxed(&jl_method_table->defs), related_calls_function, related_calls_method, (void*)&env);
     jl_methcache_t *mc = jl_method_table->cache;
     JL_LOCK(&mc->writelock);
     jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), related_calls_cached, (void*)&env);
