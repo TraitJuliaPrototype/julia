@@ -3358,6 +3358,8 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
     end
     call = abstract_call(interp, ArgInfo(nothing, argtypes_vec), si, sv, #=max_methods=#-1)
     tt = Core.Box(tt)
+    # (a name assigned once: the continuation captures it, and one that is assigned twice would be a box, without a type)
+    asked = argtypes_vec
     return Future{CallMeta}(call, interp, sv) do call, _, sv
         if isa(sv, InferenceState)
             sv.restrict_abstract_call_sites = old_restrict
@@ -3375,7 +3377,7 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
         elseif facts_mode(interp)
             # in code compiled by facts, any other answer may be wider than plain inference's, which `return_type`
             # gives: that one is folded where it rests on facts; else the call is made at run time (compiler §1.4)
-            answer = facts_return_type(interp, argtypes_vec, sv)
+            answer = facts_return_type(interp, asked, sv)
             answer === nothing || return CallMeta(Const(answer[2]), Union{}, RT_CALL_EFFECTS, answer[1])
             return CallMeta(Type, Any, Effects(EFFECTS_THROWS; nortcall=false, nortsite=false), NoCallInfo())
         elseif isa(sv, InferenceState) && !isempty(sv.pclimitations)

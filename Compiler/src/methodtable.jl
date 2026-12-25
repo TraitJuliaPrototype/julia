@@ -8,14 +8,18 @@ struct MethodLookupResult
     ambig::Bool
     # the final cells of the matches the lookup dropped as unreachable at a final pair (compiler §4.8,
     # §5.4), `nothing` where it dropped none: a caller that relies on the lookup records them
-    cells::Any
+    cells::Union{Nothing,SimpleVector}
 end
 MethodLookupResult(matches, valid_worlds::WorldRange, ambig::Bool) =
     MethodLookupResult(matches, valid_worlds, ambig, nothing)
-function merge_cells(@nospecialize(a), @nospecialize(b))
+function merge_cells(a::Union{Nothing,SimpleVector}, b::Union{Nothing,SimpleVector})
     a === nothing && return b
     b === nothing && return a
-    return Core.svec(a..., (c for c in b if !any(x -> x === c, a))...)
+    out = Any[a...]
+    for c in b
+        contains_is(out, c) || push!(out, c)
+    end
+    return Core.svec(out...)
 end
 length(result::MethodLookupResult) = length(result.matches)
 function iterate(result::MethodLookupResult, args...)
@@ -164,7 +168,7 @@ function _findall(@nospecialize(sig::Type), mt::Union{Nothing,MethodTable}, worl
               sig, mt === nothing ? nothing : mt, limit, false, world, _min_val, _max_val, _ambig)
     cells = nothing
     if r isa SimpleVector
-        cells = r[2]
+        cells = r[2]::Union{Nothing,SimpleVector}
         r = r[1]
     end
     isa(r, Vector) || return nothing

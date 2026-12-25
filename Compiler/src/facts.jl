@@ -515,10 +515,11 @@ function rtsite_target(interp::AbstractInterpreter, args::Vector{Any}, src::Code
     (isdispatchelem(ft) && !(ft <: Builtin)) || return nothing
     atype = argtypes_to_type(argtypes)
     (atype isa DataType && !isdispatchtuple(atype)) || return nothing
-    matches = findall(atype, method_table(interp); limit = 1)
+    # (asserted: the queue's interpreter is of no known type here)
+    matches = findall(atype, method_table(interp)::MethodTableView; limit = 1)::Union{Nothing,MethodLookupResult}
     matches === nothing && return nothing
-    length(matches.matches) == 1 || return nothing
-    m = (only(matches.matches)::MethodMatch).method
+    length(matches) == 1 || return nothing
+    m = matches[1].method
     nospec = reinterpret(UInt32, m.nospecialize)
     decl = unwrap_unionall(m.sig)
     decl isa DataType || return nothing
