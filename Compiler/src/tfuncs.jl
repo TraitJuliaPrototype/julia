@@ -3373,8 +3373,10 @@ function return_type_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, s
             # output cannot be improved so it is known for certain
             return CallMeta(Const(rt), Union{}, RT_CALL_EFFECTS, info)
         elseif facts_mode(interp)
-            # in code compiled by facts, any other answer may be wider than plain inference's, which
-            # `return_type` gives: the call is made at run time (compiler §1.4)
+            # in code compiled by facts, any other answer may be wider than plain inference's, which `return_type`
+            # gives: that one is folded where it rests on facts; else the call is made at run time (compiler §1.4)
+            answer = facts_return_type(interp, argtypes_vec, sv)
+            answer === nothing || return CallMeta(Const(answer[2]), Union{}, RT_CALL_EFFECTS, answer[1])
             return CallMeta(Type, Any, Effects(EFFECTS_THROWS; nortcall=false, nortsite=false), NoCallInfo())
         elseif isa(sv, InferenceState) && !isempty(sv.pclimitations)
             # conservatively express uncertainty of this result
