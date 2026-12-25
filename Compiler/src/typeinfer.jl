@@ -2265,7 +2265,7 @@ end
 # code slot, §3.3) would go on invoking the instance with the fewer members. A caller is found by its
 # edges, which name the callees it invokes and those it inlined; an edge is matched by its method
 # instance, since a callee inferred with constants is a code instance of its own.
-function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, world::UInt, @nospecialize(owner = nothing))
+function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, world::UInt)
     stale_mis = IdSet{Any}()
     for ci in stale
         ci isa CodeInstance && push!(stale_mis, get_ci_mi(ci))
@@ -2274,7 +2274,7 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
     while changed
         changed = false
         for callee in codeinfos
-            (callee isa CodeInstance && callee.owner === owner && !(callee in stale) && isdefined(callee, :edges)) || continue
+            (callee isa CodeInstance && callee.owner === nothing && !(callee in stale) && isdefined(callee, :edges)) || continue
             for e in callee.edges
                 (e isa CodeInstance ? get_ci_mi(e) : e) in stale_mis || continue
                 push!(stale, callee)
@@ -2284,6 +2284,64 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
                 break
             end
         end
+    end
+    return nothing
+end
+
+# The same in a check, whose code holds from round to round and from call to call: every caller it inferred, `codes`, also one
+# that is inlined wherever it is called, which the round's compile queue does not reach. A callee inferred with constants is
+# a code instance of its own, in no cache: it rests on what its own edges name, and on its instance's code only where a tree
+# calls that. Where cached code has no tree at hand, its edges count for their instances.
+function closed_end_callers!(codes::Vector{Any}, stale::IdSet{Any}, world::UInt, owner::ClosedCheck)
+    callers = IdDict{Any,Vector{Any}}()
+    seen = IdSet{Any}()
+    for ci in codes
+        push!(seen, ci)
+    end
+    work = copy(codes)
+    while !isempty(work)
+        ci = pop!(work)::CodeInstance
+        isdefined(ci, :edges) || continue
+        src = @atomic :monotonic ci.inferred
+        # (what is in no cache is inlined in its caller, or called there: the caller's tree says so)
+        unread = !(src isa CodeInfo || use_const_api(ci)) && ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), get_ci_mi(ci), ci) != 0
+        named = Any[]
+        for e in ci.edges
+            (e isa CodeInstance || e isa MethodInstance) && push!(named, e)
+            unread && e isa CodeInstance && push!(named, get_ci_mi(e))
+        end
+        if src isa CodeInfo
+            for stmt in src.code
+                isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+                isexpr(stmt, :invoke) && push!(named, stmt.args[1])
+            end
+        end
+        for e in named
+            if e isa CodeInstance
+                e.owner === owner || continue
+                e in seen || (push!(seen, e); push!(work, e))
+            end
+            push!(get!(() -> Any[], callers, e), ci)
+        end
+    end
+    gone = Any[]
+    for ci in stale
+        push!(gone, ci)
+    end
+    for ci in seen
+        (ci::CodeInstance).max_world >= world || ci in stale || push!(gone, ci)
+    end
+    done = IdSet{Any}()
+    while !isempty(gone)
+        ci = pop!(gone)::CodeInstance
+        ci in done && continue
+        push!(done, ci)
+        haskey(callers, ci) && append!(gone, callers[ci])
+        mi = get_ci_mi(ci)
+        ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, ci) == 0 && continue
+        haskey(callers, mi) && append!(gone, callers[mi])
+        push!(stale, ci)
+        closed_end_code!(ci, world)
     end
     return nothing
 end
@@ -2707,8 +2765,9 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             empty!(closed_tables().operation_instances)
             union!(closed_tables().operation_instances, again)
             stale = IdSet{Any}()
+            live = filter(@nospecialize(ci) -> (ci::CodeInstance).max_world >= world, owner.codes)
             closed_build_reinfer!(world, stale, owner)
-            closed_invalidate_callers!(codeinfos, stale, world, owner)
+            closed_end_callers!(live, stale, world, owner)
             # (what they read and noted is read again)
             for mi in again
                 delete!(closed_tables().members_read, mi)
