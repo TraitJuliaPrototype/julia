@@ -347,6 +347,21 @@ function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any
             is_own(own, e) || is_membership_mi(e) || return false
         end
     end
+    # TEST BUILD: a call's list that names a match by its Method alone (a recursion into the code's own instance) says nothing of
+    # the call's signature through its callees, so the signature itself must be a fact signature
+    i = 1
+    while i <= length(edges)
+        n = edges[i]
+        if n isa Int && i < length(edges)
+            k = abs(n)
+            for j in (i + 2):min(i + 1 + k, length(edges))
+                edges[j] isa Method && !is_fact_sig(edges[i+1]) && return false
+            end
+            i += 2
+        else
+            i += 1
+        end
+    end
     for (invokesig, item) in ForwardToBackedgeIterator(edges)
         if item isa Core.Binding
             continue
