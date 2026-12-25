@@ -725,6 +725,7 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
     result.valid_worlds = me.world.valid_worlds
     result.result = bestguess
     ipo_effects = result.ipo_effects = me.ipo_effects = adjust_effects(me)
+    program_consistent_result!(me, ipo_effects)
     result.exc_result = me.exc_bestguess = refine_exception_type(me.exc_bestguess, ipo_effects)
     me.src.rettype = widenconst(ignorelimited(bestguess))
     me.src.ssaflags = me.ssaflags
@@ -744,6 +745,10 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         # const-prop work that would hit the same limit.
         result.src = nothing
         result.tombstone = true
+        if is_cached(me)
+            check = cache_owner(interp)
+            check isa ClosedCheck && push!(check.limited, me.linfo)
+        end
         me.cache_mode &= ~CACHE_MODE_GLOBAL
         set_inlineable!(me.src, false)
         # (a frame inference limited keeps no record: no code instance takes it)
@@ -767,6 +772,11 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
         else
             result.src = me.src # for reflection etc.
         end
+    end
+
+    if iszero(me.cache_mode & CACHE_MODE_GLOBAL) && !istoplevel
+        check = cache_owner(interp)
+        check isa ClosedCheck && push!(check.uncached, svec(me.linfo, me.edges))
     end
 
     maybe_validate_code(me.linfo, me.src, "inferred")
@@ -1512,9 +1522,15 @@ function ci_has_source(interp::AbstractInterpreter, code::CodeInstance)
     if isa(inf, String)
         inf = _uncompressed_ir(code, inf)
     end
-    if code.owner === nothing || (interp isa NativeInterpreter && code.owner === cache_owner(interp))
+    if code.owner === nothing || (interp isa NativeInterpreter && reads_owner(code.owner, cache_owner(interp)))
         # (also the code of a closed build's check, §2.7: the native interpreter's, under its own owner)
         if isa(inf, CodeInfo)
+            # (a stored tree keeps no types of its arguments: a check, which reads them, has them from the instance)
+            if code.owner !== nothing && inf.slottypes === nothing
+                mi = get_ci_mi(code)
+                𝕃 = typeinf_lattice(interp)
+                mi.def isa Method && (inf.slottypes = va_process_argtypes(𝕃, matching_cache_argtypes(𝕃, mi), inf.nargs, inf.isva))
+            end
             codegen[code] = inf
             return true
         end
@@ -2253,7 +2269,7 @@ end
 # code slot, §3.3) would go on invoking the instance with the fewer members. A caller is found by its
 # edges, which name the callees it invokes and those it inlined; an edge is matched by its method
 # instance, since a callee inferred with constants is a code instance of its own.
-function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, world::UInt, @nospecialize(owner = nothing))
+function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, world::UInt)
     stale_mis = IdSet{Any}()
     for ci in stale
         ci isa CodeInstance && push!(stale_mis, get_ci_mi(ci))
@@ -2262,16 +2278,74 @@ function closed_invalidate_callers!(codeinfos::Vector{Any}, stale::IdSet{Any}, w
     while changed
         changed = false
         for callee in codeinfos
-            (callee isa CodeInstance && !(callee in stale) && isdefined(callee, :edges)) || continue
+            (callee isa CodeInstance && callee.owner === nothing && !(callee in stale) && isdefined(callee, :edges)) || continue
             for e in callee.edges
                 (e isa CodeInstance ? get_ci_mi(e) : e) in stale_mis || continue
                 push!(stale, callee)
                 push!(stale_mis, get_ci_mi(callee))
-                callee.owner === owner && closed_end_code!(callee, world)
+                closed_end_code!(callee, world)
                 changed = true
                 break
             end
         end
+    end
+    return nothing
+end
+
+# The same in a check, whose code holds from round to round and from call to call: every caller it inferred, `codes`, also one
+# that is inlined wherever it is called, which the round's compile queue does not reach. A callee inferred with constants is
+# a code instance of its own, in no cache: it rests on what its own edges name, and on its instance's code only where a tree
+# calls that. Where cached code has no tree at hand, its edges count for their instances.
+function closed_end_callers!(codes::Vector{Any}, stale::IdSet{Any}, world::UInt, owner::ClosedCheck)
+    callers = IdDict{Any,Vector{Any}}()
+    seen = IdSet{Any}()
+    for ci in codes
+        push!(seen, ci)
+    end
+    work = copy(codes)
+    while !isempty(work)
+        ci = pop!(work)::CodeInstance
+        isdefined(ci, :edges) || continue
+        src = @atomic :monotonic ci.inferred
+        # (what is in no cache is inlined in its caller, or called there: the caller's tree says so)
+        unread = !(src isa CodeInfo || use_const_api(ci)) && ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), get_ci_mi(ci), ci) != 0
+        named = Any[]
+        for e in ci.edges
+            (e isa CodeInstance || e isa MethodInstance) && push!(named, e)
+            unread && e isa CodeInstance && push!(named, get_ci_mi(e))
+        end
+        if src isa CodeInfo
+            for stmt in src.code
+                isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+                isexpr(stmt, :invoke) && push!(named, stmt.args[1])
+            end
+        end
+        for e in named
+            if e isa CodeInstance
+                e.owner === owner || continue
+                e in seen || (push!(seen, e); push!(work, e))
+            end
+            push!(get!(() -> Any[], callers, e), ci)
+        end
+    end
+    gone = Any[]
+    for ci in stale
+        push!(gone, ci)
+    end
+    for ci in seen
+        (ci::CodeInstance).max_world >= world || ci in stale || push!(gone, ci)
+    end
+    done = IdSet{Any}()
+    while !isempty(gone)
+        ci = pop!(gone)::CodeInstance
+        ci in done && continue
+        push!(done, ci)
+        haskey(callers, ci) && append!(gone, callers[ci])
+        mi = get_ci_mi(ci)
+        ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, ci) == 0 && continue
+        haskey(callers, mi) && append!(gone, callers[mi])
+        push!(stale, ci)
+        closed_end_code!(ci, world)
     end
     return nothing
 end
@@ -2650,6 +2724,7 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
                     end
                 else
                     delete!(owner.results, mi)
+                    delete!(closed_tables().members_read, mi)
                 end
             end
         end
@@ -2660,14 +2735,15 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             note_used_type!(a.first, a.second)
         end
         rounds = 0
+        # (one interpreter for every round: the lookups and the code read hold in the check's world; what it keeps beside its
+        # code instances was inferred with the members of its round)
+        interp = NativeInterpreter(world; inf_params, closed = owner)
         while true
-            empty!(closed_tables().candidate_counts)
-            # (a round infers again the code that read the members: what its records reach is decided again)
+            # (a round infers again code that read the members: what its records reach is decided again)
             empty!(owner.below)
-            # a kept check's first round compares the members with those its splits were inferred with
-            keep === nothing || rounds > 0 || merge!(closed_tables().candidate_counts, owner.counts)
             codeinfos = []
-            interp = NativeInterpreter(world; inf_params, closed = owner)
+            empty!(interp.inf_cache)
+            empty!(interp.other_cache)
             latest_queue = CompilationQueue(; interp)
             workqueue = CompilationQueue(; interp)
             append!(workqueue, mis)
@@ -2680,27 +2756,42 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
             ccall(:jl_member_queue_drain, Cint, ())
-            # in a kept check's first round, members that differ from its splits' (an edit)
-            changed = keep !== nothing && rounds == 0 && closed_candidates_grew(true)
+            # the check's code holds from round to round (its trees are kept), and in a kept check from call to call: an
+            # instance is inferred again, with its callers, where a set it read has other members now
+            again = rounds < 16 ? closed_outgrown() : IdSet{MethodInstance}()
             # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
-            (rounds < 16 && (changed || closed_candidates_grew())) ||
+            if isempty(again)
                 (owner.mode.methods_final !== :own && closed_no_member_round(rounds)) || break
-            rounds += 1
-            # the check's code holds from round to round (its trees are kept): every instance whose inference read the
-            # members, in this round or an earlier one, is inferred again, with its callers
-            union!(closed_tables().operation_instances, owner.opinsts)
-            if keep !== nothing
-                for mi in closed_tables().operation_instances
-                    delete!(owner.results, mi)
-                end
+                union!(again, closed_tables().no_member_read)
+                empty!(closed_tables().no_member_read)
             end
+            rounds += 1
+            empty!(closed_tables().operation_instances)
+            union!(closed_tables().operation_instances, again)
             stale = IdSet{Any}()
+            live = filter(@nospecialize(ci) -> (ci::CodeInstance).max_world >= world, owner.codes)
             closed_build_reinfer!(world, stale, owner)
-            closed_invalidate_callers!(codeinfos, stale, world, owner)
+            closed_end_callers!(live, stale, world, owner)
+            # (what they read and noted is read again)
+            for mi in again
+                delete!(closed_tables().members_read, mi)
+                delete!(owner.results, mi)
+            end
+            for ci in stale
+                mi = get_ci_mi(ci::CodeInstance)
+                delete!(closed_tables().members_read, mi)
+                delete!(owner.results, mi)
+            end
         end
         # each set type a split was made at, with its members of that type
         members = Pair{Any,Vector{Any}}[]
-        for (X, _) in closed_tables().candidate_counts
+        sets = IdSet{Any}()
+        for (_, read) in closed_tables().members_read
+            for (X, _) in read
+                push!(sets, X)
+            end
+        end
+        for X in sets
             c = closed_candidates(X)
             c === nothing && continue
             mx = Any[]
@@ -2709,7 +2800,6 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             end
             push!(members, Pair{Any,Vector{Any}}(X, mx))
         end
-        keep === nothing || merge!(owner.counts, closed_tables().candidate_counts)
         # the records written while a target had no code yet, decided again over the finished inference (compiler §3.4)
         owner.mode.record === :none || record_decide_check!(owner, codeinfos)
         errors, parents = Core._call_in_world(owner.mode.verify_world, TrimVerifier.get_verify_typeinf_trim, codeinfos, owner, world)
@@ -2746,6 +2836,90 @@ end
 closed_unlink_code!(ci::CodeInstance) = ccall(:jl_mi_cache_remove, Cvoid, (Any, Any), get_ci_mi(ci), ci)
 
 """
+    closed_keep!(owner::ClosedCheck)
+
+What a program's check leaves to the checks after it (compiler §7.6): the code that holds for every program checked against
+the same Base, under the owner of the code kept. Code is the check's own where its inference used what holds for this
+program alone (`owner.reads`), or where it names such code: an edge, or a target or a constant's frame of its record; and
+where its record has a call that is still undecided, which another program's code may decide. Everything else it rests on
+is in its edges, which end it as they end any code. The check's caller asks it after the check, when its records are decided,
+where the check's inference hid no recursion from itself (traits §14.1): a check that raises leaves nothing.
+"""
+function closed_keep!(owner::ClosedCheck)
+    kept = owner.kept
+    kept === nothing && return nothing
+    holds = IdDict{Any,Bool}()              # each code instance and record of the check's: whether it holds for every program
+    named = IdDict{Any,Vector{Any}}()       # one of them, with those that name it
+    gone = Any[]
+    work = Any[]
+    for ci in owner.codes
+        (ci::CodeInstance).max_world == typemax(UInt) && push!(work, ci)
+    end
+    names!(@nospecialize(x), @nospecialize(y)) = (push!(get!(() -> Any[], named, y), x); haskey(holds, y) || push!(work, y); nothing)
+    while !isempty(work)
+        x = pop!(work)
+        haskey(holds, x) && continue
+        holds[x] = true
+        if x isa CodeInstance
+            (get_ci_mi(x) in owner.reads || x.max_world != typemax(UInt)) && (push!(gone, x); continue)
+            for e in x.edges
+                e isa CodeInstance && e.owner === owner && names!(x, e)
+            end
+            rec = call_record(x)
+            rec !== nothing && rec.owner === owner && names!(x, rec)
+        else
+            x = x::CallRecord
+            for row in x.rows
+                row.flags & CRF_UNDECIDED != 0 && row.flags & CRF_CYCLE == 0 && (push!(gone, x); break)
+                if row.frames !== nothing
+                    for fr in row.frames::Vector{Any}
+                        (fr::CallRecord).owner === owner && names!(x, fr)
+                    end
+                end
+                for t in row.targets
+                    t isa FrameBits && continue
+                    if !(t isa CallRecord)
+                        t isa CodeInstance && t.owner === owner && names!(x, t)
+                        t = target_instance(t)
+                        t === nothing && continue
+                        t = record_code_of(t, owner, x.facts)
+                    end
+                    t !== nothing && t.owner === owner && names!(x, t)
+                end
+            end
+        end
+    end
+    while !isempty(gone)
+        x = pop!(gone)
+        holds[x] || continue
+        holds[x] = false
+        haskey(named, x) && append!(gone, named[x])
+    end
+    image = generating_output()
+    for (x, h) in holds
+        h || continue
+        if x isa CallRecord
+            x.owner = kept
+            continue
+        end
+        x = x::CodeInstance
+        ccall(:jl_ci_set_owner, Cvoid, (Any, Any), x, kept)
+        if image
+            # it goes to the image being written, as code of any owner does, and compressed
+            src = @atomic :monotonic x.inferred
+            def = get_ci_mi(x).def
+            src isa CodeInfo && def isa Method && (@atomic :release x.inferred = ccall(:jl_compress_ir, String, (Any, Any), def, src))
+            ccall(:jl_push_newly_inferred, Cvoid, (Any,), x)
+        end
+    end
+    for ci in owner.codes
+        (ci::CodeInstance).owner === kept && push!(owner.made, ci)
+    end
+    filter!(@nospecialize(ci) -> (ci::CodeInstance).owner === owner, owner.codes)
+    return nothing
+end
+
+"""
     closed_drop!(owner::ClosedCheck, world)
 
 The code a check made, ended in `world` and taken out of its instances' caches (traits §14.1, "the check leaves nothing
@@ -2758,6 +2932,7 @@ function closed_drop!(owner::ClosedCheck, world::UInt)
         closed_unlink_code!(ci)
     end
     empty!(owner.codes)
+    empty!(owner.limited)
     return nothing
 end
 

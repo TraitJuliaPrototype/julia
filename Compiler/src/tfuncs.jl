@@ -1833,10 +1833,10 @@ function noted_apply_type(@nospecialize(head), params::Vector{Any}, sv::Union{No
         a, b, holds = answer[i], answer[i+1], answer[i+2]::Bool
         if throws
             holds && continue
-            negative_fold_blocked(a, b, sv) && !closed && return Type
+            negative_fold_blocked(a, b, sv) && !program_answers!(sv, closed, :final_apply) && return Type
         elseif ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0
             continue # met without a membership (`Nothing <: Union{Nothing,Q}`)
-        elseif positive_fold_blocked(a, b, sv) && !closed
+        elseif positive_fold_blocked(a, b, sv) && !program_answers!(sv, closed, :final_apply)
             return Type # (`Type{appl}` is a constant to the optimizer, which would drop the application)
         end
     end
@@ -2799,7 +2799,7 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         return intrinsic_effects(f, argtypes)
     end
 
-    if !(f in _EFFECTS_KNOWN_BUILTINS)
+    if !contains_is(_EFFECTS_KNOWN_BUILTINS, f)
         return Effects()
     end
 
@@ -2986,7 +2986,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
                            sv::Union{AbsIntState, Nothing})
     𝕃ᵢ = typeinf_lattice(interp)
     # Early constant evaluation for foldable builtins with all const args
-    if isa(f, IntrinsicFunction) ? is_pure_intrinsic_infer(f) : (f in _PURE_BUILTINS || (f in _CONSISTENT_BUILTINS && f in _EFFECT_FREE_BUILTINS))
+    if isa(f, IntrinsicFunction) ? is_pure_intrinsic_infer(f) : (contains_is(_PURE_BUILTINS, f) || (contains_is(_CONSISTENT_BUILTINS, f) && contains_is(_EFFECT_FREE_BUILTINS, f)))
         if is_all_const_arg(argtypes, 1) && !early_consteval_world_sensitive(f, argtypes)
             argvals = collect_const_args(argtypes, 1)
             if f === Core.apply_type && !isempty(argvals)
@@ -3423,7 +3423,7 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
             end
             if rt !== Bool
                 info = VirtualMethodMatchInfo(matches.info)
-            elseif !closed_build(interp) && choice_rests_on_memberships(applicable, fully_covering(matches))
+            elseif choice_rests_on_memberships(applicable, fully_covering(matches)) && !program_answers!(sv, closed_build(interp), :final_choice)
                 # answered when it runs by the world's memberships: not consistent (compiler §4.8); in a closed
                 # build the memberships are final (§7.6)
                 return Future(CallMeta(rt, Union{}, Effects(EFFECTS_TOTAL; consistent = ALWAYS_FALSE), info))
@@ -3465,8 +3465,9 @@ function _hasmethod_tfunc(interp::AbstractInterpreter, argtypes::Vector{Any}, sv
         # (§4.8): those of the matches the lookup dropped at a final pair. Elsewhere it is not folded. In a closed
         # build every set's members are final (§7.6): no membership joins later, so the negative folds there.
         lookup = findall(types, method_table(interp))
-        if lookup === nothing || (!closed_build(interp) && (names_open_set(types) ||
-           any(i -> sig_rests_on_memberships(lookup[i].method.sig), 1:length(lookup))))
+        if lookup === nothing || ((names_open_set(types) ||
+           any(i -> sig_rests_on_memberships(lookup[i].method.sig), 1:length(lookup))) &&
+           !program_answers!(sv, closed_build(interp), :final_choice))
             return CallMeta(Bool, Any, Effects(EFFECTS_TOTAL; consistent = ALWAYS_FALSE), NoCallInfo())
         end
         valid_worlds = intersect(valid_worlds, lookup.valid_worlds)

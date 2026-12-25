@@ -3,8 +3,9 @@
 using ..Compiler.Base
 using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
-    morespecific, RefValue, get_require_world, Vector, IdDict, is_absence_sig, absence_lookup
-using .Core: CodeInstance, MethodInstance
+    morespecific, RefValue, get_require_world, Vector, IdDict, is_absence_sig, absence_lookup,
+    BuildMethodTable, findall, findsup
+using .Core: CodeInstance, MethodInstance, MethodTable
 
 const CI_FLAGS_NATIVE_CACHE_VALID = 0b1000
 const WORLD_AGE_REVALIDATION_SENTINEL::UInt = 1
@@ -223,6 +224,10 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
             end
 
             # Process all non-CodeInstance edges
+            # (code a program's check left for every program is owned by the table of the build's replacements it was
+            # inferred against, compiler §7.6)
+            kept = initial.codeinst.owner
+            kept isa MethodTable || (kept = nothing)
             if !isempty(initial.callees) && maxworld != get_require_world()
                 matches = []
                 j = 1
@@ -238,7 +243,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
                     if edge isa MethodInstance
                         sig = edge.specTypes
-                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j, 1, world, true, matches)
+                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j, 1, world, true, matches, kept)
                         j += 1
                     elseif edge isa Int
                         sig = initial.callees[j+1]
@@ -247,7 +252,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         if nmatches == 0 && is_absence_sig(sig)
                             min_valid2, max_valid2 = verify_absence(sig, world, matches)
                         else
-                            min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches)
+                            min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches, kept)
                         end
                         j += 2 + nmatches
                         edge = sig
@@ -278,7 +283,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         else
                             meth = callee::Method
                         end
-                        min_valid2, max_valid2 = verify_invokesig(edge, meth, world, matches)
+                        min_valid2, max_valid2 = verify_invokesig(edge, meth, world, matches, kept)
                         j += 2
                     end
 
@@ -483,13 +488,15 @@ function method_morespecific_via_interferences(method1::Method, method2::Method)
     return false
 end
 
-function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, fully_covers::Bool, matches::Vector{Any})
+function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, fully_covers::Bool, matches::Vector{Any}, kept::Union{Nothing,MethodTable})
     # verify that these edges intersect with the same methods as before
     mi = nothing
     expected_deleted = false
+    over = nothing      # the build's replacements, where one of them takes the call (compiler §7.6)
     for j = 1:n
         t = expecteds[i+j-1]
         meth = get_method_from_edge(t)
+        kept === nothing || !isdefined(meth, :external_mt) || (over = kept)
         if iszero(meth.dispatch_status & METHOD_SIG_LATEST_WHICH)
             expected_deleted = true
             break
@@ -499,6 +506,8 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
         if _jl_debug_method_invalidation[] === nothing && world == get_world_counter()
             return UInt(1), UInt(0)
         end
+    elseif over !== nothing
+        # the flags and interferences below speak of one table
     elseif n == 1
         # first, fast-path a check if the expected method simply dominates its sig anyways
         # so the result of ml_matches is already simply known
@@ -590,7 +599,13 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
     minworld = RefValue{UInt}(1)
     maxworld = RefValue{UInt}(typemax(UInt))
     has_ambig = RefValue{Int32}(0)
-    result = _methods_by_ftype(sig, nothing, lim, world, #=ambig=#false, minworld, maxworld, has_ambig)
+    if over === nothing
+        result = _methods_by_ftype(sig, nothing, lim, world, #=ambig=#false, minworld, maxworld, has_ambig)
+    else
+        found = findall(sig, BuildMethodTable(world, over))
+        result = found === nothing ? nothing : found.matches
+        found === nothing || (minworld[] = found.valid_worlds.min_world; maxworld[] = found.valid_worlds.max_world)
+    end
     if result === nothing
         empty!(matches)
         maxworld[] = 0
@@ -651,11 +666,15 @@ const METHOD_SIG_LATEST_WHICH = 0x1
 # true indicates this method would be returned as the only result from `methods` when calling `method.sig` in the current latest world
 const METHOD_SIG_LATEST_ONLY = 0x2
 
-function verify_invokesig(@nospecialize(invokesig), expected::Method, world::UInt, matches::Vector{Any})
+function verify_invokesig(@nospecialize(invokesig), expected::Method, world::UInt, matches::Vector{Any}, kept::Union{Nothing,MethodTable})
     @assert invokesig isa Type "corrupt edges list"
     local minworld::UInt, maxworld::UInt
     empty!(matches)
-    if invokesig === expected.sig && !iszero(expected.dispatch_status & METHOD_SIG_LATEST_WHICH)
+    if kept !== nothing && isdefined(expected, :external_mt)
+        matched, valid_worlds = findsup(invokesig, BuildMethodTable(world, kept))
+        matched !== nothing && matched.method === expected || return UInt(1), UInt(0)
+        minworld, maxworld = valid_worlds.min_world, valid_worlds.max_world
+    elseif invokesig === expected.sig && !iszero(expected.dispatch_status & METHOD_SIG_LATEST_WHICH)
         # the invoke match is `expected` for `expected->sig`, unless `expected` is replaced
         minworld = expected.primary_world
         @assert minworld ≤ world "expected method not present in verification world"

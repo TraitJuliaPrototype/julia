@@ -86,25 +86,26 @@ hasintersect(@nospecialize(a), @nospecialize(b)) = intersects_now(a, b) || negat
 # With a frame, a "no" that a membership could end is one too, where the frame records the pair's absence, and in a closed
 # program, whose memberships are final (compiler §7.6).
 hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState}) =
-    intersects_now(a, b) || (!(sv isa InferenceState && closed_program(sv.interp)) && negative_fold_blocked(a, b, sv))
+    intersects_now(a, b) || (negative_fold_blocked(a, b, sv) &&
+                             !(sv isa InferenceState && program_answers!(sv, closed_program(sv.interp), :final_disjoint)))
 # Base's question, by the members of this world: for who records what the "no" rests on (gate n241 lists the uses).
 intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bottom
 # The meet of a value's type `v` with the type `t` it is asserted to have, stored at or passed as, where the code goes on
 # with the narrower type and no lookup of a method says so (compiler §4.8). Of a union, a tuple's elements or a bounded
 # parameter, the meet leaves out what is in no set of `t` in this world: each part left out is a negative, as `isa`'s, whose
 # pair the frame records. A part whose pair cannot be recorded stays. In a closed program the memberships are final, and
-# the meet is taken as it is (`closed`, compiler §7.6).
+# the meet is taken as it is (`closed`, compiler §7.6): the program's own answer, where a part would have stayed.
 @nospecializeinfer function relied_meet(𝕃::AbstractLattice, @nospecialize(v), @nospecialize(t::Type),
                                         sv::Union{Nothing,AbsIntState}, closed::Bool)
     r = tmeet(𝕃, v, t)
-    (closed || r === t) && return r
+    r === t && return r
     w = widenconst(v)
     ccall(:jl_has_open_set, Cint, (Any,), w) != 0 || ccall(:jl_has_open_set, Cint, (Any,), t) != 0 || return r
     has_free_typevars(t) && return r
     kept = widenconst(r)
     stays = Bottom
     for a in uniontypes(w)
-        subtype_declared(a, kept) || meet_relied(a, t, sv) || (stays = Union{stays, a})
+        subtype_declared(a, kept) || meet_relied(a, t, sv) || program_answers!(sv, closed, :final_meet) || (stays = Union{stays, a})
     end
     return stays === Bottom ? r : Union{kept, stays}
 end

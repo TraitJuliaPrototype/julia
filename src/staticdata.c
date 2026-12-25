@@ -634,10 +634,12 @@ static int codeinst_may_be_runnable(jl_code_instance_t *ci, int incremental) {
 }
 
 // What a trimmed image keeps of the method instance's code from `ci` on (compiler §7.6): where the instance has code of
-// the build's output, the code of the same policy that the build's process ran is left out.
+// the build's output, the code of the same policy that the build's process ran is left out; so is what checks left.
 static jl_code_instance_t *trimmed_kept_code(jl_method_instance_t *mi, jl_code_instance_t *ci) JL_NOTSAFEPOINT
 {
     for (; ci != NULL; ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (jl_is_mtable(ci->owner))
+            continue; // a check's (compiler §7.6), which no program reads
         if (ci->owner != jl_nothing || (jl_ci_policy(ci) & JL_CODE_OUTPUT))
             return ci;
         jl_code_instance_t *out = jl_atomic_load_relaxed(&mi->cache);
@@ -3164,6 +3166,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_array_t *mod_array,
     }
     if (jl_options.trim) {
         jl_rebuild_methtables(&MIs, &new_methtables);
+        jl_drop_relating_methods();
     }
 
     nsym_tag = 0;

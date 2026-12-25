@@ -85,6 +85,15 @@ struct AnalysisResults
 end
 const NULL_ANALYSIS_RESULTS = AnalysisResults(nothing)
 
+# What an answer of inference rests on that no edge names (compiler §7.6): what it read of a closed program. One value for each
+# kind, set or type; `closed_note!` says what each kind means where the answer is held
+struct AnswerNote
+    kind::Symbol
+    subject::Any
+    value::Any
+    AnswerNote(kind::Symbol, @nospecialize(subject), @nospecialize(value)) = new(kind, subject, value)
+end
+
 """
     result::InferenceResult
 
@@ -111,6 +120,7 @@ mutable struct InferenceResult
     analysis_results::AnalysisResults # AnalysisResults with e.g. result::ArgEscapeCache if optimized, otherwise NULL_ANALYSIS_RESULTS
     is_src_volatile::Bool             # `src` has been cached globally as the compressed format already, allowing `src` to be used destructively
     tombstone::Bool
+    notes::Union{Nothing,Vector{AnswerNote}} # of an answer with no code of its own: who takes the answer takes them (`take_notes!`)
 
     #=== uninitialized fields ===#
     ci::CodeInstance                  # CodeInstance if this result may be added to the cache
@@ -121,7 +131,7 @@ mutable struct InferenceResult
         ipo_effects = effects = Effects()
         analysis_results = NULL_ANALYSIS_RESULTS
         return new(mi, argtypes, overridden_by_const, result, exc_result, src,
-            valid_worlds, ipo_effects, effects, analysis_results, #=is_src_volatile=#false, false)
+            valid_worlds, ipo_effects, effects, analysis_results, #=is_src_volatile=#false, #=tombstone=#false, #=notes=#nothing)
     end
 end
 function InferenceResult(mi::MethodInstance, 𝕃::AbstractLattice=fallback_lattice)
@@ -484,6 +494,10 @@ mutable struct ClosedTables
     saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
     candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
     operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
+    # each instance whose inference read members, with the sets it read and the first members it read of each
+    # (`closed_read_members!`); and those that met a split with no member before "no member" is a fact
+    members_read::IdDict{MethodInstance,IdDict{Any,Vector{Any}}}
+    no_member_read::IdSet{MethodInstance}
     # the abstract types whose members are their members by use (`closed_by_use!`), each with the types of the values the
     # runtime itself makes of it; empty in a build that did not ask
     by_use::Vector{Pair{Any,Vector{Any}}}
@@ -491,7 +505,8 @@ end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
-                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
+                              IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(),
+                              IdDict{MethodInstance,IdDict{Any,Vector{Any}}}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
 const SESSION_TABLES = ClosedTables()
 
 """
@@ -500,13 +515,12 @@ The state of one closed build's check in a session (compiler §2.7, §7.6), and 
 """
 mutable struct ClosedCheck
     # the instances whose inference met an operation's call or a split, so read the program's members (where the
-    # frame's result is not cached, its nearest caller's whose result is): inferred again at each further round,
-    # and, in a check kept between calls (`closed_check(...; keep)`), at each call (open issue 258)
+    # frame's result is not cached, its nearest caller's whose result is): the notes of those that still hold are
+    # replayed at each call of a check kept between calls (`closed_check(...; keep)`)
     opinsts::IdSet{MethodInstance}
     # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
-    # replayed while its code holds; and the members each split was inferred with, by set type
+    # replayed while its code holds
     results::IdDict{MethodInstance,Vector{Any}}
-    counts::IdDict{Any,Int}
     # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
     # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
     codes::Vector{Any}
@@ -527,10 +541,36 @@ mutable struct ClosedCheck
     # what the caller reads of the next call's check while its tables hold (a report's causes): `reader(errors, parents,
     # interp)`, or `nothing`; its result is the call's fifth
     reader::Any
+    # a program's check: the owner of its code that holds for every program checked against the same Base, which is the
+    # table of the build's replacements itself, or `nothing`: every code is the check's own (§7.6)
+    kept::Union{Nothing,MethodTable}
+    # the instances whose inference used what holds for this program alone (`note_reads_program!`): their code, and what
+    # rests on it, is not kept (`closed_keep!`)
+    reads::IdSet{Any}
+    # frames in progress with a call that is consistent only because the program's memberships are final (`program_consistent!`)
+    consistent::IdSet{Any}
+    # the code instances the check left to every program, in the order they were made: its caller takes them
+    made::Vector{Any}
+    # for a report of the rule: each of `reads` with why, or `nothing`
+    noted::Union{Nothing,Vector{Any}}
+    # the frames of the check's inference that got no code of their own, inferred at a call's constants or below a recursion
+    # whose types were limited: `svec(instance, edges)`. With them the check's code says all that a question's inference went
+    # through, and so whether code kept from another question hid a recursion from it
+    uncached::Vector{Any}
+    # of these, the instances inferred at their own types that got no code because a recursion above them was limited: an
+    # inference that begins with nothing gives them none either
+    limited::IdSet{Any}
     function ClosedCheck(unopt::Bool)
-        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), IdDict{Any,Int}(), Any[],
+        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
         c.reader = nothing
+        c.kept = nothing
+        c.reads = IdSet{Any}()
+        c.consistent = IdSet{Any}()
+        c.made = Any[]
+        c.noted = nothing
+        c.uncached = Any[]
+        c.limited = IdSet{Any}()
         return c
     end
 end
@@ -539,16 +579,24 @@ end
 
 A check's state, made in its mode: a package's (`package`; compiler §2.7) with its boundary pass `hook`, the members
 `assumed` at places, the checked module `root`, the stop at a declaration (`modular`), the typed code as written kept
-(`unopt`); or a program's. `overlay` holds the methods the build replaces in Base, or `nothing`.
+(`unopt`); or a program's. `overlay` holds the methods the build replaces in Base, or `nothing`; `kept`: a program's
+check leaves its code that holds for every program to the checks after it, owned by `overlay`.
 """
 function ClosedCheck(@nospecialize(overlay); package::Bool = false, @nospecialize(hook = nothing), assumed::Vector{Any} = Any[],
-                     unopt::Bool = false, modular::Bool = package, @nospecialize(root = nothing))
+                     unopt::Bool = false, modular::Bool = package, @nospecialize(root = nothing),
+                     kept::Bool = false)
     c = ClosedCheck(unopt)
+    # (a check with a hook, assumed members or the code as written kept answers for one package)
+    kept &= !(package || hook !== nothing || !isempty(assumed) || root !== nothing || modular || unopt)
+    c.kept = kept && overlay isa MethodTable ? overlay : nothing
     c.mode = package ? package_mode(c; overlay, hook, assumed, root, modular, unopt) :
                        CompileMode(program_mode(c; overlay); hook, assumed, root, modular, unopt)
     return c
 end
 ClosedCheck() = ClosedCheck(nothing)
+"Whether code of the owner `o` is read under `owner`: its own, and for a program's check the code kept (compiler §7.6)."
+reads_owner(@nospecialize(o), @nospecialize(owner)) =
+    o === owner || (owner isa ClosedCheck && (k = owner.kept; k !== nothing && o === k))
 
 """
 The state of a build under `--trim` (compiler §7.6), made by its driver: its mode (a program's, under Julia's owner,

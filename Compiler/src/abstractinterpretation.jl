@@ -70,7 +70,8 @@ function record_match_memberships!(interp::AbstractInterpreter, sv::AbsIntState,
         sig = m.method.sig
         ccall(:jl_has_open_set, Cint, (Any,), sig) == 0 && continue
         # (a positive membership is recorded in an inference frame: its world is the frame's, C-51)
-        sv isa InferenceState && record_memberships!(sv, m.spec_types, sig)
+        recorded = sv isa InferenceState && record_memberships!(sv, m.spec_types, sig)
+        recorded || !closed_program(interp) || subtype_declared(m.spec_types, sig) || note_reads_program!(sv, :final_match)
     end
     return nothing
 end
@@ -86,9 +87,14 @@ function member_check_answer(sv::AbsIntState, applicable::Vector{MethodMatchTarg
         a = ccall(:jl_member_note_use, Cint, (Any, Any, Any, Any), m.spec_types, m.method, user, member_more_complex)
         failed |= a == 1
         left |= a == 2
+        # (the call rests on a member's check: one noted for the queue, one that failed, or one that passed)
+        a == 0 || note_member_answer!(sv, a)
     end
     return failed ? 1 : left ? 2 : 0
 end
+# Code that rests on a member's check is a program's check's own: the note that asks for the check, and the answer, are not
+# in its edges (compiler §7.6)
+note_member_answer!(sv::AbsIntState, a::Cint) = note_reads_program!(sv, a == 4 ? :member : :member_open)
 # The compile queue's measure (compiler §10.4): whether the member `t`, noted inside the check of the member `noter`, is
 # more complex than `c`, the member it is compared with on the queue's chain. Inference's measure of a recursion
 # (`type_more_complex`, as `abstract_call_method` compares a call's signature with the frame's), at a member's type:
@@ -905,16 +911,18 @@ end
 # whose members by use are the exceptions the program raises; with other values raised, the union of them all; `exct` where
 # a value raised is not known. The frame reads the program's members, and is inferred again where they grow.
 function closed_caught_type(interp::AbstractInterpreter, @nospecialize(exct), sv::InferenceState)
-    (closed_program(interp) && closed_by_use(Exception) && !closed_keeps_type(exct)) || return exct
+    # (an exception made in the guarded code may be known by its fields: `PartialStruct`)
+    T = widenconst(exct)
+    (closed_program(interp) && closed_by_use(Exception) && !closed_keeps_type(T)) || return exct
     note_closed_operation!(sv)
     others = closed_candidates(ClosedRaised)::Vector{Any}
-    closed_tables().candidate_counts[ClosedRaised] = length(others)
+    closed_read_members!(sv, ClosedRaised, others)
     any(x -> x === Any, others) && return exct
-    isempty(others) && return exct === Any ? Exception : typeintersect(exct, Exception)
+    isempty(others) && return T === Any ? Exception : typeintersect(T, Exception)
     c = closed_candidates(Exception)
     (c === nothing || length(c) + length(others) > MAX_CLOSED_SPLITS) && return exct
-    closed_tables().candidate_counts[Exception] = length(c)
-    return typeintersect(exct, Union{c..., others...})
+    closed_read_members!(sv, Exception, c)
+    return typeintersect(T, Union{c..., others...})
 end
 # A place a build names by its site, not by its type (compiler §7.6): an instance's argument (`k ≥ 1`) or result
 # (`k = 0`), a struct type's field, a memory's elements, where the place is typed by an abstract type that is no
@@ -1073,6 +1081,7 @@ end
 function closed_used_reset!(t::ClosedTables = closed_tables())
     t.no_member = false
     t.no_member_met = false
+    empty!(t.no_member_read)
     empty!(t.used_types)
     empty!(t.used_at)
     empty!(t.flows)
@@ -1307,14 +1316,29 @@ end
 closed_type_value(@nospecialize(m)) = isType(m) && !has_free_typevars(m)
 # the number of members each closed split was inferred with, by the set type it splits at: where a later
 # round adds one, the build infers the noted instances again (`closed_candidates_grew`)
-function closed_candidates_grew(changed::Bool = false)
+function closed_candidates_grew()
     grew = false
     for (X, n) in closed_tables().candidate_counts
         c = closed_candidates(X)
         c === nothing && continue
-        (changed ? length(c) != n : length(c) > n) && (grew = true)
+        length(c) > n && (grew = true)
     end
     return grew
+end
+# The instances of a check whose inference read a set that has other members now (`closed_read_members!`). Members only join
+# within a check; between two calls of a check kept, an edit may also take one's place
+function closed_outgrown()
+    out = IdSet{MethodInstance}()
+    for (mi, read) in closed_tables().members_read
+        for (X, old) in read
+            c = closed_candidates(X)
+            (c === nothing || c === old) && continue
+            (length(c) == length(old) && all(@nospecialize(T) -> any(@nospecialize(S) -> S === T, old), c)) && continue
+            push!(out, mi)
+            break
+        end
+    end
+    return out
 end
 # after the last round: each set still growing is saturated (compiler §7.6); whether one was
 function closed_saturate_grown!()
@@ -1368,7 +1392,7 @@ end
 # the union of the members' wrappers. The union is `Union{}` where the set has no member of the
 # argument's type: the call raises `MethodError`. `nothing` where the argument is neither, or its members
 # are past the bound, or, in the rounds before "no member" is a fact, it has none yet.
-function closed_member_type(argtypes::Vector{Any}, i::Int)
+function closed_member_type(argtypes::Vector{Any}, i::Int, sv::AbsIntState)
     a = argtypes[i]
     isvarargtype(a) && return nothing
     T = widenconst(a)
@@ -1378,7 +1402,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         # is no wrapper's object (the constructor unwraps both), so neither gives a branch
         wcands = closed_candidates(W)
         wcands === nothing && return nothing
-        closed_tables().candidate_counts[W] = length(wcands)
+        closed_read_members!(sv, W, wcands)
         wm = get(closed_tables().wrapper_unions, W, nothing)
         if wm === nothing
             ws = Any[]
@@ -1391,7 +1415,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
         end
         WU, nw = wm::Tuple{Any,Int}
         nw <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(W, nw, :bound); return nothing)
-        nw == 0 && !closed_tables().no_member && (closed_tables().no_member_met = true; return nothing)
+        nw == 0 && !closed_tables().no_member && (closed_meets_no_member!(sv); return nothing)
         return (WU, nw, nothing)
     end
     (isconcretetype(T) || has_free_typevars(T)) && return nothing
@@ -1403,7 +1427,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     cands = closed_candidates(T)
     cands === nothing && return nothing
     # (the count before the test: a set with no member yet gains them in a later round)
-    closed_tables().candidate_counts[T] = length(cands)
+    closed_read_members!(sv, T, cands)
     um = get(closed_tables().member_unions, T, nothing)
     if um === nothing
         cs = Any[]
@@ -1415,7 +1439,7 @@ function closed_member_type(argtypes::Vector{Any}, i::Int)
     end
     U, n = um::Tuple{Any,Int}
     n <= MAX_CLOSED_MEMBERS || (closed_note_saturated!(T, n, :bound); return nothing)
-    n == 0 && !closed_tables().no_member && (closed_tables().no_member_met = true; return nothing)
+    n == 0 && !closed_tables().no_member && (closed_meets_no_member!(sv); return nothing)
     return (U, n, (family || closed_contract_type(u)) ? nothing : closed_wrapper_of(T))
 end
 
@@ -1471,12 +1495,8 @@ function closed_note_result!(@nospecialize(rt), @nospecialize(P), @nospecialize(
     end
     # a check kept between calls replays the note while the code that holds it holds (open issue 258)
     if interp isa NativeInterpreter && interp.mode.owner isa ClosedCheck && sv isa AbsIntState
-        mi = frame_instance(closed_holding_frame(sv))
-        if mi isa MethodInstance
-            v = get!(() -> Any[], (interp.mode.owner::ClosedCheck).results, mi)
-            for x in notes
-                push!(v, x, P)
-            end
+        for x in notes
+            closed_note!(sv, AnswerNote(:result, x, P))
         end
     end
     n = closed_tables().used_pairs
@@ -1749,14 +1769,14 @@ function closed_member_split(interp::AbstractInterpreter, @nospecialize(func), a
     for i = 2:min(length(argtypes), 33)
         (bits & (UInt32(1) << (i - 2))) != 0 || continue
         isvarargtype(argtypes[i]) && break
-        bsplit = closed_member_type(argtypes, i)
+        bsplit = closed_member_type(argtypes, i, sv)
         bsplit === nothing && continue
         bU, n, b = bsplit::Tuple{Type,Int,Any}
         if bU !== Union{} && closed_box_object(arginfo, i, sv)
             bU = closed_drop_boxes(bU)
             n = length(uniontypes(bU))
             # (no member but a box, in the rounds before "no member" is a fact: the argument as it is)
-            bU === Union{} && !closed_tables().no_member && (closed_tables().no_member_met = true; continue)
+            bU === Union{} && !closed_tables().no_member && (closed_meets_no_member!(sv); continue)
         end
         bU === Union{} && return Future(closed_no_member(Union{}))
         # (the first argument split takes all its members; each further one only while the product stays
@@ -1800,30 +1820,133 @@ end
 # at a set checked at its definition saw none. The instances whose inference met an operation's call
 # at a set are noted here, and inferred again when the build compiles, with every member
 # (`closed_build_reinfer!`).
-# Where the frame's result is not cached (a constant's inference, an IR's), also the nearest caller whose result is:
-# its code holds the result, and a check that keeps its code infers it again only so (`closed_holding_frame`).
 function note_closed_operation!(sv::AbsIntState)
+    note_reads_program!(sv, :members)
+    closed_note!(sv, AnswerNote(:operation, nothing, nothing))
+    return nothing
+end
+# `sv`'s inference read something of the closed program that no edge names. The note belongs to the answer: to the code of the
+# frame, or, where the frame's result gets no code (a constant's inference, an IR's), to that result, and so to its nearest
+# caller whose result does, whose code holds what the frame found. A caller that takes such a result later, from the inference
+# cache, takes its notes (`take_notes!`): every kind is handed on alike, and `closed_hold_note!` alone tells the kinds apart.
+function closed_note!(sv::AbsIntState, note::AnswerNote)
     frame = sv
     while true
-        mi = frame_instance(frame)
-        mi isa MethodInstance && push!(closed_tables().operation_instances, mi)
-        (frame isa InferenceState && is_cached(frame)) && break
-        frame = frame_parent(frame)
-        frame === nothing && break
+        parent = frame_parent(frame)
+        holds = parent === nothing || frame isa InferenceState && is_cached(frame)
+        closed_hold_note!(frame, note, holds)
+        holds && break
+        frame isa InferenceState && add_note!(frame.result, note)
+        frame = parent
     end
     return nothing
 end
-# the frame whose cached code holds what `sv`'s inference found: `sv`, or, where its result is not cached, its nearest
-# caller whose result is
-function closed_holding_frame(sv::AbsIntState)
-    frame = sv
-    while !(frame isa InferenceState && is_cached(frame))
-        parent = frame_parent(frame)
-        parent === nothing && return frame
-        frame = parent
+function add_note!(result::InferenceResult, note::AnswerNote)
+    notes = result.notes
+    notes === nothing && (notes = result.notes = AnswerNote[])
+    for n in notes
+        n.kind === note.kind && n.subject === note.subject && n.value === note.value && return nothing
     end
-    return frame
+    push!(notes, note)
+    return nothing
 end
+# `sv` takes an answer that another frame's inference found and that has no code of its own to name in an edge
+function take_notes!(sv::AbsIntState, answer::InferenceResult)
+    notes = answer.notes
+    notes === nothing || for note in notes
+        closed_note!(sv, note)
+    end
+    return nothing
+end
+# What a note means at a frame it reaches, by its kind: at the frame that holds the answer (`holds`), and at those between it and
+# the frame that read, whose instances have code of their own at wider types, which is inferred again with them.
+# - `:operation`: it met an operation's call or a split; its instance is inferred again where a set grows (`closed_build_reinfer!`)
+# - `:members`, a set and its members as read: inferred again where the set has others (`closed_outgrown`)
+# - `:no_member`: it met a split with no member before that is a fact
+# - `:result`, a type or a site and the place it flows to: replayed while the code holds (`closed_check(…; keep)`)
+# - `:program`, with why: the answer is this program's alone (`closed_keep!`)
+function closed_hold_note!(frame::AbsIntState, note::AnswerNote, holds::Bool)
+    mi = frame_instance(frame)
+    mi isa MethodInstance || return nothing
+    kind = note.kind
+    t = closed_tables()
+    if kind === :operation
+        push!(t.operation_instances, mi)
+    elseif kind === :members
+        read = get!(() -> IdDict{Any,Vector{Any}}(), t.members_read, mi)
+        # (the fewest members read count: another frame of the instance, or an answer it takes, may have read them earlier)
+        cands = note.value::Vector{Any}
+        old = get(read, note.subject, nothing)
+        (old === nothing || length(cands) < length(old)) && (read[note.subject] = cands)
+    elseif kind === :no_member
+        push!(t.no_member_read, mi)
+    elseif holds && frame isa InferenceState
+        c = cache_owner(frame.interp)
+        c isa ClosedCheck || return nothing
+        if kind === :result
+            v = get!(() -> Any[], c.results, mi)
+            for k in 1:2:length(v)-1
+                v[k] === note.subject && v[k+1] === note.value && return nothing
+            end
+            push!(v, note.subject, note.value)
+        elseif c.kept !== nothing && is_cached(frame)     # (`:program`)
+            push!(c.reads, mi)
+            c.noted === nothing || push!(c.noted::Vector{Any}, Pair{Any,Any}(mi, note.value))
+        end
+    end
+    return nothing
+end
+# The members `cands` of the set `X` are read by `sv`'s inference (compiler §7.6): a build's round compares each set's number of
+# members (`closed_candidates_grew`); a check infers an instance again only where a set it read has other members since
+# (`closed_outgrown`).
+function closed_read_members!(sv::AbsIntState, @nospecialize(X), cands::Vector{Any})
+    t = closed_tables()
+    t.candidate_counts[X] = length(cands)
+    closed_active() isa ClosedCheck && closed_note!(sv, AnswerNote(:members, X, cands))
+    return nothing
+end
+# `sv`'s inference met a split with no member, before "no member" is a fact: it is inferred again once it is one
+function closed_meets_no_member!(sv::AbsIntState)
+    closed_tables().no_member_met = true
+    closed_active() isa ClosedCheck && closed_note!(sv, AnswerNote(:no_member, nothing, nothing))
+    return nothing
+end
+# A program's check leaves its code to the checks after it, of this program and of others, where the code holds for every
+# program checked against the same Base (compiler §7.6). An instance whose inference used what holds for this program alone
+# is noted here: its members, a split over them, the errors it can raise; an answer that holds because the program's
+# memberships are final, where a session, which records what an answer rests on, would not have given it. What rests on
+# such code names it in its edges (`closed_keep!`).
+function note_reads_program!(sv::AbsIntState, why::Symbol)
+    c = closed_active()
+    c isa ClosedCheck && c.kept !== nothing && closed_note!(sv, AnswerNote(:program, nothing, why))
+    return nothing
+end
+# An answer the session would not rely on, taken in a closed program, whose memberships are final: `true`, and noted
+function program_answers!(sv::Union{Nothing,AbsIntState}, closed::Bool, why::Symbol)
+    closed && sv !== nothing && note_reads_program!(sv, why)
+    return closed
+end
+# A call that is consistent in a closed program alone, whose memberships are final: `true`, and the claim is noted where the frame's own
+# result makes it (`finishinfer!`), for there it is relied on: a call evaluated at compile time answers by the memberships of its
+# world, and its caller has an edge to the callee
+function program_consistent!(sv::AbsIntState, closed::Bool)
+    closed || return false
+    if sv isa InferenceState
+        c = sv.interp isa NativeInterpreter ? sv.interp.mode.owner : nothing
+        c isa ClosedCheck && c.kept !== nothing && push!(c.consistent, sv)
+    else
+        note_reads_program!(sv, :final_choice)
+    end
+    return true
+end
+function program_consistent_result!(me::InferenceState, ipo_effects::Effects)
+    c = me.interp isa NativeInterpreter ? me.interp.mode.owner : nothing
+    (c isa ClosedCheck && me in c.consistent) || return nothing
+    delete!(c.consistent, me)
+    ipo_effects.consistent === ALWAYS_FALSE || note_reads_program!(me, :final_choice)
+    return nothing
+end
+
 # Ends a code instance of a closed build in the build's world, as `jl_invalidate_code_instance` does; also
 # one whose worlds end at a world later than the build's (a world opened while the build compiled, where
 # the instance's worlds were not left open)
@@ -1859,7 +1982,7 @@ end
 # `MAX_OPERATION_SPLITS` candidates of its set or type that are of that type (at an intersection, the
 # first component's candidates that are members of all). The candidates are read without an edge: a
 # member registered later reaches the fallback.
-function operation_split_type(@nospecialize(atype), closed_rules::Bool, package::Bool = false)
+function operation_split_type(@nospecialize(atype), closed_rules::Bool, package::Bool, sv::AbsIntState)
     tt = unwrap_unionall(atype)::DataType
     # asserted: at an argument typed `Type{Tuple{…}}` (a specialization of the image) the field infers `Any`
     ps = getfield(tt, :parameters)::SimpleVector
@@ -1884,7 +2007,7 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool, package:
             cands = closed_candidates(p)
             if cands !== nothing
                 closed = true
-                closed_tables().candidate_counts[p] = length(cands)
+                closed_read_members!(sv, p, cands)
             end
         end
         cands === nothing && (cands = ccall(:jl_candidates_of, Any, (Any,), X)::Vector{Any})
@@ -1901,7 +2024,7 @@ function operation_split_type(@nospecialize(atype), closed_rules::Bool, package:
         if n == 0
             closed || return nothing
             package && return (i, U, closed)
-            closed_tables().no_member || (closed_tables().no_member_met = true; return nothing)
+            closed_tables().no_member || (closed_meets_no_member!(sv); return nothing)
         end
         n <= (closed ? MAX_CLOSED_MEMBERS : MAX_CLOSED_SPLITS) || return nothing
         return (i, U, closed)
@@ -1963,7 +2086,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         # trusted where the result is `Any`)
         opeffects = drt === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
         package = closed_package(interp)
-        split = operation_split_type(atype, closed_build(interp), package)
+        split = operation_split_type(atype, closed_build(interp), package, sv)
         # (a package's check: a call it does not split is one a program's build branches over the members it has, as a
         # call at a set with no member yet, below: its dynamic call resolved there, traits §14.3)
         split === nothing && return Future(CallMeta(drt, Any, opeffects, DeclaredResultInfo(drt, false, package)))
@@ -1975,7 +2098,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             U = closed_drop_boxes(U)
             # (no member but a box, in the rounds before "no member" is a fact: the call as it is)
             if U === Union{} && !closed_tables().no_member
-                closed_tables().no_member_met = true
+                closed_meets_no_member!(sv)
                 return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt, false, package)))
             end
         end
@@ -2031,7 +2154,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     matches = find_method_matches(interp, argtypes, atype; max_methods, max_union_splitting)
     # (in a closed build, a call at a value known only by its trait is one a later member may resolve)
     closed_process(interp) && closed_has_set_argument(argtypes) && note_closed_operation!(sv)
-    if !isa(matches, FailedMethodMatch) && !closed_program(interp) && !matches_relied(matches, atype, sv)
+    if !isa(matches, FailedMethodMatch) && !matches_relied(matches, atype, sv) && !program_answers!(sv, closed_program(interp), :final_lookup)
         matches = FailedMethodMatch("What a method leaves out of the call's type may join it, and is not recorded")
     end
     if isa(matches, FailedMethodMatch)
@@ -2136,6 +2259,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # a closed split over a set's members (compiler §7.6): whether every branch returns the wrapper of a
     # member, `closed_bound`
     inbound = RefValue(true)
+    # (in a box: the closure below would be compiled again for each type it captures)
+    boundbox = RefValue{Any}(closed_bound)
 
     # split the for loop off into a function, so that we can pause and restart it at will
     function infercalls(interp, sv)
@@ -2218,7 +2343,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                 # memberships (`typeintersect`, `==` of types, whatever asserts its consistency): it is not
                 # consistent, and is not evaluated at compile time (compiler §4.8, `concrete_eval_eligible`)
                 # (a closed build has no other world: its members are final, compiler §7.6)
-                if effects.consistent !== ALWAYS_FALSE && !closed_program(interp) && names_open_set_const(this_argtypes)
+                if effects.consistent !== ALWAYS_FALSE && names_open_set_const(this_argtypes) &&
+                   !program_consistent!(sv, closed_program(interp))
                     effects = Effects(effects; consistent = ALWAYS_FALSE)
                 end
                 state.all_effects = merge_effects(state.all_effects, effects)
@@ -2238,7 +2364,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                     this_rt = this_conditional
                 end
 
-                closed_bound === nothing || widenconst(ignorelimited(this_rt)) <: closed_bound || (inbound[] = false)
+                boundbox[] === nothing || widenconst(ignorelimited(this_rt)) <: boundbox[] || (inbound[] = false)
                 state.rettype = state.rettype ⊔ₚ this_rt
                 state.exctype = state.exctype ⊔ₚ this_exct
                 if has_conditional(𝕃ₚ, sv) && this_conditional !== Bottom && is_lattice_bool(𝕃ₚ, state.rettype) && arginfo.fargs !== nothing
@@ -2289,8 +2415,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # a method chosen when the call runs, among matches at a set, answers by the world's memberships:
             # not consistent, so no compile-time evaluation folds the choice (compiler §4.8); in a closed build
             # the memberships are final (§7.6) and the choice is consistent
-            if state.all_effects.consistent !== ALWAYS_FALSE && !closed_program(interp) &&
-               choice_rests_on_memberships(applicable, fully_covering(state.matches))
+            if state.all_effects.consistent !== ALWAYS_FALSE &&
+               choice_rests_on_memberships(applicable, fully_covering(state.matches)) &&
+               !program_consistent!(sv, closed_program(interp))
                 state.all_effects = Effects(state.all_effects; consistent = ALWAYS_FALSE)
             end
             local fargs = arginfo.fargs
@@ -2300,8 +2427,8 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # a closed split whose branches each return the wrapper of a member of `X`: the join of more
             # wrappers than a union keeps is the wrapper of a value known only by `X`, never `Compiled`
             # (compiler §7.6), and a call that takes it branches over the members again
-            if closed_bound !== nothing && inbound[] && state.rettype isa Type && !(state.rettype <: closed_bound)
-                state.rettype = typeintersect(state.rettype, closed_bound)
+            if boundbox[] !== nothing && inbound[] && state.rettype isa Type && !(state.rettype <: boundbox[])
+                state.rettype = typeintersect(state.rettype, boundbox[])
             end
             state.rettype = from_interprocedural!(interp, state.rettype, sv, arginfo, state.conditionals)
             if call_result_unused(si) && !(state.rettype === Bottom)
@@ -2748,6 +2875,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     # Returns the topmost occurrence of that repeated edge.
     edgecycle = edgelimited = false
     topmost = nothing
+    passed = 0
 
     for sv′ in AbsIntStackUnwind(sv)
         infmi = frame_instance(sv′)
@@ -2761,6 +2889,12 @@ function abstract_call_method(interp::AbstractInterpreter,
             end
             topmost === nothing || continue
             if edge_matches_sv(interp, sv′, method, sig, sparams, hardlimit, sv)
+                # (by facts and in a closed build, a call at types of other definitions is no recursion of the frame)
+                if passed < MAX_FRAMES_PASSED_OVER && method !== frame_instance(sv).def && isdispatchtuple(sig) &&
+                   lacks_definition(sig, infmi.specTypes) && recursion_by_definitions(interp, sv′, sv) && limited_signature(interp, method, sig, sv′, sv, hardlimit) !== sig
+                    passed += 1
+                    continue
+                end
                 topmost = sv′
                 edgecycle = true
             end
@@ -2769,34 +2903,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     washardlimit = hardlimit
 
     if topmost !== nothing
-        msig = unwrap_unionall(method.sig)::DataType
-        spec_len = length(msig.parameters) + 1
-        mi = frame_instance(sv)
-
-        if isdefined(method, :recursion_relation)
-            # We don't require the recursion_relation to be transitive, so
-            # apply a hard limit
-            hardlimit = true
-        end
-
-        if method === mi.def
-            # Under direct self-recursion, permit much greater use of reducers.
-            # here we assume that complexity(specTypes) :>= complexity(sig)
-            comparison = mi.specTypes
-            l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
-            spec_len = max(spec_len, l_comparison)
-        elseif !hardlimit && isa(topmost, InferenceState)
-            # Without a hardlimit, permit use of reducers too.
-            comparison = frame_instance(topmost).specTypes
-            # n.b. currently don't allow vararg reducers
-            #l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
-            #spec_len = max(spec_len, l_comparison)
-        else
-            comparison = method.sig
-        end
-
-        # see if the type is actually too big (relative to the caller), and limit it if required
-        newsig = limit_type_size(sig, comparison, hardlimit ? comparison : mi.specTypes, InferenceParams(interp).tuple_complexity_limit_depth, spec_len)
+        newsig = limited_signature(interp, method, sig, topmost, sv, hardlimit)
 
         if newsig !== sig
             # continue inference, but note that we've limited parameter complexity
@@ -2940,6 +3047,94 @@ function edge_matches_sv(interp::AbstractInterpreter, frame::AbsIntState,
         end
     end
     return true
+end
+
+# The signature at which the call `sig` is inferred as a recursion of the frame `topmost`: `sig`, or a wider one where its
+# types grow.
+function limited_signature(interp::AbstractInterpreter, method::Method, @nospecialize(sig), topmost::AbsIntState, sv::AbsIntState, hardlimit::Bool)
+    msig = unwrap_unionall(method.sig)::DataType
+    spec_len = length(msig.parameters) + 1
+    mi = frame_instance(sv)
+
+    if isdefined(method, :recursion_relation)
+        # We don't require the recursion_relation to be transitive, so
+        # apply a hard limit
+        hardlimit = true
+    end
+
+    if method === mi.def
+        # Under direct self-recursion, permit much greater use of reducers.
+        # here we assume that complexity(specTypes) :>= complexity(sig)
+        comparison = mi.specTypes
+        l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
+        spec_len = max(spec_len, l_comparison)
+    elseif !hardlimit && isa(topmost, InferenceState)
+        # Without a hardlimit, permit use of reducers too.
+        comparison = frame_instance(topmost).specTypes
+        # n.b. currently don't allow vararg reducers
+        #l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
+        #spec_len = max(spec_len, l_comparison)
+    else
+        comparison = method.sig
+    end
+
+    # see if the type is actually too big (relative to the caller), and limit it if required
+    return limit_type_size(sig, comparison, hardlimit ? comparison : mi.specTypes, InferenceParams(interp).tuple_complexity_limit_depth, spec_len)
+end
+
+# In code by facts and in a closed build, a call is taken for a recursion of a frame of its method only where its types are
+# made of all the definitions that the frame's types are made of, at any depth, and perhaps of more. A function handed over
+# inside a function handed over (`map(x -> map(g, x), xs)`) is another definition, and so is the type of a part that a
+# value prints: such a call is no recursion, and where Julia would limit it, it is inferred as it is. A function that wraps
+# the frame's (`f(g) = f(x -> g(x))`), a tuple that grows: there the call holds what the frame holds, and Julia's limit
+# applies. So it does where a method calls itself: that is a recursion whatever it hands on.
+# A program has finitely many definitions, so of the calls of a chain without end one holds those of an earlier one, and
+# is limited there. How many frames a call passes over is bounded all the same: a function that calls itself with one of
+# many closures whose types grow, through another function, would be inferred in each order of the closures.
+const MAX_FRAMES_PASSED_OVER = 3
+
+# Whether the types of a call are concrete, but for `Type` and `DataType`: a type handed over that Julia does not specialize
+# on, as `string(T)` hands it to `print_to_string`.
+at_concrete_types(@nospecialize(sig)) = isdispatchtuple(sig) ||
+    sig isa DataType && all(@nospecialize(p) -> p === Type || iskindtype(p) || isdispatchelem(p), sig.parameters)
+
+# Whether the calls from `frame` down to `sv` are judged so: the build is closed, or one of the frames is by facts (a
+# recursion of plain frames alone is judged as Julia judges it, facts §2); and each is at concrete types. Below a call
+# that was limited, whose types are wider, Julia's rule holds: there every definition would be tried again.
+function recursion_by_definitions(interp::AbstractInterpreter, frame::AbsIntState, sv::AbsIntState)
+    by_facts = closed_build(interp)
+    for sv′ in AbsIntStackUnwind(sv)
+        at_concrete_types(frame_instance(sv′).specTypes) || return false
+        by_facts |= sv′ isa InferenceState && facts_mode(sv′.interp)
+        sv′ === frame && return by_facts
+    end
+    return false
+end
+
+# Whether the types of the call `sig` lack a definition that those of `parent`, a call of the same method, are made of.
+function lacks_definition(@nospecialize(sig), @nospecialize(parent))
+    theirs, ours = Any[], Any[]
+    type_definitions!(theirs, parent)
+    type_definitions!(ours, sig)
+    return any(@nospecialize(d) -> !contains_is(ours, d), theirs)
+end
+# The definitions (`TypeName`s) that `t` is made of: a function's and a closure's among them, with what a closure captures.
+function type_definitions!(defs::Vector{Any}, @nospecialize(t))
+    if t isa DataType
+        contains_is(defs, t.name) || push!(defs, t.name)
+        for p in t.parameters
+            type_definitions!(defs, p)
+        end
+    elseif t isa UnionAll
+        type_definitions!(defs, t.var.ub)
+        type_definitions!(defs, t.body)
+    elseif t isa Union
+        type_definitions!(defs, t.a)
+        type_definitions!(defs, t.b)
+    elseif isvarargtype(t)
+        isdefined(t, :T) && type_definitions!(defs, t.T)
+    end
+    return nothing
 end
 
 # This function is used for computing alternate limit heuristics
@@ -3106,7 +3301,8 @@ function concrete_eval_eligible(interp::AbstractInterpreter,
     end
     if !closed_program(interp) && names_open_set_const(arginfo.argtypes)
         # its answer may differ in another world, and compile-time evaluation records nothing for it (a closed build has
-        # no other world: its members are final, compiler §7.6)
+        # no other world: its members are final, compiler §7.6; what a check evaluates and a membership answered is noted,
+        # `evaluate_total`)
         add_remark!(interp, sv, "[constprop] Concrete eval disabled for a set given as a constant")
         return :none
     end
@@ -3154,7 +3350,7 @@ function invoke_disjoint(interp::AbstractInterpreter, @nospecialize(argtype), @n
             end
         end
     end
-    if !relied && negative_fold_blocked(argtype, sig, sv) && !closed_program(interp)
+    if !relied && negative_fold_blocked(argtype, sig, sv) && !program_answers!(sv, closed_program(interp), :final_meet)
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
     end
     return Future(CallMeta(Bottom, TypeError, EFFECTS_THROWS, NoCallInfo()))
@@ -3176,15 +3372,17 @@ end
 # for a membership: nothing records what it asked, so its answer is not used (compiler §4.8). What inference folded in
 # that code, and which methods it calls, has its edges there: dispatch asks at a first call only, so an evaluation that
 # asked is run once more. In a closed program the memberships are final (§7.6).
-function evaluate_total(interp::AbstractInterpreter, world::UInt, args::Vector{Any})
-    for _ = 1:2
+function evaluate_total(interp::AbstractInterpreter, world::UInt, args::Vector{Any}, sv::AbsIntState)
+    closed = closed_program(interp)
+    for n = 1:2
         asked = ccall(:jl_membership_asked, Csize_t, ())
         rt = try
             Const(Core._call_in_world_total(world, args...))
         catch
             Bottom
         end
-        (closed_program(interp) || asked == ccall(:jl_membership_asked, Csize_t, ())) && return rt
+        asked == ccall(:jl_membership_asked, Csize_t, ()) && return rt
+        n == 2 && program_answers!(sv, closed, :final_eval) && return rt
     end
     return nothing
 end
@@ -3213,7 +3411,7 @@ function collect_const_args(argtypes::Vector{Any}, start::Int)
 end
 
 function concrete_eval_call(interp::AbstractInterpreter,
-    @nospecialize(f), result::MethodCallResult, arginfo::ArgInfo, ::AbsIntState,
+    @nospecialize(f), result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState,
     invokecall::Union{InvokeCall,Nothing}=nothing)
     args = collect_const_args(arginfo, #=start=#2)
     if invokecall !== nothing
@@ -3223,7 +3421,7 @@ function concrete_eval_call(interp::AbstractInterpreter,
     end
     world = get_inference_world(interp)
     edge = result.edge::CodeInstance
-    rt = evaluate_total(interp, world, pushfirst!(args, f))
+    rt = evaluate_total(interp, world, pushfirst!(args, f), sv)
     rt === nothing && return nothing
     if rt === Bottom
         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
@@ -3522,8 +3720,10 @@ function const_prop_result(inf_result::InferenceResult)
 end
 
 # return cached result of constant analysis
-return_localcache_result(::AbstractInterpreter, inf_result::InferenceResult, ::AbsIntState) =
-    const_prop_result(inf_result)
+function return_localcache_result(interp::AbstractInterpreter, inf_result::InferenceResult, sv::AbsIntState)
+    take_notes!(sv, inf_result)
+    return const_prop_result(inf_result)
+end
 
 function compute_forwarded_argtypes(interp::AbstractInterpreter, arginfo::ArgInfo, sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
@@ -4601,7 +4801,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
             argtype = argtypes_to_type(pushfirst!(argtype_tail(argtypes, 4), ft))
             nargtype = typeintersect(lookupsig, argtype)
             nargtype === Bottom && return invoke_disjoint(interp, argtype, lookupsig, sv)
-            closed_program(interp) || meet_relied(argtype, lookupsig, sv) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+            meet_relied(argtype, lookupsig, sv) || program_answers!(sv, closed_program(interp), :final_meet) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
             nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
             # Fall through to generic invoke handling
         end
@@ -4618,7 +4818,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
         nargtype = typeintersect(types, argtype)
         nargtype === Bottom && return invoke_disjoint(interp, argtype, types, sv)
         # (the method is found by the signature asked, so no edge of the call's rests on what the arguments leave out of it)
-        closed_program(interp) || meet_relied(argtype, types, sv) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
+        meet_relied(argtype, types, sv) || program_answers!(sv, closed_program(interp), :final_meet) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
         nargtype isa DataType || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # other cases are not implemented below
         isdispatchelem(ft) || return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo())) # check that we might not have a subtype of `ft` at runtime, before doing supertype lookup below
         ft = ft::DataType
@@ -4637,6 +4837,7 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
     # the call to run time, where `invoke` asks the hook, which raises
     answer = interp isa NativeInterpreter ?
         ccall(:jl_member_note_use, Cint, (Any, Any, Any, Any), ti, method, member_use_user(sv), member_more_complex) : Cint(0)
+    answer == 0 || note_member_answer!(sv, answer)
     if answer == 1
         add_remark!(interp, sv, "Invoke at a member whose check failed: left to run time")
         return Future(CallMeta(Any, Any, unedged_effects(interp), NoCallInfo()))
@@ -5357,7 +5558,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         Future(CallMeta(S, Any, callable_effects(interp, S, ft, arginfo.argtypes), CallableCallInfo(S, nothing, true)))
     cands = closed_candidates(ft)
     cands === nothing && return nothing
-    closed_tables().candidate_counts[ft] = length(cands)
+    closed_read_members!(sv, ft, cands)
     U = Union{}
     n = 0
     for C in cands
@@ -5372,7 +5573,7 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         # (traits §14); with no signature, the call as it is
         closed_package(interp) && return S === nothing ? nothing :
             Future(CallMeta(S, Any, callable_effects(interp, S, ft, arginfo.argtypes), CallableCallInfo(S, nothing, true)))
-        closed_tables().no_member || (closed_tables().no_member_met = true; return nothing)
+        closed_tables().no_member || (closed_meets_no_member!(sv); return nothing)
         return Future(closed_no_member(S === nothing ? Any : S))
     end
     newargs = copy(arginfo.argtypes)
@@ -5636,6 +5837,15 @@ end
 CallMeta(rte::RTEffects, info::CallInfo) =
     CallMeta(rte.rt, rte.exct, rte.effects, info, rte.refinements)
 
+# A check's code rests also on what a call was at the types an earlier pass over the code had (compiler §7.6). Its answer there may have widened a
+# variable for good, after which the call names no method: Julia's own code is right all the same where that method changes, and a check
+# would go on refusing what was repaired
+closed_check_infers(interp::AbstractInterpreter) = interp isa NativeInterpreter && interp.mode.owner isa ClosedCheck
+function same_lookup(@nospecialize(a::CallInfo), @nospecialize(b::CallInfo))
+    a isa ConstCallInfo && (a = a.call)
+    b isa ConstCallInfo && (b = b.call)
+    return a isa MethodMatchInfo && b isa MethodMatchInfo && a.atype == b.atype
+end
 function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::StatementState, sv::InferenceState)
     unused = call_result_unused(sv, sv.currpc)
     if unused
@@ -5646,6 +5856,8 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::St
     Future{Any}(call, interp, sv) do call, _, sv
         # this only is needed for the side-effect, sequenced before any task tries to consume the return value,
         # which this will do even without returning this Future
+        old = sv.stmt_info[sv.currpc]
+        old isa NoCallInfo || !closed_check_infers(interp) || same_lookup(old, call.info) || add_edges!(sv.edges, old)
         sv.stmt_info[sv.currpc] = call.info
         # (the record of each inferred call: the statement's evaluation is complete)
         record_stmt_done!(sv)
