@@ -2748,7 +2748,6 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
                 Core.println(Core.stderr, "the record's shadow log (reader 4) failed: ", err)
             end
         end
-        closed_keep!(owner)
         # what the caller reads of the check while its tables hold (a report's causes): with the check's own interpreter,
         # which types a frame as the check did
         found = owner.reader === nothing ? nothing :
@@ -2780,8 +2779,8 @@ What a program's check leaves to the checks after it (compiler §7.6): the code 
 the same Base, under the owner of the code kept. Code is the check's own where its inference used what holds for this
 program alone (`owner.reads`), or where it names such code: an edge, or a target or a constant's frame of its record; and
 where its record has a call that is still undecided, which another program's code may decide. Everything else it rests on
-is in its edges, which end it as they end any code. Asked at the check's end, when its records are decided: a check that
-raises leaves nothing.
+is in its edges, which end it as they end any code. The check's caller asks it after the check, when its records are decided,
+where the check's inference hid no recursion from itself (traits §14.1): a check that raises leaves nothing.
 """
 function closed_keep!(owner::ClosedCheck)
     kept = owner.kept
