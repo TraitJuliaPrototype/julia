@@ -505,7 +505,7 @@ mutable struct ClosedTables
     counted::IdSet{Any}                      # the answers whose notes are counted
     walked::IdSet{Any}                       # the constants' objects walked
     walked_globals::IdSet{Any}               # the globals whose value in the image is walked
-    wide::Vector{Any}                        # the fields of objects of unknown types, with their places and what each has been matched with
+    wide::Vector{Any}                        # the fields of objects of unknown types, each with its place
     wide_places::IdDict{Any,Any}             # each of them, with its places
     unknown::IdDict{Any,Any}                 # a place that a value of a type nothing names reaches, with who makes it
     task_functions::IdSet{Any}               # the types of the functions that a task may run, compiled in this round (`closed_task_functions!`)

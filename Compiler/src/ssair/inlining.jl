@@ -60,7 +60,7 @@ struct UnionSplit
     bbs::Vector{Int}
     fallback_rt::Any # an operation's split (compiler §7.2): its declared result, else nothing
     table::Any       # and the table of its last branch (§7.3), or nothing for the dynamic call
-    counted::Any     # a closed build's split at a set (§7.6): the call's types with each set's counted members, or nothing
+    counted::Any     # a closed build's split at a set (§7.6): the call's types with each set's counted members, and as asked, or nothing
     trusted::UInt32  # the call's `IR_FLAGS_TRUSTED` (§7.4): the fallback's result is checked, and a case's at an
                      # instance of wider types; a `Callable`'s split: its check's kind
     UnionSplit(handled_all_cases::Bool, fully_covered::Bool, atype::DataType, cases::Vector{InliningCase},
@@ -1788,17 +1788,20 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
                   closed ? split_counted_types(sig.argtypes, state.interp) : nothing)
 end
 
-# A closed build's split at a set (compiler §7.6): the call's types, with each set's members as they are counted; `nothing`
-# where no argument is typed by a set that was split. And the call `Core._split_rest` that asks for them past the branches:
+# A closed build's split at a set (compiler §7.6): the call's types, with each set's members as they are counted, and as they
+# are asked; `nothing` where no argument is typed by a set that was split. And the call `Core._split_rest` that asks for them past the branches:
 # a value of another type is one the build missed
 function split_counted_types(argtypes::Vector{Any}, interp::AbstractInterpreter)
     closed_program(interp) || return nothing
     t = closed_tables()
     types = Any[]
+    asked = Any[]
     some = false
     for a in argtypes
         isvarargtype(a) && return nothing
         T = widenconst(a)
+        T === Union{} && return nothing
+        push!(asked, T)
         um = get(t.member_unions, T, nothing)
         um === nothing || (some = true)
         push!(types, um === nothing ? T : (um::Tuple{Any,Int})[1])
@@ -1806,15 +1809,15 @@ function split_counted_types(argtypes::Vector{Any}, interp::AbstractInterpreter)
     some || return nothing
     # (`Tuple{…, Union{}, …}` is no type: a set with no member yet)
     for T in types
-        T === Union{} && return Union{}
+        T === Union{} && return svec(Union{}, argtypes_to_type(asked))
     end
-    return argtypes_to_type(types)
+    return svec(argtypes_to_type(types), argtypes_to_type(asked))
 end
 function split_rest_call(@nospecialize(counted), argexprs::Vector{Any}, interp::AbstractInterpreter)
     (counted === nothing || !isdefined(Core, :_split_rest)) && return nothing
-    match, _ = _findsup(Tuple{typeof(Core._split_rest), Any, Vararg{Any}}, nothing, get_inference_world(interp))
+    match, _ = _findsup(Tuple{typeof(Core._split_rest), Any, Any, Vararg{Any}}, nothing, get_inference_world(interp))
     match === nothing && return nothing
-    return Expr(:invoke, specialize_method(match::MethodMatch), GlobalRef(Core, :_split_rest), counted, argexprs...)
+    return Expr(:invoke, specialize_method(match::MethodMatch), GlobalRef(Core, :_split_rest), (counted::SimpleVector)[1], counted[2], argexprs...)
 end
 
 """

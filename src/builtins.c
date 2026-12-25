@@ -618,33 +618,38 @@ JL_CALLABLE(jl_f_throw_methoderror)
 }
 
 // Past the branches of a closed build's split at a set (`Core._split_rest`): `args`, the function first, are of the types
-// `counted` that the build counted; else the build missed a member, and the error says so.
-JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *args)
+// `counted` that the build counted; else the build missed a member of a set in `asked`, the call's types before the split, and
+// the error says so.
+JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *asked, jl_value_t *args)
 {
     if (jl_isa(args, counted))
         return;
     size_t i, n = jl_nfields(args);
-    jl_value_t *x = NULL, *f = jl_get_nth_field(args, 0);
-    JL_GC_PUSH2(&x, &f);
+    jl_value_t *x = NULL, *f = jl_get_nth_field(args, 0), *s = NULL;
+    JL_GC_PUSH3(&x, &f, &s);
     for (i = 0; i < n; i++) {
         x = jl_get_nth_field(args, i);
-        if (counted == jl_bottom_type || i >= jl_nparams(counted) || !jl_isa(x, jl_tparam(counted, i)))
+        s = jl_tparam(asked, i);
+        // (`Union{}`: a set of the call has no member at all)
+        if (counted == jl_bottom_type ? !jl_is_concrete_type(s) : !jl_isa(x, jl_tparam(counted, i)))
             break;
     }
-    ios_t t, g;
-    ios_mem(&t, 256);
-    ios_mem(&g, 64);
-    jl_static_show((JL_STREAM*)&t, (jl_value_t*)jl_typeof(x));
-    jl_static_show((JL_STREAM*)&g, f);
-    ios_putc(0, &t);
-    ios_putc(0, &g);
-    x = jl_pchar_to_string(t.buf, strlen(t.buf));
-    f = jl_pchar_to_string(g.buf, strlen(g.buf));
-    ios_close(&t);
-    ios_close(&g);
-    jl_errorf("the build of this program missed a member: a value of type %s reached a call of %s that was built for other "
-              "types alone. This is a fault of the build, not of the program (unless code that the program evaluates at run time, "
-              "which a build does not see, made the value)", jl_string_data(x), jl_string_data(f));
+    ios_t b[3];
+    jl_value_t *shown[3] = {(jl_value_t*)jl_typeof(x), s, f};
+    for (i = 0; i < 3; i++) {
+        ios_mem(&b[i], 256);
+        jl_static_show((JL_STREAM*)&b[i], shown[i]);
+        ios_putc(0, &b[i]);
+    }
+    x = jl_pchar_to_string(b[0].buf, strlen(b[0].buf));
+    s = jl_pchar_to_string(b[1].buf, strlen(b[1].buf));
+    f = jl_pchar_to_string(b[2].buf, strlen(b[2].buf));
+    for (i = 0; i < 3; i++)
+        ios_close(&b[i]);
+    jl_errorf("the build of this program missed a member of %s: a value of type %s reached a call of %s that was built for the "
+              "other members alone. This is a fault of the build, not of the program, unless code that the program evaluates at "
+              "run time (`eval`, `include`) made the value: a build does not see such code",
+              jl_string_data(s), jl_string_data(x), jl_string_data(f));
 }
 
 JL_CALLABLE(jl_f_ifelse)
