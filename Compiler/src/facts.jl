@@ -204,6 +204,43 @@ function facts_find_method_matches(interp::AbstractInterpreter, argtypes::Vector
     return find_simple_method_matches(interp, atype, max_methods)
 end
 
+"""
+Plain inference's answer to `return_type` for a call at `argtypes` that code compiled by facts makes (compiler §1.4,
+step 2), with the call's info, where the answer rests on facts; `nothing` where it does not, and the call is made at run time.
+
+It rests on facts where the call's signature, or each of its union splits, is a fact signature, and the code plain
+inference finds at each method there is deep G2. The answer is asked as the run-time call asks it, of `return_type`'s own
+interpreter, whose code runs nowhere. The caller records what a call at the signature records, with an edge to each plain
+answer: a definition that changes plain inference's answer ends the caller. In a closed build the call stays at run time.
+"""
+function facts_return_type(interp::NativeInterpreter, argtypes::Vector{Any}, sv::AbsIntState)
+    closed_build(interp) && return nothing
+    singleton_type(argtypes[1]) isa Builtin && return nothing
+    atype = argtypes_to_type(argtypes)
+    matches = facts_find_method_matches(interp, argtypes, atype, InferenceParams(interp).max_union_splitting, -1)
+    matches isa FailedMethodMatch && return nothing
+    matches_relied(matches, atype, sv) || return nothing
+    start = _time_ns()      # the nested inference's time is not this frame's
+    plain = NativeInterpreter(get_inference_world(interp); plainrt = true)
+    rt = Union{}
+    for (; match, edges, edge_idx) in matches.applicable
+        contains_is((unwrap_unionall(match.spec_types)::DataType).parameters, Union{}) && continue
+        ci = typeinf_ext(plain, specialize_method(match), SOURCE_MODE_NOT_REQUIRED)
+        (ci isa CodeInstance && ci_deep_g2(ci)) || (rt = nothing; break)
+        edges[edge_idx] = ci
+        rt = tmerge(rt, ci.rettype)
+    end
+    sv isa InferenceState && (sv.time_paused += _time_ns() - start)
+    rt === nothing && return nothing
+    update_valid_age!(sv, matches.valid_worlds)
+    for (; edges, edge_idx) in matches.applicable
+        ci = edges[edge_idx]
+        ci isa CodeInstance && update_valid_age!(sv, ci)
+    end
+    return MethodResultPure(ReturnTypeCallInfo(matches.info)), rt
+end
+facts_return_type(::AbstractInterpreter, ::Vector{Any}, ::AbsIntState) = nothing
+
 # The policy per method (compiler §2.3): plain, facts, or the policy of the code that reaches it (a
 # boundary; under the test bed, a neutral method).
 const POLICY_PLAIN = Cint(0)
@@ -263,6 +300,9 @@ that crosses between the policies is a cycle like any other: Julia finds it, con
 callee_interp(interp::AbstractInterpreter, ::MethodInstance) = interp
 callee_interp(interp::NativeInterpreter, mi::MethodInstance) = crosses_policy(interp, mi) ? policy_interp(interp) : interp
 
+"Whether a CodeInstance carries the G2 bit (`JL_CI_FLAGS_G2`)."
+ci_deep_g2(ci::CodeInstance) = (getfield(ci, :flags, :monotonic)::UInt8 & 0x10) !== 0x00
+
 """
 Whether a record is deep G2 (compiler §3.2): every dispatch edge is at a fact signature, and every
 callee among its edges is a CodeInstance that carries the G2 bit. A callee finishes before its
@@ -279,8 +319,7 @@ function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any
     for e in edges
         if e isa CodeInstance
             is_own(own, e) && continue
-            # its G2 bit (`JL_CI_FLAGS_G2`)
-            (getfield(e, :flags, :monotonic)::UInt8 & 0x10) == 0x00 && return false
+            ci_deep_g2(e) || return false
         elseif e isa MethodInstance
             # a folded positive membership names its membership's method by its instance, which has no
             # code (compiler §5.6): a membership edge, which the class allows (§3.2)
