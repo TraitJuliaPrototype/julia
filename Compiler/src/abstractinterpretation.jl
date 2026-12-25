@@ -2850,6 +2850,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     # Returns the topmost occurrence of that repeated edge.
     edgecycle = edgelimited = false
     topmost = nothing
+    passed = 0
 
     for sv′ in AbsIntStackUnwind(sv)
         infmi = frame_instance(sv′)
@@ -2863,6 +2864,12 @@ function abstract_call_method(interp::AbstractInterpreter,
             end
             topmost === nothing || continue
             if edge_matches_sv(interp, sv′, method, sig, sparams, hardlimit, sv)
+                # (by facts and in a closed build, a call at types of other definitions is no recursion of the frame)
+                if passed < MAX_FRAMES_PASSED_OVER && method !== frame_instance(sv).def && isdispatchtuple(sig) &&
+                   lacks_definition(sig, infmi.specTypes) && recursion_by_definitions(interp, sv′, sv) && limited_signature(interp, method, sig, sv′, sv, hardlimit) !== sig
+                    passed += 1
+                    continue
+                end
                 topmost = sv′
                 edgecycle = true
             end
@@ -2871,34 +2878,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     washardlimit = hardlimit
 
     if topmost !== nothing
-        msig = unwrap_unionall(method.sig)::DataType
-        spec_len = length(msig.parameters) + 1
-        mi = frame_instance(sv)
-
-        if isdefined(method, :recursion_relation)
-            # We don't require the recursion_relation to be transitive, so
-            # apply a hard limit
-            hardlimit = true
-        end
-
-        if method === mi.def
-            # Under direct self-recursion, permit much greater use of reducers.
-            # here we assume that complexity(specTypes) :>= complexity(sig)
-            comparison = mi.specTypes
-            l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
-            spec_len = max(spec_len, l_comparison)
-        elseif !hardlimit && isa(topmost, InferenceState)
-            # Without a hardlimit, permit use of reducers too.
-            comparison = frame_instance(topmost).specTypes
-            # n.b. currently don't allow vararg reducers
-            #l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
-            #spec_len = max(spec_len, l_comparison)
-        else
-            comparison = method.sig
-        end
-
-        # see if the type is actually too big (relative to the caller), and limit it if required
-        newsig = limit_type_size(sig, comparison, hardlimit ? comparison : mi.specTypes, InferenceParams(interp).tuple_complexity_limit_depth, spec_len)
+        newsig = limited_signature(interp, method, sig, topmost, sv, hardlimit)
 
         if newsig !== sig
             # continue inference, but note that we've limited parameter complexity
@@ -3042,6 +3022,94 @@ function edge_matches_sv(interp::AbstractInterpreter, frame::AbsIntState,
         end
     end
     return true
+end
+
+# The signature at which the call `sig` is inferred as a recursion of the frame `topmost`: `sig`, or a wider one where its
+# types grow.
+function limited_signature(interp::AbstractInterpreter, method::Method, @nospecialize(sig), topmost::AbsIntState, sv::AbsIntState, hardlimit::Bool)
+    msig = unwrap_unionall(method.sig)::DataType
+    spec_len = length(msig.parameters) + 1
+    mi = frame_instance(sv)
+
+    if isdefined(method, :recursion_relation)
+        # We don't require the recursion_relation to be transitive, so
+        # apply a hard limit
+        hardlimit = true
+    end
+
+    if method === mi.def
+        # Under direct self-recursion, permit much greater use of reducers.
+        # here we assume that complexity(specTypes) :>= complexity(sig)
+        comparison = mi.specTypes
+        l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
+        spec_len = max(spec_len, l_comparison)
+    elseif !hardlimit && isa(topmost, InferenceState)
+        # Without a hardlimit, permit use of reducers too.
+        comparison = frame_instance(topmost).specTypes
+        # n.b. currently don't allow vararg reducers
+        #l_comparison = length((unwrap_unionall(comparison)::DataType).parameters)
+        #spec_len = max(spec_len, l_comparison)
+    else
+        comparison = method.sig
+    end
+
+    # see if the type is actually too big (relative to the caller), and limit it if required
+    return limit_type_size(sig, comparison, hardlimit ? comparison : mi.specTypes, InferenceParams(interp).tuple_complexity_limit_depth, spec_len)
+end
+
+# In code by facts and in a closed build, a call is taken for a recursion of a frame of its method only where its types are
+# made of all the definitions that the frame's types are made of, at any depth, and perhaps of more. A function handed over
+# inside a function handed over (`map(x -> map(g, x), xs)`) is another definition, and so is the type of a part that a
+# value prints: such a call is no recursion, and where Julia would limit it, it is inferred as it is. A function that wraps
+# the frame's (`f(g) = f(x -> g(x))`), a tuple that grows: there the call holds what the frame holds, and Julia's limit
+# applies. So it does where a method calls itself: that is a recursion whatever it hands on.
+# A program has finitely many definitions, so of the calls of a chain without end one holds those of an earlier one, and
+# is limited there. How many frames a call passes over is bounded all the same: a function that calls itself with one of
+# many closures whose types grow, through another function, would be inferred in each order of the closures.
+const MAX_FRAMES_PASSED_OVER = 3
+
+# Whether the types of a call are concrete, but for `Type` and `DataType`: a type handed over that Julia does not specialize
+# on, as `string(T)` hands it to `print_to_string`.
+at_concrete_types(@nospecialize(sig)) = isdispatchtuple(sig) ||
+    sig isa DataType && all(@nospecialize(p) -> p === Type || iskindtype(p) || isdispatchelem(p), sig.parameters)
+
+# Whether the calls from `frame` down to `sv` are judged so: the build is closed, or one of the frames is by facts (a
+# recursion of plain frames alone is judged as Julia judges it, facts §2); and each is at concrete types. Below a call
+# that was limited, whose types are wider, Julia's rule holds: there every definition would be tried again.
+function recursion_by_definitions(interp::AbstractInterpreter, frame::AbsIntState, sv::AbsIntState)
+    by_facts = closed_build(interp)
+    for sv′ in AbsIntStackUnwind(sv)
+        at_concrete_types(frame_instance(sv′).specTypes) || return false
+        by_facts |= sv′ isa InferenceState && facts_mode(sv′.interp)
+        sv′ === frame && return by_facts
+    end
+    return false
+end
+
+# Whether the types of the call `sig` lack a definition that those of `parent`, a call of the same method, are made of.
+function lacks_definition(@nospecialize(sig), @nospecialize(parent))
+    theirs, ours = Any[], Any[]
+    type_definitions!(theirs, parent)
+    type_definitions!(ours, sig)
+    return any(@nospecialize(d) -> !contains_is(ours, d), theirs)
+end
+# The definitions (`TypeName`s) that `t` is made of: a function's and a closure's among them, with what a closure captures.
+function type_definitions!(defs::Vector{Any}, @nospecialize(t))
+    if t isa DataType
+        contains_is(defs, t.name) || push!(defs, t.name)
+        for p in t.parameters
+            type_definitions!(defs, p)
+        end
+    elseif t isa UnionAll
+        type_definitions!(defs, t.var.ub)
+        type_definitions!(defs, t.body)
+    elseif t isa Union
+        type_definitions!(defs, t.a)
+        type_definitions!(defs, t.b)
+    elseif isvarargtype(t)
+        isdefined(t, :T) && type_definitions!(defs, t.T)
+    end
+    return nothing
 end
 
 # This function is used for computing alternate limit heuristics

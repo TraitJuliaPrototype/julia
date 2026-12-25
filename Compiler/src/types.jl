@@ -543,6 +543,10 @@ mutable struct ClosedCheck
     made::Vector{Any}
     # for a report of the rule: each of `reads` with why, or `nothing`
     noted::Union{Nothing,Vector{Any}}
+    # the frames of the check's inference that got no code of their own, inferred at a call's constants or below a recursion
+    # whose types were limited: `svec(instance, edges)`. With them the check's code says all that a question's inference went
+    # through, and so whether code kept from another question hid a recursion from it
+    uncached::Vector{Any}
     function ClosedCheck(unopt::Bool)
         c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
@@ -552,6 +556,7 @@ mutable struct ClosedCheck
         c.consistent = IdSet{Any}()
         c.made = Any[]
         c.noted = nothing
+        c.uncached = Any[]
         return c
     end
 end

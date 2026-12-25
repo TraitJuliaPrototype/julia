@@ -539,7 +539,8 @@ function after_load()
     end
 end
 
-function load_list(dir::String, key::String, pkgs::Vector{PkgId})
+# (`loaded` takes each module of the image, where it was loaded)
+function load_list(dir::String, key::String, pkgs::Vector{PkgId}, @nospecialize(loaded = nothing))
     base = buildsname(key, pkgs)
     base === nothing && return false
     path = joinpath(dir, base * ".ji")
@@ -586,6 +587,7 @@ function load_list(dir::String, key::String, pkgs::Vector{PkgId})
         Base.ReinferUtils.insert_backedges_typeinf((sv::Core.SimpleVector)[3]::Vector{Any})
     end
     Base.sigatomic_end()
+    loaded === nothing || foreach(loaded, (sv::Core.SimpleVector)[1]::Vector{Any})
     try touch(path) catch end                                    # the least recently loaded go first (prune)
     return uptodate
 end
