@@ -230,13 +230,15 @@ forgotten_globalref!(r::ForgottenReader, g::GlobalRef) = forgotten_global!(r, Co
 # --- the answers a call took
 
 struct TakenAnswer
-    answer::Any             # a code instance, an inference result, or an instance
+    answer::Any             # a code instance, an inference result, or an instance; or the constant that takes the call's place (`Const`)
     mi::MethodInstance
     rt::Any
     own::Any                # the key of a constant's frame's own sites, else `nothing`
 end
 function taken_answer!(out::Vector{Any}, @nospecialize(x))
-    if x isa InferenceResult
+    if x isa InferenceResult && is_result_constabi_eligible(x)
+        taken_constant!(out, (x.result::Const).val, x.linfo)
+    elseif x isa InferenceResult
         rt = x.result === nothing ? Any : widenconst(ignorelimited(x.result))
         push!(out, TakenAnswer(x, x.linfo, rt, x.overridden_by_const === nothing ? nothing : forgotten_of!(x)))
     elseif x isa CodeInstance
@@ -246,13 +248,15 @@ function taken_answer!(out::Vector{Any}, @nospecialize(x))
     end
     return nothing
 end
+taken_constant!(out::Vector{Any}, @nospecialize(v), mi::MethodInstance) = (push!(out, TakenAnswer(Const(v), mi, typeof(v), nothing)); nothing)
 function taken_answer!(out::Vector{Any}, @nospecialize(res), @nospecialize(edge), match::Union{Nothing,MethodMatch})
     if res isa ConstPropResult
         taken_answer!(out, res.result)
     elseif res isa VolatileInferenceResult
         taken_answer!(out, res.inf_result)
     elseif res isa ConcreteResult && may_inline_concrete_result(res)
-        # (evaluated: nothing of it runs, and its value is a constant of this code)
+        # (evaluated: nothing of it runs)
+        taken_constant!(out, res.result, get_ci_mi(res.edge))
     elseif res isa Union{SemiConcreteResult,ConcreteResult}
         # (the general answer's notes hold for its code at these constants)
         taken_answer!(out, res.edge)
@@ -336,6 +340,7 @@ end
 
 # the places of a taken answer's result: its instance's, and a constant's frame's own
 function forgotten_results!(out::Vector{Any}, r::ForgottenReader, a::TakenAnswer)
+    a.answer isa Const && return push!(out, a.rt)
     push!(out, forgotten_site!(r, a.mi, 0, a.rt))
     a.own === nothing || push!(out, forgotten_site!(r, a.own, 0, a.rt))
     return out
@@ -351,8 +356,8 @@ function forgotten_origins!(out::Vector{Any}, r::ForgottenReader, @nospecialize(
         T = forgotten_type(r, x)
         m = r.result.linfo.def
         key = forgotten_key(r.result)
-        push!(out, !(m isa Method && x.n >= 1) ? T : m.isva && x.n >= Int((m::Method).nargs) ? forgotten_objects!(r, closed_tail(r.result.linfo), :made, key) :
-                   forgotten_site!(r, key, x.n, T))
+        push!(out, !(m isa Method && x.n >= 1) ? T : m.is_for_opaque_closure && x.n == 1 ? forgotten_captured!(r, m, T) :
+                   m.isva && x.n >= Int((m::Method).nargs) ? forgotten_objects!(r, closed_tail(r.result.linfo), :made, key) : forgotten_site!(r, key, x.n, T))
         return out
     elseif x isa GlobalRef
         g = forgotten_globalref!(r, x)
@@ -499,6 +504,7 @@ function closed_tail(mi::MethodInstance)
 end
 # the arguments `args` (the function first) go to the parameters of `a`'s method
 function forgotten_args!(r::ForgottenReader, args::Vector{Any}, a::TakenAnswer)
+    a.answer isa Const && return nothing
     ps = forgotten_parameters(a.mi)
     for n in 1:length(args), own in (false, true)
         P = forgotten_parameter!(r, a, ps, n, own)
@@ -522,6 +528,7 @@ function forgotten_applied!(r::ForgottenReader, @nospecialize(x))
 end
 # `f(xs...)`: each container's elements go to the parameters, by position while the lengths before them are known
 function forgotten_apply!(r::ForgottenReader, args::Vector{Any}, a::TakenAnswer)
+    a.answer isa Const && return nothing
     ps = forgotten_parameters(a.mi)
     n = 2
     exact = true
@@ -711,6 +718,23 @@ function forgotten_made!(r::ForgottenReader, @nospecialize(T), args::Vector{Any}
     return nothing
 end
 
+# What an opaque closure captures is a tuple, which no statement names: it is made here, in the closure's field, and the closure's
+# body reads it as its first argument, whatever call runs it. What the closure is called with goes to the body's parameters at the calls
+function forgotten_captures!(r::ForgottenReader, args::Vector{Any}, @nospecialize(T))
+    source = argextype(args[5], r.ir)
+    env = argtypes_to_type(Any[forgotten_type(r, args[k]) for k in 6:length(args)])
+    env === Union{} && return nothing
+    forgotten_made!(r, env, args, 6)
+    M = forgotten_objects!(r, env, :made)
+    # (a source that is no constant is one codegen cannot name: the build refuses the closure)
+    source isa Const && source.val isa Method && forgotten_source!(r, M, forgotten_captured!(r, source.val, Tuple))
+    for O in uniontypes(T)
+        forgotten_source!(r, M, isconcretetype(O) ? forgotten_site!(r, O, 1, Any) : forgotten_wide!(r, WideField(O, 1, :made, forgotten_key(r.result)), Any))
+    end
+    return nothing
+end
+forgotten_captured!(r::ForgottenReader, m::Method, @nospecialize(T)) = closed_keeps_type(T) ? T : forgotten_site!(r, m, 0, Tuple)
+
 # --- a `ccall`
 
 function foreigncall_name(@nospecialize(name))
@@ -811,15 +835,24 @@ end
 
 # --- a statement
 
-# a constant the code holds, as an operand of any statement: what it holds in fields and elements whose types do not keep their
-# values' types is forgotten there, wherever the code uses it; and a global variable read, whatever becomes of its value
+# The kinds of expression that put no operand's value anywhere, beside those that `read_forgotten!` reads one by one. A kind in neither
+# stops the build with its name: a place that the reading does not know is not left out in silence
+const CLOSED_KEEPS_HEADS = (:meta, :static_parameter, :the_exception, :leave, :pop_exception, :inbounds, :inline, :noinline, :boundscheck, :copyast, :isdefined,
+                            :throw_undef_if_not, :code_coverage_effect, :loopinfo, :gc_preserve_begin, :gc_preserve_end, :aliasscope, :popaliasscope)
+# An operand of any statement, and a constant that takes a call's place. A constant's object holds values in fields and elements whose types do not
+# keep the values' types: they are forgotten there, wherever the code uses it. And a global variable is read, whatever becomes of its value
 function forgotten_operand!(r::ForgottenReader, @nospecialize(x))
     x isa GlobalRef && forgotten_globalref!(r, x)
-    (x isa SSAValue || x isa Argument || x isa SlotNumber || x isa Expr) && return nothing
-    t = argextype(x, r.ir)
-    t isa Const || return nothing
-    v = t.val
-    closed_walks(v) && forgotten_note!(r, FG_CONSTANT, v, typeof(v))
+    x isa Expr || forgotten_constant!(r, argextype(x, r.ir))
+    return nothing
+end
+forgotten_constant!(r::ForgottenReader, @nospecialize(t)) =
+    (t isa Const && closed_walks(t.val) && forgotten_note!(r, FG_CONSTANT, t.val, typeof(t.val)); nothing)
+function forgotten_answers!(r::ForgottenReader, @nospecialize(info::CallInfo))
+    for a in taken_answers!(Any[], info)
+        x = (a::TakenAnswer).answer
+        x isa Const ? forgotten_constant!(r, x) : push!(r.out.answers, !(x isa InferenceResult) ? x : isdefined(x, :ci) ? x.ci : forgotten_of!(x))
+    end
     return nothing
 end
 function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
@@ -830,15 +863,7 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
     T = forgotten_type(r, SSAValue(idx))
     row = f isa Builtin ? get(CLOSED_STORES, f, nothing) : nothing
     none = forgotten_no_member(r, args)
-    for a in (none ? Any[] : taken_answers!(Any[], info))
-        a = a::TakenAnswer
-        x = a.answer
-        if x isa InferenceResult
-            is_result_constabi_eligible(x) && x.result !== nothing || push!(r.out.answers, isdefined(x, :ci) ? x.ci : forgotten_of!(x))
-        elseif !(x isa CodeInstance && use_const_api(x))
-            push!(r.out.answers, x)
-        end
-    end
+    none || forgotten_answers!(r, info)
     forgotten_errors!(r, idx, f, args, T, may_have_no_method(info, T))
     if row !== nothing
         forgotten_store!(r, idx, f, args, row, info)
@@ -869,7 +894,7 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
         for a in as
             forgotten_apply!(r, args, a::TakenAnswer)
         end
-    elseif !isempty(as) && !(info isa OpaqueClosureCreateInfo)
+    elseif !isempty(as)
         rest = f === invoke ? (length(args) >= 3 ? Any[args[2], args[4:end]...] : Any[]) :
                f === Core.invokelatest || f === Core.finalizer ? args[2:end] : f === Core.invoke_in_world ? args[3:end] : args
         for a in as
@@ -922,18 +947,12 @@ function read_forgotten!(ir::IRCode, result::InferenceResult)
     for i in 1:length(ir.stmts)
         stmt = ir[SSAValue(i)][:stmt]
         T = forgotten_type(r, SSAValue(i))
-        if stmt isa Expr
-            stmt.head === :meta || for x in stmt.args
-                forgotten_operand!(r, x)
-            end
-        elseif stmt isa GlobalRef
-            forgotten_operand!(r, stmt)
+        stmt isa GlobalRef && forgotten_operand!(r, stmt)      # (no operand to `userefs`)
+        for u in userefs(stmt)
+            forgotten_operand!(r, u[])
         end
         if stmt isa ReturnNode
-            if isdefined(stmt, :val)
-                forgotten_value!(r, stmt.val, forgotten_site!(r, forgotten_key(result), 0, rt))
-                forgotten_operand!(r, stmt.val)
-            end
+            isdefined(stmt, :val) && forgotten_value!(r, stmt.val, forgotten_site!(r, forgotten_key(result), 0, rt))
         elseif stmt isa PhiNode || stmt isa PhiCNode
             # (a φ-node, a narrowing or an assertion to a type that is no set is no place: the value's own places flow on)
             closed_site_typed(T) && continue
@@ -969,6 +988,16 @@ function read_forgotten!(ir::IRCode, result::InferenceResult)
             end
         elseif isexpr(stmt, :call)
             forgotten_call!(r, i, stmt)
+        elseif isexpr(stmt, :new_opaque_closure)
+            forgotten_answers!(r, ir[SSAValue(i)][:info])
+            forgotten_captures!(r, stmt.args, T)
+        elseif isexpr(stmt, :cfunction)
+            # (the function is kept in the `CFunction`'s field)
+            C = stmt.args[1]
+            C isa DataType && isstructtype(C) && forgotten_value!(r, stmt.args[2], forgotten_field!(r, C, Const(:f), Any, true))
+        elseif stmt isa Expr && !(stmt.head in CLOSED_KEEPS_HEADS)
+            Core.println(Core.stderr, "not known: the expression `", symbol_text(stmt.head), "`, in ", result.linfo)
+            error("the reading of what a closed build forgets does not know a kind of expression")
         end
     end
     # what a function without arguments returns may be a task's result: the runtime calls it and stores that; and a task that
@@ -1331,39 +1360,55 @@ function closed_same_field(w::WideField, v::WideField)
     return a !== :element! && b !== :element! && typeof(a) !== typeof(b)
 end
 
-# the code of `mi` that the check or build in progress holds
+# whether the code of `ci` was read for what it forgets, or is a constant's, which has none
+closed_was_read(ci::CodeInstance) = use_const_api(ci) || (f = forgotten_of(ci); f !== nothing && f.read)
+# the code of `mi` that the check or build in progress holds and that was read
 function closed_code_forgotten!(work::Vector{Any}, mi::MethodInstance)
     isdefined(mi, :cache) || return nothing
     s = closed_active()
     owner = s isa ClosedCheck ? s : nothing
     ci = mi.cache
     while true
-        reads_owner(ci.owner, owner) && ci.max_world == typemax(UInt) && push!(work, ci)
+        reads_owner(ci.owner, owner) && ci.max_world == typemax(UInt) && closed_was_read(ci) && push!(work, ci)
         isdefined(ci, :next) || return nothing
         ci = ci.next
     end
 end
-# what the answers `roots` forget, with the answers their calls took, and so on down
+# What the answers `roots` forget, with the answers their calls took, and so on down: the `Forgotten` of each, or the code instance of a
+# constant. Code is read when it is optimized (`read_forgotten!`), so code that was not read and may run is a fault of the compiler, and stops the
+# build (`closed_not_read`): a root's, and the code of an answer, which the optimizer may put into the caller. Two answers hold no such code:
+# - what inference kept for one call and did not optimize (a frame at constants, or one cut short in a recursion): its instance's code runs;
+# - an instance that inference did not ask, since the call's result was `Any` before it. The call is left to dispatch, which a build refuses.
+# Where the optimizer names an instance, its code is a root
 function closed_reached_forgotten(roots::Vector{Any})
+    out = Any[]
     seen = IdSet{Any}()
-    asked = IdSet{Any}()
     work = copy(roots)
     while !isempty(work)
         x = pop!(work)
+        coded = nothing
+        if x isa CodeInstance && !use_const_api(x)
+            f = closed_was_read(x) ? forgotten_of(x) : get_ci_mi(x)
+            f isa MethodInstance && isdefined(x, :inferred) && x.inferred !== nothing && (coded = x)
+            x = f
+        end
+        x isa Forgotten && !x.read && (x = x.mi)
+        x in seen && coded === nothing && continue
+        push!(seen, x)
         if x isa MethodInstance
-            x in asked || (push!(asked, x); closed_code_forgotten!(work, x))
-            continue
+            n = length(work)
+            closed_code_forgotten!(work, x)
+            length(work) == n && coded !== nothing && closed_not_read(coded)
+        else
+            push!(out, x)
+            x isa Forgotten && append!(work, x.answers)
         end
-        f = x isa CodeInstance ? forgotten_of(x) : x::Forgotten
-        if f === nothing || !f.read
-            f === nothing || f in asked || (push!(asked, f); push!(work, f.mi))
-            continue
-        end
-        f in seen && continue
-        push!(seen, f)
-        append!(work, f.answers)
     end
-    return seen
+    return out
+end
+function closed_not_read(ci::CodeInstance)
+    Core.println(Core.stderr, "not read: ", get_ci_mi(ci))
+    error("a closed build took an answer that was not read for what it forgets")
 end
 
 # After a round of a closed build (compiler §7.6): the types its code forgets, and where, by the notes of each answer the
@@ -1375,13 +1420,15 @@ function closed_note_used!(codeinfos::Vector{Any})
     starts = Any[]
     for items in (codeinfos, t.made_again), item in items
         item isa CodeInstance || continue
-        use_const_api(item) || push!(roots, item)
+        closed_was_read(item) || closed_not_read(item)
+        push!(roots, item)
         # (code run at the program's start: each module's `__init__` in the output, and what its code calls)
         m = get_ci_mi(item).def
         m isa Method && m.name === :__init__ && push!(starts, item)
     end
     for f in closed_reached_forgotten(starts)
-        notes = (f::Forgotten).notes
+        f isa Forgotten || continue
+        notes = f.notes
         for k in 1:3:length(notes)
             notes[k] === FG_ASSIGNED && push!(t.globals_at_startup, notes[k+1])
         end
@@ -1390,17 +1437,18 @@ function closed_note_used!(codeinfos::Vector{Any})
     # the sites first: a flow is counted only between places whose types meet
     all = false
     for f in reached
-        f = f::Forgotten
         f in t.counted && continue
+        f isa CodeInstance && closed_count_constant!(f)
+        f isa Forgotten || continue
         for k in 1:3:length(f.notes)
             f.notes[k] === FG_SITE && closed_count_site!(f.notes[k+1]::ClosedSite, f.notes[k+2]) && (all = true)
         end
     end
     all && empty!(t.wide_done)
     for f in reached
-        f = f::Forgotten
         f in t.counted && !all && continue
         push!(t.counted, f)
+        f isa Forgotten || continue
         t.noting = f.mi
         for k in 1:3:length(f.notes)
             kind = f.notes[k]::Int
@@ -1438,6 +1486,14 @@ function closed_note_used!(codeinfos::Vector{Any})
     grew = t.used_pairs > n
     grew && closed_memo_reset!()
     return grew
+end
+# the code instance `ci` of a constant, which its result is, and a task's where the function has no arguments (`read_forgotten!`)
+function closed_count_constant!(ci::CodeInstance)
+    mi = get_ci_mi(ci)
+    v = ci.rettype_const
+    closed_note_constant!(v, closed_site(mi, 0, ci.rettype))
+    length(forgotten_parameters(mi)) == 1 && closed_note_constant!(v, closed_site(Task, fieldindex(Task, :result, false), Any))
+    return nothing
 end
 # The instance `mi` is a `@cfunction`'s: C code calls it, with values that Julia code gave it at the types the C code takes, or
 # as `Any`. So each argument is of those that reach its type's place or that of `Any`

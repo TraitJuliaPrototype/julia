@@ -1804,7 +1804,8 @@ function split_counted_types(argtypes::Vector{Any}, interp::AbstractInterpreter)
         T = widenconst(a)
         T === Union{} && return nothing
         push!(asked, T)
-        um = get(t.member_unions, T, nothing)
+        W = closed_wrapper_set(T)
+        um = W === nothing ? get(t.member_unions, T, nothing) : get(t.wrapper_unions, W, nothing)
         um === nothing || (some = true)
         push!(types, um === nothing ? T : (um::Tuple{Any,Int})[1])
     end
