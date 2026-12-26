@@ -1335,7 +1335,7 @@ function closed_count_wide!()
 end
 # Objects made at a type that is not concrete (`MadeType`): where one reaches a place that asks for its type, a set's, a raised value's or a
 # task's function's, its types are named, from the types of the values its parameters are of; a value that joins them later adds its
-# own. Where they cannot be listed the object is of a type that nothing names (`closed_note_unknown!`)
+# own. Where they cannot be listed the object is of a type that nothing names, once the members have settled (`closed_note_unlisted!`)
 const CLOSED_TASK_CODE = ClosedSite(Task, fieldindex(Task, :code, false))
 function closed_name_made!(a::ClosedArrivals)
     t = closed_tables()
@@ -1353,14 +1353,34 @@ function closed_name_made!(a::ClosedArrivals)
     end
     return nothing
 end
-# whether the types of the objects `y` made are named (they may gain more)
+closed_is_unlisted(@nospecialize(O)) = haskey(closed_tables().unlisted, O) || haskey(closed_tables().unknown, O)
+# After a round that adds no member: a made object that such a place takes and whose types cannot be listed is of a type that nothing names, if the
+# round's code makes it. (Before, the code of a call whose members were not all counted may make it, which the program does not have.) Whether
+# there is one more
+function closed_note_unlisted!(codeinfos::Vector{Any})
+    t = closed_tables()
+    isempty(t.unlisted) && return false
+    live = IdSet{Any}()
+    for f in closed_reached_forgotten(closed_roots(codeinfos))
+        f isa Forgotten && push!(live, f.mi)
+    end
+    n = t.used_pairs
+    for (O, w) in t.unlisted
+        (w::WideField).at in live && closed_note_unknown!(w, O)
+    end
+    grew = t.used_pairs > n
+    grew && closed_memo_reset!()
+    return grew
+end
+# names the types of the objects `y` made (they may gain more)
 function closed_name_object!(a::ClosedArrivals, y::Pair{Any,Any}, done::BitSet)
     w = y.first::WideField
     O = closed_objects_place(w)
-    haskey(closed_tables().unknown, O) && return nothing
+    closed_is_unlisted(O) && return nothing
     Ts = closed_made_types!(a, y.second, done)
     if Ts === nothing || length(Ts) > MAX_CLOSED_MEMBERS
-        return closed_note_unknown!(w, O)
+        closed_tables().unlisted[O] = w
+        return nothing
     end
     for T in Ts
         T isa DataType && T <: w.object && note_used_type!(T, O)
@@ -1405,7 +1425,7 @@ function closed_made_types!(a::ClosedArrivals, @nospecialize(x), done::BitSet)
             y = t.wide[b >> 1]::Pair{Any,Any}
             y.second isa MadeType && hasintersect(Tuple{(y.first::WideField).object}, x.T) || continue
             b in done || (push!(done, b); closed_name_object!(a, y, done))
-            haskey(t.unknown, closed_objects_place(y.first)) && return nothing
+            closed_is_unlisted(closed_objects_place(y.first)) && return nothing
         end
     end
     return out
@@ -1560,17 +1580,17 @@ function closed_not_read(ci::CodeInstance)
     error("a closed build took an answer that was not read for what it forgets")
 end
 
+closed_roots(codeinfos::Vector{Any}) = filter(@nospecialize(x) -> x isa CodeInstance, vcat(codeinfos, closed_tables().made_again))
 # After a round of a closed build (compiler §7.6): the types its code forgets, and where, by the notes of each answer the
 # program's code takes. Returns whether the round found a new one.
 function closed_note_used!(codeinfos::Vector{Any})
     t = closed_tables()
     n = t.used_pairs
-    roots = Any[]
+    empty!(t.unlisted)
+    roots = closed_roots(codeinfos)
     starts = Any[]
-    for items in (codeinfos, t.made_again), item in items
-        item isa CodeInstance || continue
+    for item in roots
         closed_was_read(item) || closed_not_read(item)
-        push!(roots, item)
         # (code run at the program's start: each module's `__init__` in the output, and what its code calls)
         m = get_ci_mi(item).def
         m isa Method && m.name === :__init__ && push!(starts, item)

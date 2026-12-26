@@ -527,6 +527,7 @@ mutable struct ClosedTables
     wide::Vector{Any}                        # the fields of objects of unknown types, each with its place
     wide_places::IdDict{Any,Any}             # each of them, with its places
     wide_done::Vector{Any}                   # by number in `wide`: what it has been joined with (`closed_count_wide!`)
+    unlisted::IdDict{Any,Any}                # a made object whose types cannot be listed, by its place, until that counts (`closed_note_unlisted!`)
     unknown::IdDict{Any,Any}                 # a place that a value of a type nothing names reaches, with who makes it
     task_functions::IdSet{Any}               # the types of the functions that a task may run, compiled in this round (`closed_task_functions!`)
     # the code instances inferred again for their source and left out for an equal one in the cache (`compile!`): the code in
@@ -539,7 +540,7 @@ ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,Id
                               IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(),
                               IdDict{MethodInstance,IdDict{Any,Vector{Any}}}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[],
                               IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), Any[], IdDict{Any,Any}(), Any[], IdDict{Any,Any}(),
-                              IdSet{Any}(), Any[])
+                              IdDict{Any,Any}(), IdSet{Any}(), Any[])
 const SESSION_TABLES = ClosedTables()
 
 """
