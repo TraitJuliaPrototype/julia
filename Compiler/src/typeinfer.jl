@@ -2008,9 +2008,8 @@ end
 
 cache_code!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance) = (code_cache(interp)[mi] = ci; nothing)
 
-# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`, of the kind `interp` makes.
-function holds_plain_code(interp::AbstractInterpreter, mi::MethodInstance, world::UInt)
-    output = cache_policy(interp) >= POLICY_FOR_OUTPUT - 1
+# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`, for output or not.
+function holds_plain_code(mi::MethodInstance, world::UInt, output::Bool)
     isdefined(mi, :cache) || return false
     ci = mi.cache
     while true
@@ -2052,7 +2051,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 ci isa CodeInstance && push!(workqueue, ci)
                 # and plainly too where plain code (the compiler's, under `all`) reached it in this process:
                 # an image keeps machine code for each policy of code it holds
-                if facts && at_interp(holds_plain_code)(interp, item, world)::Bool
+                if facts && ci isa CodeInstance && holds_plain_code(item, world, ci_for_output(ci))
                     ci = at_interp(typeinf_ext)(interp_for_policy(interp, false), item, SOURCE_MODE_GET_SOURCE)
                     ci isa CodeInstance && push!(workqueue, ci)
                 end
