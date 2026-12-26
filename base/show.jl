@@ -886,10 +886,10 @@ function make_typealiases(@nospecialize(x::Type))
                         applied = rewrap_unionall(applied, p)
                     end
                     has_free_typevars(applied) && continue
-                    applied <: x || continue # parameter matching didn't make a subtype
+                    subtype_declared(applied, x) || continue # parameter matching didn't make a subtype
                     print_without_params(x) && (env = Core.svec())
                     for typ in each # check that the alias also fully subsumes at least component of the input
-                        if typ <: applied
+                        if subtype_declared(typ, applied)
                             push!(aliases, Core.svec(GlobalRef(mod, name), env, applied, (ul, -length(env))))
                             break
                         end
@@ -909,11 +909,11 @@ function make_typealiases(@nospecialize(x::Type))
         for alias in aliases
             alias4 = alias[4]::Tuple{Int,Int}
             if alias4[1] < 2
-                if !(alias[3] <: applied)
+                if !subtype_declared(alias[3], applied)
                     applied1 = Union{applied1, alias[3]}
                     push!(keep, alias)
                 end
-            elseif alias4 == prev || !(alias[3] <: applied)
+            elseif alias4 == prev || !subtype_declared(alias[3], applied)
                 applied = applied1 = Union{applied1, alias[3]}
                 push!(keep, alias)
                 prev = alias4
@@ -933,7 +933,7 @@ function show_unionaliases(io::IO, x::Union)
         if isa(typ, TypeVar)
             tvar = true # sort bare TypeVars to the end
             continue
-        elseif rewrap_unionall(typ, properx) <: applied
+        elseif subtype_declared(rewrap_unionall(typ, properx), applied)
             continue
         end
         print(io, first ? "Union{" : ", ")
@@ -971,7 +971,7 @@ end
 function show(io::IO, ::MIME"text/plain", @nospecialize(x::Type))
     if !print_without_params(x)
         properx = makeproper(io, x)
-        if make_typealias(properx) !== nothing || (unwrap_unionall(x) isa Union && x <: make_typealiases(properx)[2])
+        if make_typealias(properx) !== nothing || (unwrap_unionall(x) isa Union && subtype_declared(x, make_typealiases(properx)[2]))
             show(IOContext(io, :compact => true), x)
             if !(get(io, :compact, false)::Bool)
                 printstyled(io, " (alias for "; color = :light_black)
