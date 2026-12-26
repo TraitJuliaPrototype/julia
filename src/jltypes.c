@@ -1132,7 +1132,7 @@ static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n)
         // direct tags of values (concrete) so we don't rely on pointer equality.
         jl_value_t *kj = key[0];
         jl_value_t *tj = jl_tparam0(tt);
-        return (kj == tj || (jl_typeof(tj) == jl_typeof(kj) && jl_types_equal_declared(tj, kj)));
+        return (kj == tj || (jl_typeof(tj) == jl_typeof(kj) && jl_types_equal(tj, kj)));
     }
     for (j = 0; j < n; j++) {
         jl_value_t *kj = key[j];
@@ -1147,7 +1147,7 @@ static int typekey_eq(jl_datatype_t *tt, jl_value_t **key, size_t n)
             }
             if (jl_type_equality_is_identity(tj, kj))
                 return 0;
-            if (!jl_types_equal_declared(tj, kj))
+            if (!jl_types_equal(tj, kj))
                 return 0;
         }
     }
@@ -1171,14 +1171,14 @@ static int typekeyvalue_eq(jl_datatype_t *tt, jl_value_t *key1, jl_value_t **key
         // direct tags of values so we don't rely on pointer equality.
         jl_value_t *kj = key1;
         jl_value_t *tj = jl_tparam0(tt);
-        return (kj == tj || (jl_typeof(tj) == jl_typeof(kj) && jl_types_equal_declared(tj, kj)));
+        return (kj == tj || (jl_typeof(tj) == jl_typeof(kj) && jl_types_equal(tj, kj)));
     }
     for (j = 0; j < n; j++) {
         jl_value_t *kj = j == 0 ? key1 : key[j - 1];
         jl_value_t *tj = jl_svecref(tt->parameters, j);
         if (leaf && jl_is_type_type(tj)) {
             jl_value_t *tp0 = jl_tparam0(tj);
-            if (!(kj == tp0 || (jl_typeof(tp0) == jl_typeof(kj) && jl_types_equal_declared(tp0, kj))))
+            if (!(kj == tp0 || (jl_typeof(tp0) == jl_typeof(kj) && jl_types_equal(tp0, kj))))
                 return 0;
         }
         else if (jl_typeof(kj) != tj) {
@@ -2682,7 +2682,7 @@ static jl_value_t *jl_tupletype_fill(size_t n, jl_value_t *t, int check, int not
         t = normalize_unionalls(t);
         p = t;
         jl_value_t *tw = extract_wrapper(t);
-        if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal_declared(t, tw))
+        if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal(t, tw))
             t = tw;
         p = t;
         check = 0; // remember that checks are already done now
@@ -2766,7 +2766,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
             // normalize types equal to wrappers (prepare for Typeofwrapper)
             jl_value_t *tw = extract_wrapper(pi);
             if (tw && tw != pi && (tn != jl_type_typename || jl_typeof(pi) == jl_typeof(tw)) &&
-                    !jl_has_free_typevars(pi) && jl_types_equal_declared(pi, tw)) {
+                    !jl_has_free_typevars(pi) && jl_types_equal(pi, tw)) {
                 iparams[i] = tw;
                 if (p) jl_gc_wb(p, tw);
             }
@@ -3481,7 +3481,7 @@ jl_vararg_t *jl_wrap_vararg(jl_value_t *t, jl_value_t *n, int check, int nothrow
             if (valid) {
                 t = normalize_unionalls(t);
                 jl_value_t *tw = extract_wrapper(t);
-                if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal_declared(t, tw))
+                if (tw && t != tw && !jl_has_free_typevars(t) && jl_types_equal(t, tw))
                     t = tw;
             }
         }

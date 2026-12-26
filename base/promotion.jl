@@ -40,9 +40,9 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         return a
     elseif !isa(a, Type) || !isa(b, Type)
         return Any
-    elseif subtype_declared(a, b)
+    elseif invoke(subtype_declared, Tuple{Any, Any}, a, b)
         return b
-    elseif subtype_declared(b, a)
+    elseif invoke(subtype_declared, Tuple{Any, Any}, b, a)
         return a
     elseif isa(a, UnionAll)
         return invoke(UnionAll, Tuple{Any, Any}, getfield(a, :var), invoke(typejoin, Tuple{Any, Any}, getfield(a, :body), b))
@@ -113,7 +113,7 @@ function typejoin(@nospecialize(a), @nospecialize(b))
             s = getfield(s, :super)::DataType
         end
         # (the chain is asked too: an intersection `All{X, Y}` is under `X` with no `X` on its chain)
-        if getfield(s, :name) === bname && subtype_declared(a, getfield(bname, :wrapper))
+        if getfield(s, :name) === bname && invoke(subtype_declared, Tuple{Any, Any}, a, getfield(bname, :wrapper))
             a = s
             if bname === getfield(getfield(Type, :body), :name)
                 ap = getfield(a, :parameters)[1]
@@ -134,7 +134,7 @@ function typejoin(@nospecialize(a), @nospecialize(b))
             vars = []
             for i = 1:n
                 ai, bi = aps[i], bps[i]
-                if ai === bi || (isa(ai,Type) && isa(bi,Type) && subtype_declared(ai, bi) && subtype_declared(bi, ai))
+                if ai === bi || (isa(ai,Type) && isa(bi,Type) && invoke(subtype_declared, Tuple{Any, Any}, ai, bi) && invoke(subtype_declared, Tuple{Any, Any}, bi, ai))
                     aprimary = aprimary{ai}
                 else
                     aprimary = aprimary::UnionAll

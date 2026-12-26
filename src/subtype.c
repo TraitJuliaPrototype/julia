@@ -2174,19 +2174,6 @@ JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
     return r;
 }
 
-// The equality of two types as values: inside an invariant parameter, in the type cache and where a type is made. By the
-// declared types alone (compiler §4.5, §4.9): a membership absorbs nothing, and the could-join mode, where every two sets
-// are each under the other, is no question about identity. `Tuple{Union{X, Y}}` is not `Tuple{X}`, whoever is in the sets.
-JL_DLLEXPORT int jl_types_equal_declared(jl_value_t *a, jl_value_t *b)
-{
-    // (memberships only add equalities: the usual question first, so that types without a set pay nothing for a "no")
-    if (!jl_types_equal(a, b))
-        return 0;
-    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
-        return 1;
-    return jl_subtype_declared(a, b) && jl_subtype_declared(b, a);
-}
-
 // forward-looking conservative predicate for the inference lattice and the
 // compiler's negative folds (compiler §4.7, §4.8): could a future declaration make
 // S (or something structurally inside it) a subtype of X? Conservatively true is
@@ -3047,7 +3034,7 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     if (vb->lb == x)
         return var_lt(v, x, e, 0);
     if (fixed && (jl_has_open_set_in(x) || jl_has_open_set_in(vb->ub)) && !jl_has_free_typevars(x) && !jl_has_free_typevars(vb->ub))
-        return jl_types_equal_declared(vb->ub, x);
+        return jl_types_equal(vb->ub, x);
     if (!subtype_ccheck(x, vb->ub, e, vb))
         return 0;
     jl_value_t *lb = simple_join(vb->lb, x);
@@ -3703,6 +3690,10 @@ JL_DLLEXPORT int jl_subtype(jl_value_t *x, jl_value_t *y)
     return jl_subtype_env(x, y, NULL, 0);
 }
 
+// The equality of two types as values: inside an invariant parameter, in the type cache, where a type is made and wherever
+// two types are asked to be the same one. By the declared types alone (compiler §4.5, §4.9): a membership absorbs nothing, and
+// the could-join mode, where every two sets are each under the other, is no question about identity. `Tuple{Union{X, Y}}` is
+// not `Tuple{X}`, whoever is in the sets.
 JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
 {
     if (a == b)
@@ -3782,7 +3773,12 @@ JL_DLLEXPORT int jl_types_equal(jl_value_t *a, jl_value_t *b)
         subtype_ba = subtype;
     }
     // all tests successful
-    return subtype_ab && subtype_ba;
+    if (!subtype_ab || !subtype_ba)
+        return 0;
+    // (memberships only add equalities: types without a set, and a "no", pay nothing for the rule)
+    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
+        return 1;
+    return jl_subtype_declared(a, b) && jl_subtype_declared(b, a);
 }
 
 JL_DLLEXPORT int jl_is_not_broken_subtype(jl_value_t *a, jl_value_t *b)
@@ -3878,7 +3874,7 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
             if (jl_is_concrete_type(t))
                 return 0;
             if (jl_is_type_type(t))
-                return jl_types_equal_declared(x, jl_tparam0(t));   // (`Type`'s parameter is invariant; compiler §4.5)
+                return jl_types_equal(x, jl_tparam0(t));   // (`Type`'s parameter is invariant; compiler §4.5)
             jl_value_t *t2 = jl_unwrap_unionall(t);
             if (jl_is_datatype(t2)) {
                 if (((jl_datatype_t*)t2)->name == jl_type_typename) {
@@ -7346,7 +7342,7 @@ JL_DLLEXPORT int jl_method_morespecific(jl_method_t *ma, jl_method_t *mb)
     jl_value_t *a = (jl_value_t*)ma->sig;
     jl_value_t *b = (jl_value_t*)mb->sig;
     if (jl_has_open_set_in(a) || jl_has_open_set_in(b)) {
-        if (jl_types_equal_declared(a, b))
+        if (jl_types_equal(a, b))
             return jl_atomic_load_relaxed(&ma->primary_world) > jl_atomic_load_relaxed(&mb->primary_world);
         return jl_type_morespecific(a, b);
     }
