@@ -21,6 +21,9 @@ typejoin() = Bottom
 typejoin(@nospecialize(t)) = (@_nospecializeinfer_meta; t)
 typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u)) = (@_foldable_meta; @_nospecializeinfer_meta; typejoin(typejoin(t, s), u))
 typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u), ts...) = (@_foldable_meta; @_nospecializeinfer_meta; afoldl(typejoin, typejoin(t, s, u), ts...))
+# Whether `a <: b` holds by declared supertypes and parameters alone. `<:` also holds by a membership, which puts no set on a
+# chain of supertypes. The joins ask this question: the join of two types is the same whichever memberships are loaded.
+subtype_declared(@nospecialize(a), @nospecialize(b)) = (@_total_meta; @_nospecializeinfer_meta; ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0)
 # The type joins read a type's fields with `getfield` and call each other through `invoke` at the
 # callee's own signature, as the type-introspection helpers do (`unwrap_unionall`): a property read
 # or a call at a type value (a kind) can be intercepted by a package's method for its own type. The
@@ -37,9 +40,9 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         return a
     elseif !isa(a, Type) || !isa(b, Type)
         return Any
-    elseif a <: b
+    elseif subtype_declared(a, b)
         return b
-    elseif b <: a
+    elseif subtype_declared(b, a)
         return a
     elseif isa(a, UnionAll)
         return invoke(UnionAll, Tuple{Any, Any}, getfield(a, :var), invoke(typejoin, Tuple{Any, Any}, getfield(a, :body), b))
@@ -105,10 +108,13 @@ function typejoin(@nospecialize(a), @nospecialize(b))
     end
     while !(b === Any)
         bname = getfield(b, :name)
-        if a <: getfield(bname, :wrapper)
-            while !(getfield(a, :name) === bname)
-                a = getfield(a, :super)::DataType
-            end
+        s = a
+        while !(getfield(s, :name) === bname) && !(s === Any)
+            s = getfield(s, :super)::DataType
+        end
+        # (the chain is asked too: an intersection `All{X, Y}` is under `X` with no `X` on its chain)
+        if getfield(s, :name) === bname && subtype_declared(a, getfield(bname, :wrapper))
+            a = s
             if bname === getfield(getfield(Type, :body), :name)
                 ap = getfield(a, :parameters)[1]
                 bp = getfield(b, :parameters)[1]
@@ -128,7 +134,7 @@ function typejoin(@nospecialize(a), @nospecialize(b))
             vars = []
             for i = 1:n
                 ai, bi = aps[i], bps[i]
-                if ai === bi || (isa(ai,Type) && isa(bi,Type) && ai <: bi && bi <: ai)
+                if ai === bi || (isa(ai,Type) && isa(bi,Type) && subtype_declared(ai, bi) && subtype_declared(bi, ai))
                     aprimary = aprimary{ai}
                 else
                     aprimary = aprimary::UnionAll

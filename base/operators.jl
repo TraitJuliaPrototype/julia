@@ -292,7 +292,8 @@ isunordered(_) = false
 isunordered(x::AbstractFloat) = isnan(x)
 isunordered(::Missing) = true
 
-==(T::Type, S::Type) = (@_total_meta; ccall(:jl_types_equal, Cint, (Any, Any), T, S) != 0)
+# (by the declared types, as `hash` and the parameters of a type: a membership makes no two types equal)
+==(T::Type, S::Type) = (@_total_meta; ccall(:jl_types_equal_declared, Cint, (Any, Any), T, S) != 0)
 ==(T::TypeVar, S::Type) = false
 ==(T::Type, S::TypeVar) = false
 

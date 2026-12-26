@@ -1312,10 +1312,12 @@ JL_DLLEXPORT size_t jl_membership_asked(void) JL_NOTSAFEPOINT { return membershi
 static size_t jl_membership_world(void) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = query_task();
-    if (ct && ct->ptls->in_pure_callback)
+    size_t world = ct ? ct->membership_world & ~MEMBERSHIP_BITS : 0;
+    // (a question by the declared types, asked in world 1, asks for no membership: its answer is the same in every world)
+    if (ct && ct->ptls->in_pure_callback && world != 1)
         membership_asked++;
-    if (ct && (ct->membership_world & ~MEMBERSHIP_BITS))
-        return ct->membership_world & ~MEMBERSHIP_BITS;
+    if (world)
+        return world;
     return ct ? ct->world_age : 0;
 }
 
@@ -2175,7 +2177,7 @@ JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 // The equality of two types as values: inside an invariant parameter, in the type cache and where a type is made. By the
 // declared types alone (compiler §4.5, §4.9): a membership absorbs nothing, and the could-join mode, where every two sets
 // are each under the other, is no question about identity. `Tuple{Union{X, Y}}` is not `Tuple{X}`, whoever is in the sets.
-int jl_types_equal_declared(jl_value_t *a, jl_value_t *b)
+JL_DLLEXPORT int jl_types_equal_declared(jl_value_t *a, jl_value_t *b)
 {
     // (memberships only add equalities: the usual question first, so that types without a set pay nothing for a "no")
     if (!jl_types_equal(a, b))

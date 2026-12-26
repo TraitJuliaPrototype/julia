@@ -120,7 +120,6 @@ intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bot
     end
     return stays === Bottom ? r : Union{kept, stays}
 end
-subtype_declared(@nospecialize(a), @nospecialize(b)) = ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0
 # Whether what the meet of `a` and `b` leaves out of `a` is out in every world, or its absence recorded in the frame.
 function meet_relied(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})::Bool
     ccall(:jl_has_open_set, Cint, (Any,), a) != 0 || ccall(:jl_has_open_set, Cint, (Any,), b) != 0 || return true
