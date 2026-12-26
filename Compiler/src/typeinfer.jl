@@ -1706,11 +1706,13 @@ queue_item_mi(@nospecialize item) = item isa CodeInstance ? get_ci_mi(item) : it
 # into `queue`, and returns whether there is one
 function closed_task_functions!(queue::CompilationQueue)
     t = closed_tables()
-    P = ClosedSite(Task, fieldindex(Task, :code, false))
     more = false
     R = IdSet{Any}()
-    push!(R, P)
-    for S in closed_places_into!(R, Any[P]), T in t.used_types
+    push!(R, CLOSED_TASK_CODE)
+    closed_places_into!(R, Any[CLOSED_TASK_CODE])
+    unknown = closed_unknown_in(R, Any)
+    unknown === nothing || closed_note_saturated!(CLOSED_TASK_CODE, 0, unknown)
+    for S in R, T in t.used_types
         S in t.used_at[T] && !(T in t.task_functions) || continue
         push!(t.task_functions, T)
         mi = at_interp(compileable_specialization_for_call)(queue.interp, Tuple{T})::Union{Nothing,MethodInstance}
@@ -2312,7 +2314,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
             # a set still growing after the last round is saturated, and its code inferred once more with the calls at
             # it dynamic (compiler §7.6)
             rounds >= 16 && closed_candidates_grew() && (closed_saturate_grown!(); again = true)
-            again || (again = closed_no_member_round(rounds))
+            again || (again = closed_no_member_round(rounds) || closed_note_unlisted!(codeinfos))
         finally
             ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
         end
@@ -2473,9 +2475,13 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             isempty(again) || rounds < 16 || closed_saturate_grown!()
             # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
             if isempty(again)
-                (owner.mode.methods_final !== :own && closed_no_member_round(rounds)) || break
-                union!(again, closed_tables().no_member_read)
-                empty!(closed_tables().no_member_read)
+                if owner.mode.methods_final !== :own && closed_no_member_round(rounds)
+                    union!(again, closed_tables().no_member_read)
+                    empty!(closed_tables().no_member_read)
+                else
+                    closed_note_unlisted!(codeinfos) || break
+                    again = closed_outgrown()
+                end
             end
             rounds += 1
             empty!(closed_tables().operation_instances)

@@ -894,7 +894,7 @@ function closed_raised_others()
         from = get(closed_tables().flows, P, nothing)
         from === nothing || append!(work, from)
     end
-    closed_unknown_in(seen) === nothing || push!(out, Any)
+    closed_unknown_in(seen, Any) === nothing || push!(out, Any)
     for T in closed_tables().used_types
         T <: Exception && continue
         closed_reaches(T, seen) && !any(x -> x === T, out) && push!(out, T)
@@ -955,8 +955,7 @@ closed_field_site(T::DataType, i::Int) = closed_site(T, i, fieldtype(T, i))
 
 # A global variable is a place (compiler §7.6): its binding, the one its module declares (a name imported is its owner's
 # binding), named by the owner's `GlobalRef` (a binding itself would print its backedges), typed by its declared type. Its values are those the output's code stores there, and the value the image
-# holds where no code run at the program's start assigns it: a global an `__init__` assigns is made again when the
-# program starts, and the build's own value never reaches the program.
+# holds, also where code run at the program's start assigns the global: it may read it before, or not assign it (`closed_note_used!`).
 # the globals the build's script assigned, with the value it left, set by the build's driver from the values before and
 # after the script ran: where one is a global the program's start assigns again, the build warns
 # the global a name `s` in `m` stands for, where it is a variable (no constant): its owner's `GlobalRef`, with its
@@ -1087,6 +1086,7 @@ function closed_used_reset!(t::ClosedTables = closed_tables())
     empty!(t.wide)
     empty!(t.wide_places)
     empty!(t.wide_done)
+    empty!(t.unlisted)
     empty!(t.unknown)
     empty!(t.task_functions)
     empty!(t.made_again)
@@ -1189,6 +1189,7 @@ function closed_saturated_reason(@nospecialize(X))
     why === :bound && return Any["it has ", v.first, " members, more than the 1024 a build lists"]
     why = why::Pair{Any,Any}
     who = why.second
+    who isa WideField && return Any["an object made as `", who.object, "`, whose types the build cannot list, can reach it, by ", closed_place_name(why.first)...]
     return Any["a value made by the C function `", who isa Symbol ? symbol_text(who) : who, "`, whose type the program does not name, can reach it, by ",
                closed_place_name(why.first)...]
 end
@@ -1197,9 +1198,9 @@ function closed_place_name(@nospecialize(P))
     P isa ClosedSite || return Any["a value typed `", P, "`"]
     key = P.key
     key isa MethodInstance && return P.k == 0 ? Any["the result of `", key, "`"] : Any["the argument ", P.k - 1, " of `", key, "`"]
-    key isa Forgotten && return closed_place_name(ClosedSite(key.mi, P.k))
     key === Module && return Any["a global whose name the code does not know"]
     key isa GlobalRef && return Any["the global `", key, "`"]
+    key isa WideField && key.how === :made && key.name === nothing && return Any["what `", key.at, "` makes"]
     key isa WideField && return Any["a field of a value typed `", key.object, "`"]
     key isa DataType && P.k > 0 && return Any["the field `", fieldname(key, P.k), "` of `", key, "`"]
     key isa DataType && key <: GenericMemoryRef && return Any["the elements of a memory of `", key.parameters[2], "`"]
@@ -1212,7 +1213,7 @@ end
 closed_place_text(@nospecialize(P)) = P isa ClosedSite ? closed_place_name(P) : Any[P]
 function closed_report_saturated()
     for (X, _) in closed_tables().saturated
-        Core.println(Core.stderr, "closed build: saturated: ", X, ": ", closed_saturated_reason(X)..., ": the calls at it stay dynamic")
+        Core.println(Core.stderr, "closed build: saturated: ", closed_place_text(X)..., ": ", closed_saturated_reason(X)..., ": the calls at it stay dynamic")
     end
     return nothing
 end
@@ -1233,7 +1234,7 @@ function closed_candidates(@nospecialize(p))
         # a closed abstract type with a contract (`IO`): its members by use, the types under it that reach a place
         # typed by it, as an entry at an abstract type has them
         R = closed_reaching_places(p)
-        unknown = closed_unknown_in(R)
+        unknown = closed_unknown_in(R, p)
         unknown === nothing || (closed_note_saturated!(p, 0, unknown); return nothing)
         out = Any[]
         for T in closed_tables().used_types
@@ -1241,9 +1242,8 @@ function closed_candidates(@nospecialize(p))
         end
     elseif X !== nothing
         R = closed_reaching_places(p)
-        # (a set whose every member is listed by an entry of its own has no other)
-        unknown = closed_unknown_in(R)
-        unknown === nothing || closed_listed(X, 0) || (closed_note_saturated!(p, 0, unknown); return nothing)
+        unknown = closed_unknown_in(R, p)
+        unknown === nothing || (closed_note_saturated!(p, 0, unknown); return nothing)
         out = closed_candidates_in(X, R, Any[], 0)
         if out !== nothing
             box = (Core.Dynamic::UnionAll).body.name
@@ -1287,7 +1287,7 @@ function closed_record_candidates(@nospecialize(p))
             push!(work, S)
         end
     end
-    unknown = closed_unknown_in(R)
+    unknown = closed_unknown_in(R, p)
     unknown === nothing || (closed_note_saturated!(p, 0, unknown); return nothing)
     out = Any[]
     for T in closed_tables().used_types
@@ -1354,15 +1354,22 @@ function closed_candidates_in(@nospecialize(X), R::IdSet{Any}, out::Vector{Any},
     end
     return out
 end
-# whether each entry of the set `X`, and of the sets it takes its members from, is of one type
-function closed_listed(@nospecialize(X), depth::Int)
-    depth > 4 && return false
+# Whether an object of the type `O`, which may not be concrete, may be one that the place type `p` counts by use: for a set, where an entry of
+# it, or of a set it takes its members from, is a family or an abstract type that meets `O` (an entry of one type is listed without use)
+function closed_may_join(@nospecialize(O), @nospecialize(p), depth::Int = 0)
+    X = depth == 0 ? closed_set_of(p) : p
+    X === nothing && return hasintersect(O, p)
+    depth > 4 && return true
     for m in ccall(:jl_set_member_patterns, Any, (Any,), X)::Vector{Any}
         (isconcretetype(m) || closed_type_value(m)) && !closed_entry_free(m, X) && continue
         u = unwrap_unionall(m)
-        (u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0 && closed_listed(u.name.wrapper, depth + 1)) || return false
+        if u isa DataType && ccall(:jl_is_open_set, Cint, (Any,), u) != 0
+            closed_may_join(O, u.name.wrapper, depth + 1) && return true
+        elseif hasintersect(m, O)
+            return true
+        end
     end
-    return true
+    return false
 end
 closed_type_value(@nospecialize(m)) = isType(m) && !has_free_typevars(m)
 # the number of members each closed split was inferred with, by the set type it splits at: where a later

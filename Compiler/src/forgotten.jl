@@ -12,9 +12,9 @@
 
 """
 What one answer of inference forgets: `notes`, triples of a kind (`FG_*`), a subject and a place, and `answers`, what the
-frame's calls took: a code instance, a constant's frame's own `Forgotten`, or an instance whose code is looked up. Stacked on
+frame's calls took: a code instance, the `Forgotten` of a frame at constants, or an instance whose code is looked up. Stacked on
 the frame's inference result's `analysis_results`, as the call's record is, which its code instance takes; so it goes with
-code kept for other programs and into images. It is the key of a constant's frame's own sites too.
+code kept for other programs and into images. A frame at constants has the places of its instance.
 """
 mutable struct Forgotten
     mi::MethodInstance
@@ -36,8 +36,9 @@ const FG_UNKNOWN = 8        # a value of a type that nothing in the program name
 """
 A field of an object whose type the code does not know (`object`, not concrete). `how`: it is read (`:read`) or stored to
 (`:store`), where the object may be any that reaches the place of the objects so read (`closed_objects`); or the object is made
-there (`:made`). `name`: the field's name or number, `nothing` for one not known, or `:element!` for a memory's elements. `at`: the
-answer whose code it is (`forgotten_key`), so that two functions' objects of one type are two; `nothing` for elements.
+there (`:made`; `:type`: with how its type is computed, `MadeType`). `name`: the field's name or number, `nothing` for one not
+known, or `:element!` for a memory's elements. `at`: the instance whose code it is, so that two functions' objects of one type
+are two; `nothing` for elements.
 """
 struct WideField
     object::Any
@@ -46,8 +47,23 @@ struct WideField
     at::Any
 end
 # the place of the objects themselves: of those read or stored to there, and of the one made
-closed_objects_place(w::WideField) = closed_place_of(ClosedSite(WideField(w.object, nothing, w.how === :made ? :made : :object, w.at), 0), w.object)
+closed_objects_place(w::WideField) = closed_place_of(ClosedSite(WideField(w.object, nothing, w.how === :made || w.how === :type ? :made : :object, w.at), 0), w.object)
 closed_place_of(s::ClosedSite, @nospecialize(T)) = closed_site_typed(T) ? s : closed_place(T)
+
+"""
+How the code computes the type of an object that it makes at a type that is not concrete: `family{params...}`, where a parameter is a
+constant (`Const`), another such type, or taken from each value at the place `at` that the code can have there (`T`, a tuple of its one type): the value's
+type (`var` is `nothing`), or what the variable `var` of `T` is for it (a method's static parameter). `family` is `nothing` for a type computed otherwise.
+"""
+struct MadeType
+    family::Any
+    params::Vector{Any}
+end
+struct MadeParameter
+    at::ClosedSite
+    T::Any
+    var::Union{TypeVar,Nothing}
+end
 
 function forgotten_of(x::Union{CodeInstance,InferenceResult})
     r = traverse_analysis_results(x) do @nospecialize res
@@ -139,9 +155,6 @@ struct ForgottenReader
     out::Forgotten
 end
 forgotten_type(r::ForgottenReader, @nospecialize(x)) = widenconst(ignorelimited(argextype(x, r.ir)))
-# the key of the frame's own sites: its instance, or, of a constant's frame, itself
-forgotten_key(result::InferenceResult) = result.overridden_by_const === nothing ? result.linfo : forgotten_of!(result)
-
 function forgotten_note!(r::ForgottenReader, kind::Int, @nospecialize(a), @nospecialize(P))
     notes = r.out.notes
     for k in length(notes)-2:-3:max(1, length(notes) - 71)      # (a statement's values are often noted together)
@@ -197,7 +210,7 @@ function forgotten_field!(r::ForgottenReader, @nospecialize(O), @nospecialize(nm
         i == 0 || return forgotten_site!(r, O, i, fieldtype(O, i))
         name === nothing || return nothing                      # (it has none: the access raises)
     end
-    return forgotten_wide!(r, WideField(O, name, store ? :store : :read, forgotten_key(r.result)), T)
+    return forgotten_wide!(r, WideField(O, name, store ? :store : :read, r.result.linfo), T)
 end
 function forgotten_wide!(r::ForgottenReader, w::WideField, @nospecialize(T))
     P = forgotten_site!(r, w, 0, w.how === :read ? T : Any)
@@ -233,22 +246,20 @@ struct TakenAnswer
     answer::Any             # a code instance, an inference result, or an instance; or the constant that takes the call's place (`Const`)
     mi::MethodInstance
     rt::Any
-    own::Any                # the key of a constant's frame's own sites, else `nothing`
 end
 function taken_answer!(out::Vector{Any}, @nospecialize(x))
     if x isa InferenceResult && is_result_constabi_eligible(x)
         taken_constant!(out, (x.result::Const).val, x.linfo)
     elseif x isa InferenceResult
-        rt = x.result === nothing ? Any : widenconst(ignorelimited(x.result))
-        push!(out, TakenAnswer(x, x.linfo, rt, x.overridden_by_const === nothing ? nothing : forgotten_of!(x)))
+        push!(out, TakenAnswer(x, x.linfo, x.result === nothing ? Any : widenconst(ignorelimited(x.result))))
     elseif x isa CodeInstance
-        push!(out, TakenAnswer(x, get_ci_mi(x), isdefined(x, :rettype) ? widenconst(x.rettype) : Any, nothing))
+        push!(out, TakenAnswer(x, get_ci_mi(x), isdefined(x, :rettype) ? widenconst(x.rettype) : Any))
     elseif x isa MethodInstance
-        push!(out, TakenAnswer(x, x, Any, nothing))
+        push!(out, TakenAnswer(x, x, Any))
     end
     return nothing
 end
-taken_constant!(out::Vector{Any}, @nospecialize(v), mi::MethodInstance) = (push!(out, TakenAnswer(Const(v), mi, typeof(v), nothing)); nothing)
+taken_constant!(out::Vector{Any}, @nospecialize(v), mi::MethodInstance) = (push!(out, TakenAnswer(Const(v), mi, typeof(v))); nothing)
 function taken_answer!(out::Vector{Any}, @nospecialize(res), @nospecialize(edge), match::Union{Nothing,MethodMatch})
     if res isa ConstPropResult
         taken_answer!(out, res.result)
@@ -338,13 +349,8 @@ function forgotten_no_member(r::ForgottenReader, args::Vector{Any})
     return false
 end
 
-# the places of a taken answer's result: its instance's, and a constant's frame's own
-function forgotten_results!(out::Vector{Any}, r::ForgottenReader, a::TakenAnswer)
-    a.answer isa Const && return push!(out, a.rt)
-    push!(out, forgotten_site!(r, a.mi, 0, a.rt))
-    a.own === nothing || push!(out, forgotten_site!(r, a.own, 0, a.rt))
-    return out
-end
+# the place of a taken answer's result
+forgotten_result!(r::ForgottenReader, a::TakenAnswer) = a.answer isa Const ? a.rt : forgotten_site!(r, a.mi, 0, a.rt)
 
 # --- a value and where it comes from
 
@@ -355,7 +361,7 @@ function forgotten_origins!(out::Vector{Any}, r::ForgottenReader, @nospecialize(
     if x isa Argument
         T = forgotten_type(r, x)
         m = r.result.linfo.def
-        key = forgotten_key(r.result)
+        key = r.result.linfo
         push!(out, !(m isa Method && x.n >= 1) ? T : m.is_for_opaque_closure && x.n == 1 ? forgotten_captured!(r, m, T) :
                    m.isva && x.n >= Int((m::Method).nargs) ? forgotten_objects!(r, closed_tail(r.result.linfo), :made, key) : forgotten_site!(r, key, x.n, T))
         return out
@@ -422,7 +428,7 @@ function forgotten_origins!(out::Vector{Any}, r::ForgottenReader, @nospecialize(
                 push!(out, T !== Union{} && T <: Type ? Any : T)     # (a type that a builtin gives may be of any kind)
             end                         # (else a call that is not resolved: the build refuses the code that makes it)
             for a in as
-                forgotten_results!(out, r, a::TakenAnswer)
+                push!(out, forgotten_result!(r, a::TakenAnswer))
             end
         end
     elseif isexpr(stmt, :foreigncall)
@@ -464,7 +470,7 @@ function forgotten_value!(r::ForgottenReader, @nospecialize(x), @nospecialize(P)
     return nothing
 end
 # the place of the objects of the type `O` that this code makes (`:made`), or reads or stores to (`:object`)
-forgotten_objects!(r::ForgottenReader, @nospecialize(O), how::Symbol, @nospecialize(at = forgotten_key(r.result))) =
+forgotten_objects!(r::ForgottenReader, @nospecialize(O), how::Symbol, @nospecialize(at = r.result.linfo)) =
     closed_keeps_type(O) ? O : forgotten_site!(r, WideField(O, nothing, how, at), 0, O)
 # an object whose field is read or stored to at a type that is not concrete goes to the place of such objects
 function forgotten_object!(r::ForgottenReader, @nospecialize(x))
@@ -477,25 +483,22 @@ end
 # --- a call
 
 forgotten_parameters(mi::MethodInstance) = (u = unwrap_unionall(mi.specTypes); u isa DataType ? u.parameters : Core.svec())
-# the place of the parameter `n` of `a`'s method (the function is 1), or `nothing` where it keeps its argument's type; `own`: of
-# the constant's frame it took
-function forgotten_parameter!(r::ForgottenReader, a::TakenAnswer, ps::SimpleVector, n::Int, own::Bool)
+# the place of the parameter `n` of `a`'s method (the function is 1), or `nothing` where it keeps its argument's type
+function forgotten_parameter!(r::ForgottenReader, a::TakenAnswer, ps::SimpleVector, n::Int)
     isempty(ps) && return nothing
     P = ps[min(n, length(ps))]
     isvarargtype(P) && (P = unwrapva(P))
     m = a.mi.def
     tailed = m isa Method && m.isva && n >= Int(m.nargs)
     closed_keeps_type(P) && !tailed && return nothing
-    m isa Method || return own ? nothing : P
-    own && a.own === nothing && return nothing
-    key = own ? a.own : a.mi
-    tailed || return forgotten_site!(r, key, n, P)
+    m isa Method || return P
+    tailed || return forgotten_site!(r, a.mi, n, P)
     # (a varargs method's tail is a tuple that the callee's code finds made)
     M = closed_tail(a.mi)
     closed_keeps_type(M) && return nothing
     k = n - Int(m.nargs) + 1
     tail = (unwrap_unionall(M)::DataType).parameters
-    return forgotten_wide!(r, WideField(M, isvarargtype(tail[end]) && k >= length(tail) ? nothing : k, :made, key), Any)
+    return forgotten_wide!(r, WideField(M, isvarargtype(tail[end]) && k >= length(tail) ? nothing : k, :made, a.mi), Any)
 end
 # the type of the tuple of a varargs instance's last arguments
 function closed_tail(mi::MethodInstance)
@@ -506,8 +509,8 @@ end
 function forgotten_args!(r::ForgottenReader, args::Vector{Any}, a::TakenAnswer)
     a.answer isa Const && return nothing
     ps = forgotten_parameters(a.mi)
-    for n in 1:length(args), own in (false, true)
-        P = forgotten_parameter!(r, a, ps, n, own)
+    for n in 1:length(args)
+        P = forgotten_parameter!(r, a, ps, n)
         P === nothing || forgotten_value!(r, args[n], P)
     end
     return nothing
@@ -536,17 +539,15 @@ function forgotten_apply!(r::ForgottenReader, args::Vector{Any}, a::TakenAnswer)
         T = forgotten_type(r, args[k])
         fixed = T isa DataType && T <: Tuple ? T.parameters : nothing
         count = fixed === nothing || (!isempty(fixed) && isvarargtype(fixed[end])) ? nothing : length(fixed)
-        for own in (false, true)
-            if exact && count !== nothing
-                for i in 1:count
-                    P = forgotten_parameter!(r, a, ps, n + i - 1, own)
-                    P === nothing || forgotten_field_into!(r, args[k], T, i, P)
-                end
-            else
-                for q in n:max(n, length(ps), Int((a.mi.def::Method).nargs))
-                    P = forgotten_parameter!(r, a, ps, q, own)
-                    P === nothing || forgotten_field_into!(r, args[k], T, nothing, P)
-                end
+        if exact && count !== nothing
+            for i in 1:count
+                P = forgotten_parameter!(r, a, ps, n + i - 1)
+                P === nothing || forgotten_field_into!(r, args[k], T, i, P)
+            end
+        else
+            for q in n:max(n, length(ps), Int((a.mi.def::Method).nargs))
+                P = forgotten_parameter!(r, a, ps, q)
+                P === nothing || forgotten_field_into!(r, args[k], T, nothing, P)
             end
         end
         count === nothing ? (exact = false) : (n += count)
@@ -566,7 +567,7 @@ function forgotten_field_into!(r::ForgottenReader, @nospecialize(x), @nospeciali
             end
         elseif O isa DataType && O <: Tuple
             forgotten_object!(r, x)
-            forgotten_source!(r, forgotten_wide!(r, WideField(O, i, :read, forgotten_key(r.result)), Any), P)
+            forgotten_source!(r, forgotten_wide!(r, WideField(O, i, :read, r.result.linfo), Any), P)
         elseif O === SimpleVector
             forgotten_source!(r, forgotten_site!(r, SimpleVector, 0, Any), P)
         elseif O isa DataType && isconcretetype(O) && isstructtype(O)
@@ -604,7 +605,7 @@ function forgotten_errors!(r::ForgottenReader, idx::Int, @nospecialize(f), args:
         forgotten_value!(r, args[1], forgotten_site!(r, MethodError, 1, Any))
         P = forgotten_site!(r, MethodError, 2, Any)
         A = argtypes_to_type(Any[forgotten_type(r, args[k]) for k in 2:length(args)])
-        isconcretetype(A) ? forgotten_type!(r, A, P) : forgotten_made!(r, A, args, 2)
+        isconcretetype(A) ? forgotten_type!(r, A, P) : forgotten_made!(r, A, args, 2, nothing)
     end
     return nothing
 end
@@ -667,7 +668,7 @@ function forgotten_store!(r::ForgottenReader, idx::Int, @nospecialize(f), args::
         end
         return nothing
     elseif where === :made
-        return forgotten_made!(r, T, args, v)
+        return forgotten_made!(r, T, args, v, nothing)
     end
     for P in places
         P === nothing && continue
@@ -678,15 +679,11 @@ function forgotten_store!(r::ForgottenReader, idx::Int, @nospecialize(f), args::
             for a in taken_answers!(Any[], info)
                 a = a::TakenAnswer
                 ps = forgotten_parameters(a.mi)
-                for own in (false, true)
-                    A = forgotten_parameter!(r, a, ps, 2, own)
-                    A === nothing || forgotten_source!(r, P, A)
-                    B = forgotten_parameter!(r, a, ps, 3, own)
-                    B === nothing || forgotten_value!(r, args[v], B)
-                end
-                for o in forgotten_results!(Any[], r, a)
-                    forgotten_source!(r, o, P)
-                end
+                A = forgotten_parameter!(r, a, ps, 2)
+                A === nothing || forgotten_source!(r, P, A)
+                B = forgotten_parameter!(r, a, ps, 3)
+                B === nothing || forgotten_value!(r, args[v], B)
+                forgotten_source!(r, forgotten_result!(r, a), P)
             end
         end
         # (the old value, or with it the new one or whether it was replaced, is the result: an object of the builtin's own)
@@ -699,9 +696,9 @@ function forgotten_store!(r::ForgottenReader, idx::Int, @nospecialize(f), args::
     return nothing
 end
 closed_type_at(@nospecialize(P)) = P isa ClosedSite ? Any : P
-# An object made of `args[from:end]`, at the type `T` the code knows. Where that is not concrete, the object's own type is not
-# known: each value is in the field of a type that no place names
-function forgotten_made!(r::ForgottenReader, @nospecialize(T), args::Vector{Any}, from::Int)
+# An object made of `args[from:end]`, at the type `T` the code knows, which the statement is given as `made` (`nothing`: a tuple of them).
+# Where that is not concrete, the object's own type is not known here: each value is in the field of a type that the count names (`MadeType`)
+function forgotten_made!(r::ForgottenReader, @nospecialize(T), args::Vector{Any}, from::Int, @nospecialize(made))
     T isa Type || return nothing
     if T isa DataType && isconcretetype(T)
         T <: Tuple && return nothing
@@ -711,8 +708,60 @@ function forgotten_made!(r::ForgottenReader, @nospecialize(T), args::Vector{Any}
             forgotten_value!(r, args[k], forgotten_site!(r, T, i, fieldtype(T, i)))
         end
     else
-        for O in uniontypes(T), k in from:length(args)
-            forgotten_value!(r, args[k], forgotten_wide!(r, WideField(O, k - from + 1, :made, forgotten_key(r.result)), Any))
+        for O in uniontypes(T)
+            for k in from:length(args)
+                forgotten_value!(r, args[k], forgotten_wide!(r, WideField(O, k - from + 1, :made, r.result.linfo), Any))
+            end
+            isconcretetype(O) && continue
+            w = WideField(O, nothing, :type, r.result.linfo)
+            n = RefValue{Int}(0)
+            forgotten_note!(r, FG_WIDE, w, made === nothing ? MadeType(Tuple, Any[forgotten_type_of!(r, w, n, args[k]) for k in from:length(args)]) :
+                                           something_or_other(forgotten_made_type!(r, w, n, made)))
+        end
+    end
+    return nothing
+end
+something_or_other(@nospecialize(x)) = x isa MadeType ? x : MadeType(nothing, Any[])
+# the type of the value `x`, as a parameter of the type of `w`'s objects: its `n`th place
+function forgotten_type_of!(r::ForgottenReader, w::WideField, n::RefValue{Int}, @nospecialize(x))
+    T = forgotten_type(r, x)
+    isconcretetype(T) && !(T <: Type) && return Const(T)
+    P = forgotten_site!(r, w, (n.x += 1), Any)
+    forgotten_value!(r, x, P)
+    return MadeParameter(P::ClosedSite, Tuple{T}, nothing)
+end
+# how the code computes the type `x`, or a parameter of one (`MadeType`); `nothing` where this does not follow it
+function forgotten_made_type!(r::ForgottenReader, w::WideField, n::RefValue{Int}, @nospecialize(x))
+    t = argextype(x, r.ir)
+    t isa Const && return t
+    while x isa SSAValue && r.ir[x][:stmt] isa PiNode
+        x = r.ir[x][:stmt].val
+    end
+    s = x isa SSAValue ? r.ir[x][:stmt] : x
+    if isexpr(s, :call)
+        f = singleton_type(argextype(s.args[1], r.ir))
+        if (f === typeof || f === Core._typeof_captured_variable) && length(s.args) == 2
+            return forgotten_type_of!(r, w, n, s.args[2])
+        elseif f === apply_type && length(s.args) >= 2
+            F = argextype(s.args[2], r.ir)
+            ps = Any[forgotten_made_type!(r, w, n, s.args[k]) for k in 3:length(s.args)]
+            return F isa Const && !any(@nospecialize(p) -> p === nothing, ps) ? MadeType(F.val, ps) : nothing
+        end
+    elseif isexpr(s, :static_parameter)
+        # (the type of an argument, or a part of it, by the method's signature)
+        m = r.result.linfo.def::Method
+        var = m.sig
+        for _ in 2:s.args[1]::Int
+            var = (var::UnionAll).body
+        end
+        var = (var::UnionAll).var
+        ps = (unwrap_unionall(m.sig)::DataType).parameters
+        for i in 1:Int(m.nargs) - m.isva
+            A = ps[i]
+            (has_typevar(A, var) && !(rewrap_unionall(A, m.sig) <: Type)) || continue
+            P = forgotten_site!(r, w, (n.x += 1), Any)
+            forgotten_value!(r, Argument(i), P)
+            return MadeParameter(P::ClosedSite, rewrap_unionall(Tuple{A}, m.sig), var)
         end
     end
     return nothing
@@ -724,12 +773,12 @@ function forgotten_captures!(r::ForgottenReader, args::Vector{Any}, @nospecializ
     source = argextype(args[5], r.ir)
     env = argtypes_to_type(Any[forgotten_type(r, args[k]) for k in 6:length(args)])
     env === Union{} && return nothing
-    forgotten_made!(r, env, args, 6)
+    forgotten_made!(r, env, args, 6, nothing)
     M = forgotten_objects!(r, env, :made)
     # (a source that is no constant is one codegen cannot name: the build refuses the closure)
     source isa Const && source.val isa Method && forgotten_source!(r, M, forgotten_captured!(r, source.val, Tuple))
     for O in uniontypes(T)
-        forgotten_source!(r, M, isconcretetype(O) ? forgotten_site!(r, O, 1, Any) : forgotten_wide!(r, WideField(O, 1, :made, forgotten_key(r.result)), Any))
+        forgotten_source!(r, M, isconcretetype(O) ? forgotten_site!(r, O, 1, Any) : forgotten_wide!(r, WideField(O, 1, :made, r.result.linfo), Any))
     end
     return nothing
 end
@@ -813,7 +862,7 @@ function forgotten_foreigncall!(r::ForgottenReader, idx::Int, stmt::Expr)
                 w === :weakref ? forgotten_site!(r, WeakRef, 1, Any) :
                 w === :task_code ? forgotten_site!(r, Task, fieldindex(Task, :code, false), Any) :
                 w === :task_done ? forgotten_site!(r, Task, fieldindex(Task, :donenotify, false), Any) :
-                (forgotten_object!(r, stmt.args[6]); forgotten_wide!(r, WideField(forgotten_type(r, stmt.args[6]), nothing, :store, forgotten_key(r.result)), Any))
+                (forgotten_object!(r, stmt.args[6]); forgotten_wide!(r, WideField(forgotten_type(r, stmt.args[6]), nothing, :store, r.result.linfo), Any))
             forgotten_value!(r, x, P)
         end
     end
@@ -870,7 +919,7 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
         return nothing
     elseif f isa Builtin && !(f in CLOSED_KEEPS) && !(f isa IntrinsicFunction)
         # (a builtin in neither list: into any other of its arguments)
-        P = forgotten_wide!(r, WideField(Any, nothing, :store, forgotten_key(r.result)), Any)
+        P = forgotten_wide!(r, WideField(Any, nothing, :store, r.result.linfo), Any)
         for k in 2:length(args)
             forgotten_value!(r, args[k], P)
             forgotten_value!(r, args[k], forgotten_objects!(r, Any, :object))
@@ -886,7 +935,8 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
         g = singleton_type(argextype(args[3], ir))
         for O in (g === tuple ? uniontypes(T) : g === svec || g === Core._expr ? Any[nothing] : Any[])
             (O === nothing || !closed_keeps_type(O)) || continue
-            P = O === nothing ? forgotten_kept!(r, g) : forgotten_wide!(r, WideField(O, nothing, :made, forgotten_key(r.result)), Any)
+            P = O === nothing ? forgotten_kept!(r, g) : forgotten_wide!(r, WideField(O, nothing, :made, r.result.linfo), Any)
+            O === nothing || forgotten_note!(r, FG_WIDE, WideField(O, nothing, :type, r.result.linfo), MadeType(nothing, Any[]))
             for k in 4:length(args)
                 forgotten_field_into!(r, args[k], forgotten_type(r, args[k]), nothing, P)
             end
@@ -925,9 +975,7 @@ function forgotten_call!(r::ForgottenReader, idx::Int, stmt::Expr)
             forgotten_source!(r, o, T)
         end
         info isa SplitCallInfo && for a in as
-            for o in forgotten_results!(Any[], r, a::TakenAnswer)
-                forgotten_source!(r, o, T)
-            end
+            forgotten_source!(r, forgotten_result!(r, a::TakenAnswer), T)
         end
     end
     return nothing
@@ -952,7 +1000,7 @@ function read_forgotten!(ir::IRCode, result::InferenceResult)
             forgotten_operand!(r, u[])
         end
         if stmt isa ReturnNode
-            isdefined(stmt, :val) && forgotten_value!(r, stmt.val, forgotten_site!(r, forgotten_key(result), 0, rt))
+            isdefined(stmt, :val) && forgotten_value!(r, stmt.val, forgotten_site!(r, result.linfo, 0, rt))
         elseif stmt isa PhiNode || stmt isa PhiCNode
             # (a φ-node, a narrowing or an assertion to a type that is no set is no place: the value's own places flow on)
             closed_site_typed(T) && continue
@@ -967,19 +1015,20 @@ function read_forgotten!(ir::IRCode, result::InferenceResult)
         elseif stmt isa EnterNode
             isdefined(stmt, :scope) && forgotten_value!(r, stmt.scope, forgotten_site!(r, Task, fieldindex(Task, :scope, false), Any))
         elseif isexpr(stmt, :new)
-            forgotten_made!(r, T, stmt.args, 2)
+            forgotten_made!(r, T, stmt.args, 2, stmt.args[1])
         elseif isexpr(stmt, :splatnew)
             A = forgotten_type(r, stmt.args[2])
             fixed = A isa DataType && A <: Tuple && !(!isempty(A.parameters) && isvarargtype(A.parameters[end]))
             for Q in uniontypes(T)
                 known = Q isa DataType && isconcretetype(Q)
+                known || forgotten_note!(r, FG_WIDE, WideField(Q, nothing, :type, result.linfo), MadeType(nothing, Any[]))
                 # (at a type that is not concrete, as many fields as the elements given, or any)
                 n = known ? fieldcount(Q) : fixed ? length((A::DataType).parameters) : 0
                 for k in 1:n
-                    P = known ? forgotten_site!(r, Q, k, fieldtype(Q, k)) : forgotten_wide!(r, WideField(Q, k, :made, forgotten_key(r.result)), Any)
+                    P = known ? forgotten_site!(r, Q, k, fieldtype(Q, k)) : forgotten_wide!(r, WideField(Q, k, :made, r.result.linfo), Any)
                     (P isa ClosedSite || !closed_keeps_type(P)) && forgotten_field_into!(r, stmt.args[2], A, fixed ? k : nothing, P)
                 end
-                known || fixed || forgotten_field_into!(r, stmt.args[2], A, nothing, forgotten_wide!(r, WideField(Q, nothing, :made, forgotten_key(r.result)), Any))
+                known || fixed || forgotten_field_into!(r, stmt.args[2], A, nothing, forgotten_wide!(r, WideField(Q, nothing, :made, r.result.linfo), Any))
             end
         elseif isexpr(stmt, :foreigncall)
             forgotten_foreigncall!(r, i, stmt)
@@ -1006,7 +1055,7 @@ function read_forgotten!(ir::IRCode, result::InferenceResult)
         P = forgotten_site!(r, Task, fieldindex(Task, :result, false), Any)
         forgotten_flow!(r, ClosedSite(ClosedRaised, 0), P)
         forgotten_flow!(r, Exception, P)
-        forgotten_source!(r, forgotten_site!(r, forgotten_key(result), 0, rt), P)
+        forgotten_source!(r, forgotten_site!(r, result.linfo, 0, rt), P)
         forgotten_type!(r, rt, P)
     end
     out.read = true
@@ -1086,8 +1135,8 @@ function closed_note_constant!(@nospecialize(v), @nospecialize(P))
     return nothing
 end
 
-# A value of a type that nothing in the program names reaches the place `P`: made by `what`, C code. The sets whose members by
-# use it may be one of are saturated (`closed_candidates`)
+# A value of a type that nothing in the program names reaches the place `P`: made by `what`, C code, or an object made at a type that the
+# count cannot name (a `WideField`). The sets whose members by use it may be one of are saturated (`closed_candidates`)
 function closed_note_unknown!(@nospecialize(what), @nospecialize(P))
     t = closed_tables()
     P isa ClosedSite || (P = closed_place(P))
@@ -1096,11 +1145,13 @@ function closed_note_unknown!(@nospecialize(what), @nospecialize(P))
     t.used_pairs += 1
     return nothing
 end
-function closed_unknown_in(R::IdSet{Any})
+function closed_unknown_in(R::IdSet{Any}, @nospecialize(X))
     t = closed_tables()
     isempty(t.unknown) && return nothing
     for P in R
-        haskey(t.unknown, P) && return Pair{Any,Any}(P, t.unknown[P])
+        haskey(t.unknown, P) || continue
+        what = t.unknown[P]
+        closed_may_join(what isa WideField ? what.object : Any, X) && return Pair{Any,Any}(P, what)
     end
     return nothing
 end
@@ -1137,7 +1188,7 @@ function closed_pass!(@nospecialize(S), @nospecialize(P))
 end
 # What reaches each place, found for all places asked at once: the places in cycles of flows first (Tarjan's algorithm), whose sets
 # are one, then each from those that flow to it. In a set, `2k` is the type `t.used_types[k]` and `2k+1` the object made that
-# `t.wide[k]` is a field of; `0`: a value that nothing names (`t.unknown`)
+# `t.wide[k]` is a field of, or has the type of; `0`: a value that nothing names (`t.unknown`)
 struct ClosedArrivals
     own::IdDict{Any,Any}        # each place's own members of the set
     index::IdDict{Any,Any}      # each place's number
@@ -1155,10 +1206,10 @@ function ClosedArrivals()
     end
     for k in 1:length(t.wide)
         w = (t.wide[k]::Pair{Any,Any}).first::WideField
-        w.how === :made && w.name !== :element! && closed_arrives!(own, closed_objects_place(w), 2k + 1)
+        (w.how === :made && w.name !== :element! || w.how === :type) && closed_arrives!(own, closed_objects_place(w), 2k + 1)
     end
     for p in t.unknown
-        closed_arrives!(own, p.first, 0)
+        p.second isa WideField || closed_arrives!(own, p.first, 0)
     end
     return ClosedArrivals(own, IdDict{Any,Any}(), Any[], Int[], Int[], Any[], Int[])
 end
@@ -1253,11 +1304,13 @@ function closed_count_wide!()
             closed_note_parameters!(t.used_types[k]::DataType)
         end
         a = ClosedArrivals()
+        closed_name_made!(a)
         sites = closed_field_sites()
         for n in 1:length(t.wide)
             length(t.wide_done) < n && push!(t.wide_done, BitSet())
             x = t.wide[n]::Pair{Any,Any}
             w = x.first::WideField
+            w.how === :type && continue
             P = x.second
             w.how === :read || closed_same_object!(w, P, sites)
             w.name === :element! && (closed_count_elements!(w, P, t.wide_done[n]::BitSet); continue)
@@ -1280,6 +1333,117 @@ function closed_count_wide!()
     end
     return nothing
 end
+# Objects made at a type that is not concrete (`MadeType`): where one reaches a place that asks for its type, a set's, a raised value's or a
+# task's function's, its types are named, from the types of the values its parameters are of; a value that joins them later adds its
+# own. Where they cannot be listed the object is of a type that nothing names, once the members have settled (`closed_note_unlisted!`)
+const CLOSED_TASK_CODE = ClosedSite(Task, fieldindex(Task, :code, false))
+function closed_name_made!(a::ClosedArrivals)
+    t = closed_tables()
+    done = BitSet()
+    for places in (t.flows, a.own), p in places
+        P = p.first
+        asks = P isa ClosedSite ? P === CLOSED_TASK_CODE || P.key === ClosedRaised : closed_typed_by_set(P)
+        asks || continue
+        for b in closed_arrivals!(a, P)
+            (iseven(b) || b in done) && continue
+            y = t.wide[b >> 1]::Pair{Any,Any}
+            y.second isa MadeType && (P isa ClosedSite || closed_may_join((y.first::WideField).object, P)) || continue
+            closed_name_object!(a, y, done)
+        end
+    end
+    return nothing
+end
+closed_is_unlisted(@nospecialize(O)) = haskey(closed_tables().unlisted, O) || haskey(closed_tables().unknown, O)
+# After a round that adds no member: a made object that such a place takes and whose types cannot be listed is of a type that nothing names, if the
+# round's code makes it. (Before, the code of a call whose members were not all counted may make it, which the program does not have.) Whether
+# there is one more
+function closed_note_unlisted!(codeinfos::Vector{Any})
+    t = closed_tables()
+    isempty(t.unlisted) && return false
+    live = IdSet{Any}()
+    for f in closed_reached_forgotten(closed_roots(codeinfos))
+        f isa Forgotten && push!(live, f.mi)
+    end
+    n = t.used_pairs
+    for (O, w) in t.unlisted
+        (w::WideField).at in live && closed_note_unknown!(w, O)
+    end
+    grew = t.used_pairs > n
+    grew && closed_memo_reset!()
+    return grew
+end
+# names the types of the objects `y` made (they may gain more)
+function closed_name_object!(a::ClosedArrivals, y::Pair{Any,Any}, done::BitSet)
+    w = y.first::WideField
+    O = closed_objects_place(w)
+    closed_is_unlisted(O) && return nothing
+    Ts = closed_made_types!(a, y.second, done)
+    if Ts === nothing || length(Ts) > MAX_CLOSED_MEMBERS
+        closed_tables().unlisted[O] = w
+        return nothing
+    end
+    for T in Ts
+        T isa DataType && T <: w.object && note_used_type!(T, O)
+    end
+    return nothing
+end
+# the types that `x`, how a type or a parameter of one is computed, stands for so far; `nothing` where they cannot be listed
+function closed_made_types!(a::ClosedArrivals, @nospecialize(x), done::BitSet)
+    x isa Const && return Any[x.val]
+    out = Any[]
+    if x isa MadeType
+        x.family === nothing && return nothing
+        push!(out, Any[])
+        for p in x.params
+            vs = closed_made_types!(a, p, done)
+            (vs === nothing || length(vs) * length(out) > MAX_CLOSED_MEMBERS) && return nothing
+            longer = Any[]
+            for ps in out, v in vs
+                push!(longer, push!(copy(ps::Vector{Any}), v))
+            end
+            out = longer
+        end
+        Ts = Any[]
+        for ps in out
+            T = try; apply_type(x.family, (ps::Vector{Any})...); catch; continue; end      # (parameters the family does not take: making the type raises)
+            closed_nested(T, 0) > MAX_CLOSED_NESTED && return nothing
+            push!(Ts, T)
+        end
+        return Ts
+    end
+    t = closed_tables()
+    x = x::MadeParameter
+    for b in closed_arrivals!(a, x.at)
+        b == 0 && return nothing
+        if iseven(b)
+            T = t.used_types[b >> 1]
+            hasintersect(Tuple{T}, x.T) || continue      # (it reaches the place by another path of the count, and is no value of this code's)
+            T <: Type && return nothing
+            x.var === nothing || (T = closed_parameter_of(T, x); T === nothing && return nothing)
+            push!(out, T)
+        else
+            y = t.wide[b >> 1]::Pair{Any,Any}
+            y.second isa MadeType && hasintersect(Tuple{(y.first::WideField).object}, x.T) || continue
+            b in done || (push!(done, b); closed_name_object!(a, y, done))
+            closed_is_unlisted(closed_objects_place(y.first)) && return nothing
+        end
+    end
+    return out
+end
+function closed_parameter_of(@nospecialize(T), x::MadeParameter)
+    env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), Tuple{T}, x.T)::SimpleVector
+    S = x.T
+    for v in env[2]::SimpleVector
+        S isa UnionAll || return nothing
+        S.var === x.var && return v isa TypeVar ? nothing : v
+        S = S.body
+    end
+    return nothing
+end
+# how deep types nest in `T`: a type made of the type of its own kind of object grows without end
+const MAX_CLOSED_NESTED = 16
+closed_nested(@nospecialize(T), n::Int) = T isa DataType && n <= MAX_CLOSED_NESTED ? (m = n; for p in T.parameters; m = max(m, closed_nested(p, n + 1)); end; m) : n
+
 # the fields and elements that code reads or stores to at a concrete type, by the type's name (not a tuple's: a concrete tuple type
 # names its values' types)
 function closed_field_sites()
@@ -1319,6 +1483,7 @@ function closed_count_objects!(w::WideField, @nospecialize(P), S::BitSet, done::
             T isa DataType && T <: w.object && closed_wide_at!(w, T, P)
         else
             y = t.wide[k]::Pair{Any,Any}
+            y.second isa MadeType && continue
             closed_same_field(w, y.first::WideField) || continue
             w.how === :read ? closed_pass!(y.second, P) : closed_pass!(P, y.second)
         end
@@ -1326,11 +1491,15 @@ function closed_count_objects!(w::WideField, @nospecialize(P), S::BitSet, done::
     union!(done, S)
     return nothing
 end
-# who makes the value that nothing names, at the place `O`
+# the C code that makes the value that nothing names, at the place `O`
 function closed_unknown_who(@nospecialize(O))
     R = O isa ClosedSite ? IdSet{Any}() : closed_reaching_places(O)
     O in R || closed_places_into!(push!(R, O), Any[O])
-    return (closed_unknown_in(R)::Pair{Any,Any}).second
+    unknown = closed_tables().unknown
+    for P in R
+        what = get(unknown, P, nothing)
+        what === nothing || what isa WideField || return what
+    end
 end
 # a memory's elements at a type that is not concrete: those of every memory under it that the program forgets, or that is an object's of
 # another such type
@@ -1411,17 +1580,17 @@ function closed_not_read(ci::CodeInstance)
     error("a closed build took an answer that was not read for what it forgets")
 end
 
+closed_roots(codeinfos::Vector{Any}) = filter(@nospecialize(x) -> x isa CodeInstance, vcat(codeinfos, closed_tables().made_again))
 # After a round of a closed build (compiler §7.6): the types its code forgets, and where, by the notes of each answer the
 # program's code takes. Returns whether the round found a new one.
 function closed_note_used!(codeinfos::Vector{Any})
     t = closed_tables()
     n = t.used_pairs
-    roots = Any[]
+    empty!(t.unlisted)
+    roots = closed_roots(codeinfos)
     starts = Any[]
-    for items in (codeinfos, t.made_again), item in items
-        item isa CodeInstance || continue
+    for item in roots
         closed_was_read(item) || closed_not_read(item)
-        push!(roots, item)
         # (code run at the program's start: each module's `__init__` in the output, and what its code calls)
         m = get_ci_mi(item).def
         m isa Method && m.name === :__init__ && push!(starts, item)
@@ -1474,10 +1643,12 @@ function closed_note_used!(codeinfos::Vector{Any})
             end
         end
     end
-    # the value the image holds in each global the code reads, where no code run at the program's start assigns it (asked in the
+    # the value the image holds in each global the code reads, also where an `__init__` assigns it: that may read it first, or not assign it. A check
+    # knows no image's value of a global that the program's start assigns: the start of its own session has assigned it (its streams). (Asked in the
     # latest world: in the compiler's own no global of a package or of the program exists)
+    check = closed_active() isa ClosedCheck
     for (gr, P) in t.globals_read
-        (gr in t.globals_at_startup || gr in t.walked_globals) && continue
+        (gr in t.walked_globals || check && gr in t.globals_at_startup) && continue
         push!(t.walked_globals, gr)
         gr = gr::GlobalRef
         Core.invokelatest(isdefinedglobal, gr.mod, gr.name) && closed_note_constant!(Core.invokelatest(getglobal, gr.mod, gr.name), P)
