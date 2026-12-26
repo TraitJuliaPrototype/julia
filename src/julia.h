@@ -572,8 +572,10 @@ typedef struct {
     uint8_t mayinlinealloc:1;
     uint8_t open_set:1;       // this type is a set that may gain members after its definition
     uint8_t never_member:1;   // Core's kinds: can never receive a membership
-    uint8_t standin:1;        // an opaque stand-in of the library's check (compiler §7.1): a value of it is known by its set
-    uint8_t _unused2:2;
+    uint8_t _unused2:1;
+    uint8_t standin:1;        // an opaque stand-in of the library's check (compiler §7.1): a value of it is known by its set.
+                              // Inference reads this bit by its mask, 0x40 (`standin_set`)
+    uint8_t _unused3:1;
     _Atomic(uint8_t) cache_entry_count; // (approximate counter of TypeMapEntry for heuristics)
     uint8_t max_methods; // override for inference's max_methods setting (0 = no additional limit or relaxation)
     uint8_t constprop_heustic; // override for inference's constprop heuristic
