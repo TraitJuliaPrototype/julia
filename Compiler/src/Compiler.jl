@@ -226,6 +226,7 @@ include("tfuncs.jl")
 include("abstractinterpretation.jl")
 include("facts.jl")
 include("callrecord.jl")
+include("forgotten.jl")
 include("typeinfer.jl")
 include("optimize.jl")
 

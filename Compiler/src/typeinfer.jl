@@ -1693,6 +1693,27 @@ end
 
 queue_item_mi(@nospecialize item) = item isa CodeInstance ? get_ci_mi(item) : item isa MethodInstance ? item : nothing
 
+# The functions that a task may run: the types of the values that reach `Task.code`. The runtime calls them, so no call in the
+# code names their methods. (A closure made where the code runs is compiled where it is made, `collectinvokes!`; a function
+# without captured values, or a closure the compiler made a constant, is made nowhere.) Puts the methods' instances that are new
+# into `queue`, and returns whether there is one
+function closed_task_functions!(queue::CompilationQueue)
+    t = closed_tables()
+    P = ClosedSite(Task, fieldindex(Task, :code, false))
+    more = false
+    R = IdSet{Any}()
+    push!(R, P)
+    for S in closed_places_into!(R, Any[P]), T in t.used_types
+        S in t.used_at[T] && !(T in t.task_functions) || continue
+        push!(t.task_functions, T)
+        mi = compileable_specialization_for_call(queue.interp, Tuple{T})
+        mi === nothing && continue
+        push!(queue, mi)
+        more = true
+    end
+    return more
+end
+
 # `item` reached from the code of `from` (an instance, or `nothing` at a root): kept where the queue had not reached it
 function note_reached!(queue::CompilationQueue, @nospecialize(item), @nospecialize(from))
     mi = queue_item_mi(item)
@@ -1888,6 +1909,7 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             mi = compileable_specialization_for_call(workqueue.interp, atype)
             mi === nothing && continue
 
+            isexpr(stmt, :cfunction) && closed_build(workqueue.interp) && closed_called_by_c!(mi)
             push!(workqueue, mi)
         end
     end
@@ -2072,6 +2094,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                         code_cache(interp)[mi] = callee
                     else
                         # Use an existing CI from the cache, if there is available one that is compatible
+                        closed_active() === nothing || push!(closed_tables().made_again, callee)
                         callee = cached
                     end
                 end
@@ -2082,191 +2105,6 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     end
     report_named_instances(workqueue)
     return codeinfos
-end
-
-# a value that goes to a place of type `P`, which may not keep its type: noted with `P`; of a constant,
-# also what it holds in fields and elements that do not keep their types (a table built while the
-# program loaded)
-function closed_note_value!(@nospecialize(x), @nospecialize(P), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
-                            @nospecialize(mi = nothing))
-    t = argextype(x, src, sptypes, argts)
-    if t isa Const
-        closed_note_constant!(t.val, P, 0)
-    else
-        t = widenconst(t)
-        if t isa Type && (P isa Type || P isa ClosedSite)
-            note_used_type!(t, P)
-            # and a value whose type is lost already, passed on: the places it comes from flow to `P` (each one's
-            # site where the code names it: an argument, a callee's result, a field, a memory's elements)
-            closed_keeps_type(t) && return nothing
-            for o in closed_origins!(Any[], x, src, sptypes, argts, mi, BitSet())
-                o isa DataType && isconcretetype(o) ? note_used_type!(o, P) : note_closed_flow!(o, P)
-            end
-        end
-    end
-    return nothing
-end
-# The places the value `x` comes from in the code of `mi` (compiler §7.6): an argument's site, a callee's result's,
-# a field's, a memory's elements', followed through φ-nodes and narrowings; else the value's type's place.
-function closed_origins!(out::Vector{Any}, @nospecialize(x), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
-                         @nospecialize(mi), visited::BitSet)
-    if x isa Argument
-        T = widenconst(argts[x.n])
-        m = mi isa MethodInstance ? mi.def : nothing
-        site = m isa Method && x.n >= 1 && !(m.isva && x.n >= Int(m.nargs))
-        push!(out, site ? closed_site(mi, x.n, T) : T)
-    elseif x isa SSAValue
-        x.id in visited && return out
-        push!(visited, x.id)
-        stmt = src.code[x.id]
-        isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-        T = widenconst((src.ssavaluetypes::Vector{Any})[x.id])
-        if stmt isa PhiNode
-            for k = 1:length(stmt.values)
-                isassigned(stmt.values, k) && closed_origins!(out, stmt.values[k], src, sptypes, argts, mi, visited)
-            end
-        elseif stmt isa PiNode
-            closed_origins!(out, stmt.val, src, sptypes, argts, mi, visited)
-        elseif isexpr(stmt, :invoke)
-            edge = stmt.args[1]
-            cmi = edge isa CodeInstance ? get_ci_mi(edge) : edge
-            # (the site at the callee's own result type, as its code returns there)
-            push!(out, cmi isa MethodInstance ? closed_site(cmi, 0, edge isa CodeInstance ? widenconst(edge.rettype) : T) : T)
-        elseif isexpr(stmt, :call) && length(stmt.args) >= 3
-            f = singleton_type(widenconst(argextype(stmt.args[1], src, sptypes, argts)))
-            if f === getfield
-                O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
-                nm = argextype(stmt.args[3], src, sptypes, argts)
-                U = unwrap_unionall(O)
-                i = (U isa DataType && isstructtype(U) && !(U <: Tuple) && nm isa Const) ?
-                    (nm.val isa Symbol ? fieldindex(U, nm.val, false) : nm.val isa Int ? nm.val : 0) : 0
-                nf = U isa DataType ? datatype_fieldcount(U) : nothing
-                if nf === nothing || !(1 <= i <= nf)
-                    push!(out, T)
-                elseif isconcretetype(O)
-                    push!(out, closed_field_site(O, i))
-                else
-                    # (a type of a struct's family that is not concrete: the family's field site)
-                    push!(out, closed_site(U.name, i, T))
-                end
-            elseif f === Core.memoryrefget
-                R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
-                push!(out, R isa DataType && isconcretetype(R) && R <: GenericMemoryRef ? closed_site(R, 0, R.parameters[2]) : T)
-            elseif f === getglobal
-                g = closed_global_read!(argextype(stmt.args[2], src, sptypes, argts), argextype(stmt.args[3], src, sptypes, argts))
-                push!(out, g === nothing ? T : g)
-            else
-                push!(out, T)
-            end
-        elseif stmt isa GlobalRef
-            g = closed_global_read!(Const(stmt.mod), Const(stmt.name))
-            push!(out, g === nothing ? T : g)
-        else
-            push!(out, T)
-        end
-    elseif x isa GlobalRef
-        g = closed_global_read!(Const(x.mod), Const(x.name))
-        push!(out, g === nothing ? widenconst(argextype(x, src, sptypes, argts)) : g)
-    else
-        push!(out, widenconst(argextype(x, src, sptypes, argts)))
-    end
-    return out
-end
-# a read of a global variable (compiler §7.6): its place, noted as read; `nothing` where the module and name are not
-# known, or name a constant
-function closed_global_read!(@nospecialize(M), @nospecialize(s))
-    (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return nothing
-    bp = closed_global_place(M.val::Module, s.val::Symbol)
-    bp === nothing && return nothing
-    closed_tables().globals_read[bp.first] = bp.second
-    return bp.second
-end
-# a store to a global variable: the value goes to its place; noted as made at the program's start where code an
-# `__init__` reaches makes it
-function closed_note_global_store!(@nospecialize(M), @nospecialize(s), @nospecialize(v), src::CodeInfo,
-                                   sptypes::Vector{VarState}, argts::Vector{Any}, @nospecialize(mi), startup::Bool)
-    M = argextype(M, src, sptypes, argts)
-    s = argextype(s, src, sptypes, argts)
-    (M isa Const && M.val isa Module && s isa Const && s.val isa Symbol) || return nothing
-    bp = closed_global_place(M.val::Module, s.val::Symbol)
-    bp === nothing && return nothing
-    startup && push!(closed_tables().globals_at_startup, bp.first)
-    closed_note_value!(v, bp.second, src, sptypes, argts, mi)
-    return nothing
-end
-# The instances that code run at the program's start reaches (compiler §7.6): each module's `__init__` in the build's
-# output, and what its code invokes
-function closed_startup_instances(codeinfos::Vector{Any})
-    srcs = IdDict{Any,Vector{Any}}()
-    work = Any[]
-    mi = nothing
-    for item in codeinfos
-        if item isa CodeInstance
-            mi = get_ci_mi(item)
-        elseif item isa CodeInfo && mi isa MethodInstance
-            push!(get!(() -> Any[], srcs, mi), item)
-            m = mi.def
-            m isa Method && m.name === :__init__ && push!(work, mi)
-        end
-    end
-    seen = IdSet{Any}()
-    while !isempty(work)
-        mi = pop!(work)
-        mi in seen && continue
-        push!(seen, mi)
-        for src in get(srcs, mi, Any[])
-            for stmt in (src::CodeInfo).code
-                isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-                isexpr(stmt, :invoke) || continue
-                e = stmt.args[1]
-                cmi = e isa CodeInstance ? get_ci_mi(e) : e
-                cmi isa MethodInstance && push!(work, cmi)
-            end
-        end
-    end
-    return seen
-end
-function closed_note_constant!(@nospecialize(v), @nospecialize(P), depth::Int)
-    T = typeof(v)
-    (P isa Type || P isa ClosedSite) && note_used_type!(T, P)
-    (depth >= 3 || !(T isa DataType)) && return nothing
-    if v isa Array || v isa GenericMemory
-        E = eltype(v)
-        # (a field or element whose type keeps its values' types forgets none itself, but a value in it
-        # may hold one in a field of its own: a box's object; only an isbits type holds none)
-        closed_holds_none(E) && return nothing
-        # the elements' site, as a read of them names it: their memory's reference type
-        R = typeof(v isa Array ? getfield(v, :ref) : Core.memoryrefnew(v))
-        EP = closed_site(R, 0, E)
-        for i = 1:min(length(v), 4096)
-            isassigned(v, i) && closed_note_constant!(v[i], EP, depth + 1)
-        end
-    elseif isstructtype(T) && !(v isa Type) && !(v isa Module) && !(v isa Method) && !(v isa MethodInstance) && !(v isa CodeInstance)
-        for i = 1:fieldcount(T)
-            F = fieldtype(T, i)
-            closed_holds_none(F) && continue
-            isdefined(v, i) && closed_note_constant!(getfield(v, i), isconcretetype(T) ? closed_field_site(T, i) : F, depth + 1)
-        end
-    end
-    return nothing
-end
-# a type whose values hold no value of a type they forget: an isbits type (no reference in it)
-closed_holds_none(@nospecialize(T)) = T isa DataType && isbitstype(T)
-# A constant the code holds, as an operand of any statement (folded by inference, a literal, a global's
-# value): what it holds in fields and elements whose types do not keep their values' types is forgotten
-# there, wherever the code uses it (compiler §7.6). Each constant once a round (`seen`).
-function closed_note_held!(@nospecialize(x), src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any}, seen::IdSet{Any})
-    (x isa SSAValue || x isa Argument || x isa SlotNumber || x isa Expr) && return nothing
-    t = argextype(x, src, sptypes, argts)
-    t isa Const || return nothing
-    v = t.val
-    T = typeof(v)
-    (T isa DataType && !isbitstype(T) && !(v isa Type) && !(v isa Module) && !(v isa Symbol) &&
-     !(v isa String) && !(v isa Core.Builtin)) || return nothing
-    v in seen && return nothing
-    push!(seen, v)
-    closed_note_constant!(v, T, 0)
-    return nothing
 end
 
 # Between the rounds of a closed build: the round's instances that invoke an instance inferred again, or
@@ -2355,164 +2193,6 @@ function closed_end_callers!(codes::Vector{Any}, stale::IdSet{Any}, world::UInt,
     return nothing
 end
 
-# a value raised: where the code knows it is an `Exception` it is a member of that set, wherever it comes from (a place of
-# type `Any` it was narrowed from keeps other values too); else it is the raised place's
-function closed_note_raised!(@nospecialize(x), raised::ClosedSite, src::CodeInfo, sptypes::Vector{VarState}, argts::Vector{Any},
-                             @nospecialize(mi))
-    P = widenconst(argextype(x, src, sptypes, argts)) <: Exception ? Exception : raised
-    return closed_note_value!(x, P, src, sptypes, argts, mi)
-end
-function closed_raising_foreigncall(@nospecialize(name))
-    isexpr(name, :tuple) && (name = name.args[1])
-    name isa QuoteNode && (name = name.value)
-    name isa Tuple && !isempty(name) && (name = name[1])
-    return name === :jl_rethrow_other || name === :jl_throw
-end
-
-# After a round of a closed build (compiler §7.6): the types its code forgets, and where, read from each
-# instance's optimized code. Returns whether the round found a new one.
-function closed_note_used!(codeinfos::Vector{Any})
-    n = closed_tables().used_pairs
-    rt = Any
-    sptypes = VarState[]
-    spec = nothing
-    curmi = nothing
-    seen = IdSet{Any}()
-    startup = closed_startup_instances(codeinfos)
-    raised = closed_by_use(Exception) ? closed_raised_site() : nothing
-    for item in codeinfos
-        if item isa CodeInstance
-            rt = item.rettype
-            curmi = get_ci_mi(item)
-            sptypes = sptypes_from_meth_instance(curmi)
-            spec = unwrap_unionall(curmi.specTypes)
-            closed_tables().noting = curmi
-            continue
-        end
-        item isa CodeInfo || continue
-        src = item
-        tys = src.ssavaluetypes
-        tys isa Vector{Any} || continue
-        # the arguments' types: the code's own, or, for code read back from the cache, the instance's
-        argts = src.slottypes
-        if !(argts isa Vector{Any})
-            argts = Any[]
-            if spec isa DataType
-                for p in spec.parameters
-                    push!(argts, isvarargtype(p) ? Any : p)
-                end
-            end
-            while length(argts) < 64
-                push!(argts, Any)
-            end
-        end
-        code = src.code
-        for i = 1:length(code)
-            stmt = code[i]
-            isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-            if stmt isa Expr && stmt.head !== :meta
-                for k = (stmt.head === :invoke ? 2 : 1):length(stmt.args)
-                    closed_note_held!(stmt.args[k], src, sptypes, argts, seen)
-                end
-            end
-            # (each place named by its site where it is typed by an abstract type that is no set: the result's, a
-            # field's, a callee's argument's, a memory's elements'; a φ-node or a narrowing to such a type is no
-            # place, the value's own places flow on; compiler §7.6)
-            if stmt isa ReturnNode
-                isdefined(stmt, :val) && closed_note_value!(stmt.val, curmi isa MethodInstance ? closed_site(curmi, 0, rt) : rt,
-                                                         src, sptypes, argts, curmi)
-            elseif stmt isa PhiNode
-                T = widenconst(tys[i])
-                closed_site_typed(T) && continue
-                for k = 1:length(stmt.values)
-                    isassigned(stmt.values, k) && closed_note_value!(stmt.values[k], T, src, sptypes, argts, curmi)
-                end
-            elseif stmt isa PiNode
-                # a value of a known type taken at a type that does not keep it (`x::Shape` at a `Circle`);
-                # and a test that narrows a wider value: its place flows to the narrowed type's
-                T = widenconst(stmt.typ)
-                closed_site_typed(T) && continue
-                closed_note_value!(stmt.val, T, src, sptypes, argts, curmi)
-            elseif isexpr(stmt, :new)
-                T = widenconst(tys[i])
-                if T isa DataType && isconcretetype(T)
-                    for k = 2:length(stmt.args)
-                        k - 1 <= fieldcount(T) || break
-                        closed_note_value!(stmt.args[k], closed_field_site(T, k - 1), src, sptypes, argts, curmi)
-                    end
-                end
-            elseif isexpr(stmt, :invoke)
-                edge = stmt.args[1]
-                mi = edge isa CodeInstance ? get_ci_mi(edge) : edge
-                spec = mi isa MethodInstance ? unwrap_unionall(mi.specTypes) : nothing
-                (spec isa DataType && !isempty(spec.parameters)) || continue
-                np = length(spec.parameters)
-                m = mi.def
-                for k = 2:length(stmt.args)
-                    P = spec.parameters[min(k - 1, np)]
-                    isvarargtype(P) && (P = unwrapva(P))
-                    # (a varargs method's tail is a tuple in the callee: its type's place)
-                    sited = m isa Method && !(m.isva && k - 1 >= Int(m.nargs))
-                    closed_note_value!(stmt.args[k], sited ? closed_site(mi, k - 1, P) : P, src, sptypes, argts, curmi)
-                end
-            elseif isexpr(stmt, :foreigncall)
-                # a value raised by the runtime's own functions (`rethrow(e)`)
-                raised !== nothing && length(stmt.args) >= 6 && closed_raising_foreigncall(stmt.args[1]) &&
-                    closed_note_raised!(stmt.args[6], raised, src, sptypes, argts, curmi)
-            elseif isexpr(stmt, :call)
-                ft = widenconst(argextype(stmt.args[1], src, sptypes, argts))
-                ft <: Core.Builtin || continue
-                f = singleton_type(ft)
-                if f === Core.throw && length(stmt.args) >= 2
-                    raised === nothing || closed_note_raised!(stmt.args[2], raised, src, sptypes, argts, curmi)
-                elseif f === typeassert && length(stmt.args) >= 3
-                    T = widenconst(tys[i])
-                    closed_site_typed(T) || closed_note_value!(stmt.args[2], T, src, sptypes, argts, curmi)
-                elseif f === getfield && length(stmt.args) >= 3 &&
-                       !(argextype(stmt.args[3], src, sptypes, argts) isa Const)
-                    # a tuple's element read at an index the code does not know (a loop over a tuple, as
-                    # `print(io, xs...)`'s): each element's type is forgotten at the result's type
-                    O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
-                    if O isa DataType && O <: Tuple
-                        R = widenconst(tys[i])
-                        for F in O.parameters
-                            isvarargtype(F) && (F = unwrapva(F))
-                            note_used_type!(F, R)
-                            note_closed_flow!(F, R)
-                        end
-                    end
-                elseif (f === Core.memoryrefset! || f === Core.memoryrefswap!) && length(stmt.args) >= 3
-                    R = widenconst(argextype(stmt.args[2], src, sptypes, argts))
-                    R isa DataType && R <: GenericMemoryRef &&
-                        closed_note_value!(stmt.args[3], isconcretetype(R) ? closed_site(R, 0, R.parameters[2]) : R.parameters[2],
-                                           src, sptypes, argts, curmi)
-                elseif (f === setglobal! || f === Core.swapglobal! || f === Core.setglobalonce!) && length(stmt.args) >= 4
-                    # a store to a global variable (compiler §7.6)
-                    closed_note_global_store!(stmt.args[2], stmt.args[3], stmt.args[4], src, sptypes, argts, curmi, curmi in startup)
-                elseif f === Core.replaceglobal! && length(stmt.args) >= 5
-                    closed_note_global_store!(stmt.args[2], stmt.args[3], stmt.args[5], src, sptypes, argts, curmi, curmi in startup)
-                elseif (f === setfield! || f === Core.swapfield!) && length(stmt.args) >= 4
-                    O = widenconst(argextype(stmt.args[2], src, sptypes, argts))
-                    nm = argextype(stmt.args[3], src, sptypes, argts)
-                    if O isa DataType && isconcretetype(O) && nm isa Const && nm.val isa Symbol && fieldindex(O, nm.val, false) != 0
-                        fi = fieldindex(O, nm.val, false)
-                        closed_note_value!(stmt.args[4], closed_field_site(O, fi), src, sptypes, argts, curmi)
-                    end
-                end
-            end
-        end
-    end
-    # the value the image holds in each global the code reads, where no code run at the program's start assigns it
-    for (gr, P) in closed_tables().globals_read
-        gr in closed_tables().globals_at_startup && continue
-        gr = gr::GlobalRef
-        isdefinedglobal(gr.mod, gr.name) && closed_note_constant!(getglobal(gr.mod, gr.name), P, 0)
-    end
-    grew = closed_tables().used_pairs > n
-    grew && closed_memo_reset!()
-    return grew
-end
-
 # Whether a closed build infers its splits again with "no member" as a fact (compiler §7.6): where no round
 # adds a member and a split with no member was met
 function closed_no_member_round(rounds::Int)
@@ -2536,13 +2216,17 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         interp = NativeInterpreter(get_world_counter(); inf_params)
     )
 
-    # a closed build (compiler §7.6): its output is inferred by its rules, none of it before this
+    # a closed build (compiler §7.6): its output is inferred by its rules
     if trim_mode != TRIM_NO
         latest = UInt(0)        # (the compiler's own world has no `maximum`)
         for w in worlds
             w > latest && (latest = w)
         end
+        # (code inferred while the program was loaded read its sets before they had a member: these reads are the first round's too, so
+        # that code is inferred again)
+        met = closed_tables().no_member_met
         closed_used_reset!()
+        closed_tables().no_member_met = met
         closed_note_runtime!()
         # the build's report of its sets (`JULIA_CLOSED_BUILD_REPORT`), a setting of its mode
         b = closed_build_state()
@@ -2552,11 +2236,10 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
     reverse!(sort!(worlds))
     codeinfos = []
     rounds = 0
-    saturated = false
-    trim_mode != TRIM_NO && empty!(closed_tables().saturated)
     while true
         # (a closed build's rounds: see below)
-        empty!(closed_tables().candidate_counts)
+        empty!(closed_tables().task_functions)
+        empty!(closed_tables().made_again)
         invokelatest_queue = CompilationQueue(;
             interp = NativeInterpreter(get_world_counter(); inf_params)
         )
@@ -2598,18 +2281,21 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         again = false
         try
             closed_note_used!(codeinfos)
+            while closed_task_functions!(invokelatest_queue)
+                compile!(codeinfos, invokelatest_queue; invokelatest_queue, external_linkage)
+                closed_note_used!(codeinfos)
+            end
             again = rounds < 16 && closed_candidates_grew()
             # a set still growing after the last round is saturated, and its code inferred once more with the calls at
             # it dynamic (compiler §7.6)
-            if !again && !saturated && rounds >= 16 && closed_saturate_grown!()
-                saturated = again = true
-            end
+            rounds >= 16 && closed_candidates_grew() && (closed_saturate_grown!(); again = true)
             again || (again = closed_no_member_round(rounds))
         finally
             ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
         end
         again || break
         rounds += 1
+        empty!(closed_tables().candidate_counts)
         stale = IdSet{Any}()
         closed_build_reinfer!(latest, stale)
         closed_invalidate_callers!(codeinfos, stale, latest)
@@ -2625,7 +2311,7 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         for (P, from) in closed_tables().flows
             for S in from
                 site = get(closed_tables().flow_sites, Pair{Any,Any}(S, P), nothing)
-                Core.println(Core.stderr, "  flow: ", S, " -> ", P, site === nothing ? "" : "   (in ", site, ")")
+                Core.println(Core.stderr, "  flow: ", closed_place_text(S)..., " -> ", closed_place_text(P)..., site === nothing ? "" : "   (in ", site, ")")
             end
         end
         nflows = 0
@@ -2716,21 +2402,9 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         closed_used_reset!()
         closed_note_runtime!()
         if keep !== nothing
-            # the code that met an operation's call or a split and still holds replays what its inference noted of the
-            # members; the notes of code that ended are dropped (it is inferred again, and notes again)
+            # (what code that ended read of the members is dropped: it is inferred again, and reads again)
             for mi in collect(owner.opinsts)
-                if closed_holds_code(mi, owner)
-                    v = get(owner.results, mi, nothing)
-                    if v !== nothing
-                        for k in 1:2:length(v)-1
-                            note_used_type!(v[k], v[k+1])
-                            note_closed_flow!(v[k], v[k+1])
-                        end
-                    end
-                else
-                    delete!(owner.results, mi)
-                    delete!(closed_tables().members_read, mi)
-                end
+                closed_holds_code(mi, owner) || delete!(closed_tables().members_read, mi)
             end
         end
         # the members the check assumes at its places (traits §14.1): counted as a build counts what its code forgets at
@@ -2746,6 +2420,8 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
         while true
             # (a round infers again code that read the members: what its records reach is decided again)
             empty!(owner.below)
+            empty!(closed_tables().task_functions)
+            empty!(closed_tables().made_again)
             codeinfos = []
             empty!(interp.inf_cache)
             empty!(interp.other_cache)
@@ -2756,14 +2432,20 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             append!(workqueue, beside)
             compile!(codeinfos, workqueue; invokelatest_queue = latest_queue, external_linkage = false)
             compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
-            union!(owner.opinsts, closed_tables().operation_instances)
             closed_note_used!(codeinfos)
+            while closed_task_functions!(latest_queue)
+                compile!(codeinfos, latest_queue; invokelatest_queue = latest_queue, external_linkage = false)
+                closed_note_used!(codeinfos)
+            end
+            union!(owner.opinsts, closed_tables().operation_instances)
             # the member checks this round's inference noted run now, as the build's compile queue runs them (compiler
             # §10.4): a member of a pattern that passes joins its set's candidates, which the next round sees
             ccall(:jl_member_queue_drain, Cint, ())
             # the check's code holds from round to round (its trees are kept), and in a kept check from call to call: an
             # instance is inferred again, with its callers, where a set it read has other members now
-            again = rounds < 16 ? closed_outgrown() : IdSet{MethodInstance}()
+            again = closed_outgrown()
+            # (a set still growing after the last round is saturated, as in a build)
+            isempty(again) || rounds < 16 || closed_saturate_grown!()
             # (a package's check never takes "no member" as a fact: its sets gain members in the programs that use it)
             if isempty(again)
                 (owner.mode.methods_final !== :own && closed_no_member_round(rounds)) || break
@@ -2780,12 +2462,10 @@ function closed_check(mis::Vector{Any}, world::UInt, overlay::Union{Nothing,Meth
             # (what they read and noted is read again)
             for mi in again
                 delete!(closed_tables().members_read, mi)
-                delete!(owner.results, mi)
             end
             for ci in stale
                 mi = get_ci_mi(ci::CodeInstance)
                 delete!(closed_tables().members_read, mi)
-                delete!(owner.results, mi)
             end
         end
         # each set type a split was made at, with its members of that type
@@ -2872,6 +2552,13 @@ function closed_keep!(owner::ClosedCheck)
             end
             rec = call_record(x)
             rec !== nothing && rec.owner === owner && names!(x, rec)
+            # (its notes name the answers its calls took, whose notes are counted with them)
+            forgets = forgotten_of(x)
+            forgets === nothing || names!(x, forgets)
+        elseif x isa Forgotten
+            for a in x.answers
+                (a isa Forgotten || (a isa CodeInstance && a.owner === owner)) && names!(x, a)
+            end
         else
             x = x::CallRecord
             for row in x.rows
@@ -2907,6 +2594,7 @@ function closed_keep!(owner::ClosedCheck)
             x.owner = kept
             continue
         end
+        x isa Forgotten && continue
         x = x::CodeInstance
         ccall(:jl_ci_set_owner, Cvoid, (Any, Any), x, kept)
         if image

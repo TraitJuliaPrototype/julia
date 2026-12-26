@@ -491,8 +491,8 @@ mutable struct ClosedTables
     script_globals::IdDict{Any,Any}          # the globals the build's script assigned, with the value it left
     no_member::Bool                          # the last rounds: a split with no member is a "no method" fact
     no_member_met::Bool                      # a split with no member was met
-    saturated::IdDict{Any,Any}               # the sets and sites saturated past the last round
-    candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with its candidates' number
+    saturated::IdDict{Any,Any}               # the sets and sites whose members cannot be listed, with why
+    candidate_counts::IdDict{Any,Int}        # each set type a split was made at, with the smallest number of candidates it had there
     operation_instances::IdSet{MethodInstance}  # the instances whose inference met an operation's call or a split
     # each instance whose inference read members, with the sets it read and the first members it read of each
     # (`closed_read_members!`); and those that met a split with no member before "no member" is a fact
@@ -501,12 +501,26 @@ mutable struct ClosedTables
     # the abstract types whose members are their members by use (`closed_by_use!`), each with the types of the values the
     # runtime itself makes of it; empty in a build that did not ask
     by_use::Vector{Pair{Any,Vector{Any}}}
+    # the count of what the answers' code forgets (`closed_note_used!`)
+    counted::IdSet{Any}                      # the answers whose notes are counted
+    walked::IdSet{Any}                       # the constants' objects walked
+    walked_globals::IdSet{Any}               # the globals whose value in the image is walked
+    wide::Vector{Any}                        # the fields of objects of unknown types, each with its place
+    wide_places::IdDict{Any,Any}             # each of them, with its places
+    wide_done::Vector{Any}                   # by number in `wide`: what it has been joined with (`closed_count_wide!`)
+    unknown::IdDict{Any,Any}                 # a place that a value of a type nothing names reaches, with who makes it
+    task_functions::IdSet{Any}               # the types of the functions that a task may run, compiled in this round (`closed_task_functions!`)
+    # the code instances inferred again for their source and left out for an equal one in the cache (`compile!`): the code in
+    # the output is theirs, and it may forget what the cached one's did not
+    made_again::Vector{Any}
 end
 ClosedTables() = ClosedTables(Any[], IdDict{Any,Vector{Any}}(), 0, IdDict{Any,IdSet{Any}}(), Any[], IdDict{Any,Any}(), Any[],
                               IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
                               nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Any}(), false, false,
                               IdDict{Any,Any}(), IdDict{Any,Int}(), IdSet{MethodInstance}(),
-                              IdDict{MethodInstance,IdDict{Any,Vector{Any}}}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[])
+                              IdDict{MethodInstance,IdDict{Any,Vector{Any}}}(), IdSet{MethodInstance}(), Pair{Any,Vector{Any}}[],
+                              IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), Any[], IdDict{Any,Any}(), Any[], IdDict{Any,Any}(),
+                              IdSet{Any}(), Any[])
 const SESSION_TABLES = ClosedTables()
 
 """
@@ -515,12 +529,9 @@ The state of one closed build's check in a session (compiler §2.7, §7.6), and 
 """
 mutable struct ClosedCheck
     # the instances whose inference met an operation's call or a split, so read the program's members (where the
-    # frame's result is not cached, its nearest caller's whose result is): the notes of those that still hold are
-    # replayed at each call of a check kept between calls (`closed_check(...; keep)`)
+    # frame's result is not cached, its nearest caller's whose result is): what those whose code ended had read is dropped
+    # at each call of a check kept between calls (`closed_check(...; keep)`)
     opinsts::IdSet{MethodInstance}
-    # each such instance's notes of the results its operations' branches forget at a declared result, [R, P, ...],
-    # replayed while its code holds
-    results::IdDict{MethodInstance,Vector{Any}}
     # the code instances the check made (`setindex!(::InternalCodeCache, …)`): `closed_drop!` ends them and takes them
     # out of their instances' caches, so that the check leaves nothing in the world (traits §14.1)
     codes::Vector{Any}
@@ -561,7 +572,7 @@ mutable struct ClosedCheck
     # inference that begins with nothing gives them none either
     limited::IdSet{Any}
     function ClosedCheck(unopt::Bool)
-        c = new(IdSet{MethodInstance}(), IdDict{MethodInstance,Vector{Any}}(), Any[],
+        c = new(IdSet{MethodInstance}(), Any[],
                 unopt ? IdDict{MethodInstance,CodeInfo}() : nothing, Any[], IdDict{Any,UInt8}(), ClosedTables())
         c.reader = nothing
         c.kept = nothing

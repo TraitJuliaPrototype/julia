@@ -511,6 +511,9 @@ _declared_disjoint(@nospecialize(r), @nospecialize(T), @nospecialize(call)) = th
 # result (compiler §7.6): asserted where it returns, and named by the build's verifier, `call` the branch's call types
 _declared_wider(@nospecialize(r), @nospecialize(T), @nospecialize(call)) =
     isa(r, T) ? r : throw(TypeError(:declared, "", T, r))
+# past the branches of a closed build's split at a set (compiler §7.6): the arguments `xs`, the function first, are of the types
+# the build counted, `S`, or the call raises an error that says the build missed a member of a set in `T`, the call's types
+_split_rest(@nospecialize(S), @nospecialize(T), @nospecialize(xs...)) = ccall(:jl_split_rest, Nothing, (Any, Any, Any), S, T, xs)
 struct UndefKeywordError <: Exception
     var::Symbol
 end

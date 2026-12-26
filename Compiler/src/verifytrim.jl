@@ -19,7 +19,7 @@ using ..Compiler:
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
      IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, has_standin, declared_typename,
-     closed_drop_kept_bindings, reads_owner,
+     closed_drop_kept_bindings, reads_owner, closed_saturated_reason, closed_missed_set,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -66,6 +66,35 @@ function verify_failed_member_note(@nospecialize(stmt), codeinfo::CodeInfo, spty
             msg = Base.first(Base.replace(msg, Base.Pair('\n', ' ')), 400)
             return Base.string(": the member ", fails[i], " of ", fails[i+1], " failed its check (", msg, ")")
         end
+    end
+    return ""
+end
+
+# (in the latest world: a package's method of `print` ends no code of the verifier)
+note_text(@nospecialize(xs...)) = Core.invokelatest(Base.string, xs...)::Base.String
+
+# A call left to dispatch at a set whose members the build cannot list (compiler §7.6): the set, and why
+function verify_saturated_note(@nospecialize(stmt), codeinfo::CodeInfo, sptypes::Vector{VarState})
+    for a in (stmt::Expr).args
+        t = widenconst(argextype(a, codeinfo, sptypes))
+        why = closed_saturated_reason(t)
+        why === nothing || return note_text(": the members of `", t, "` cannot be listed: ", why...)
+    end
+    return ""
+end
+
+# Past a split's branches, a value of a known type that a method takes and that is a member of the set split at, but was not
+# counted as one (compiler §7.6): the build missed it, and its binary would raise a `MethodError` that no session raises. A
+# fault of the build, refused as such; the empty string where there is none. (A split's test that the optimizer did not fold
+# leaves its last branch at a counted member's type: no fault.)
+function verify_missed_member(interp::NativeInterpreter, types::Vector{Any})
+    for t in types
+        t isa DataType && isconcretetype(t) || return ""
+    end
+    for k in 2:length(types)
+        X = closed_missed_set(types[k], get_inference_world(interp))
+        X === nothing || return note_text("the build missed a member: a `", types[k], "` reaches a call built for the members of `", X,
+            "`, and was not counted as one. This is a fault of the build, not of the program")
     end
     return ""
 end
@@ -895,6 +924,10 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                     (i <= length(flags) && has_flag(flags[i], IR_FLAG_NO_MEMBER)) && continue
                     cmi = get_ci_mi(codeinst)
                     nm = verify_no_method(interp, stmt, codeinfo, sptypes, cmi)
+                    if isempty(nm)
+                        missed = verify_missed_member(interp, verify_call_types(stmt, codeinfo, sptypes, cmi))
+                        isempty(missed) || push!(errors, false => CallMissing(codeinst, codeinfo, sptypes, i, missed))
+                    end
                     # (its severity is set once every caller is known: `verify_attribute_no_methods!`)
                     isempty(nm) || push!(errors, true => NoMethod(CallMissing(codeinst, codeinfo, sptypes, i, nm),
                                                                   verify_call_types(stmt, codeinfo, sptypes, cmi),
@@ -962,7 +995,8 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 flags = codeinfo.ssaflags
                 (i <= length(flags) && has_flag(flags[i], IR_FLAG_OPEN_SET) &&
                  interp.mode.owner isa ClosedCheck && interp.mode.methods_final === :own) && continue
-                error = Base.string("unresolved call", verify_failed_member_note(stmt, codeinfo, sptypes))
+                error = Base.string("unresolved call", verify_failed_member_note(stmt, codeinfo, sptypes),
+                                    verify_saturated_note(stmt, codeinfo, sptypes))
             end
             extyp = argextype(SSAValue(i), codeinfo, sptypes)
             if extyp === Union{}

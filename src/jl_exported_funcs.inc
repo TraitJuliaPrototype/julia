@@ -441,6 +441,7 @@
     XX(jl_spawn) \
     XX(jl_specializations_get_linfo) \
     XX(jl_specializations_lookup) \
+    XX(jl_split_rest) \
     XX(jl_static_show) \
     XX(jl_safe_static_show) \
     XX(jl_static_show_func_sig) \
