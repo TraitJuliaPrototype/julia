@@ -1623,10 +1623,12 @@ function closed_note_used!(codeinfos::Vector{Any})
             end
         end
     end
-    # the value the image holds in each global the code reads, also where an `__init__` assigns it: that may read it first, or not assign it (asked in
-    # the latest world: in the compiler's own no global of a package or of the program exists)
+    # the value the image holds in each global the code reads, also where an `__init__` assigns it: that may read it first, or not assign it. A check
+    # knows no image's value of a global that the program's start assigns: the start of its own session has assigned it (its streams). (Asked in the
+    # latest world: in the compiler's own no global of a package or of the program exists)
+    check = closed_active() isa ClosedCheck
     for (gr, P) in t.globals_read
-        gr in t.walked_globals && continue
+        (gr in t.walked_globals || check && gr in t.globals_at_startup) && continue
         push!(t.walked_globals, gr)
         gr = gr::GlobalRef
         Core.invokelatest(isdefinedglobal, gr.mod, gr.name) && closed_note_constant!(Core.invokelatest(getglobal, gr.mod, gr.name), P)

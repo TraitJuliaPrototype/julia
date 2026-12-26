@@ -966,8 +966,7 @@ closed_field_site(T::DataType, i::Int) = closed_site(T, i, fieldtype(T, i))
 
 # A global variable is a place (compiler §7.6): its binding, the one its module declares (a name imported is its owner's
 # binding), named by the owner's `GlobalRef` (a binding itself would print its backedges), typed by its declared type. Its values are those the output's code stores there, and the value the image
-# holds where no code run at the program's start assigns it: a global an `__init__` assigns is made again when the
-# program starts, and the build's own value never reaches the program.
+# holds, also where code run at the program's start assigns the global: it may read it before, or not assign it (`closed_note_used!`).
 # the globals the build's script assigned, with the value it left, set by the build's driver from the values before and
 # after the script ran: where one is a global the program's start assigns again, the build warns
 # the global a name `s` in `m` stands for, where it is a variable (no constant): its owner's `GlobalRef`, with its
