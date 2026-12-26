@@ -30,6 +30,25 @@ and inference must be triggered via `typeinf_ext_toplevel` with source mode `SOU
 """
 abstract type AbstractInterpreter end
 
+"""
+    at_interp(f)
+    @at_interp known f(args...)
+
+`f`, for a call with the interpreter of a frame or of a queue, which has no known type to the code that works through
+them: `at_interp(f)(frame.interp, ...)`. Such a call is dispatched whatever inference finds, so inference does not
+follow it. Followed, it would infer the whole compiler once more for `::AbstractInterpreter`, and a package that adds an
+interpreter, as REPL does, would end that code and the compiler's own that reaches it.
+
+Mostly the frame's interpreter is of the caller's own type. `@at_interp i isa typeof(interp) f(i, ...)` calls `f` as it
+is then, so that inference from `typeinf` at a package's interpreter reaches the compiler it runs, which the package's
+image takes, and through `at_interp` where it is not.
+"""
+at_interp(@nospecialize f) = compilerbarrier(:type, f)
+macro at_interp(known, call)
+    followed = Expr(:call, :(at_interp($(call.args[1]))), call.args[2:end]...)
+    return esc(:(if $known; $call; else; $followed; end))
+end
+
 abstract type AbstractLattice end
 
 struct InvalidIRError <: Exception end

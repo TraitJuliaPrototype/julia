@@ -171,11 +171,12 @@ function code_warntype(io::IO, arginfo::ArgInfo;
         return nothing
     end
     tt = arginfo.tt
-    matches = findall(tt, Base.Compiler.method_table(interp))
+    # (Julia's own interpreter runs in the compiler's world: in the session's, its code is ended by a package's interpreter)
+    matches = Base.invoke_interp_compiler(interp, :_findall_matches, interp, tt)
     matches === nothing && Base.raise_match_failure(:code_warntype, tt)
     for match in matches.matches
         match = match::Core.MethodMatch
-        src = Base.Compiler.typeinf_code(interp, match, optimize)
+        src = Base.invoke_interp_compiler(interp, :typeinf_code, interp, match, optimize)
         mi = Base.Compiler.specialize_method(match)
         mi.def isa Method && (nargs = (mi.def::Method).nargs)
         print_warntype_mi(io, mi)
@@ -203,6 +204,11 @@ const OC_MISMATCH_WARNING =
 """
 
 # Printing code representations in IR and assembly
+
+function infer_code(mi::Core.MethodInstance, world::UInt)
+    interp = Base.Compiler.NativeInterpreter(world)
+    return Base.invoke_interp_compiler(interp, :typeinf_code, interp, mi, true)
+end
 
 function _dump_function(arginfo::ArgInfo, native::Bool, wrapper::Bool,
                         raw::Bool, dump_module::Bool, syntax::Symbol,
@@ -249,7 +255,7 @@ function _dump_function(arginfo::ArgInfo, native::Bool, wrapper::Bool,
         if isempty(str)
             # if that failed (or we want metadata), use LLVM to generate more accurate assembly output
             if arginfo.oc === nothing
-                src = Base.Compiler.typeinf_code(Base.Compiler.NativeInterpreter(world), mi, true)
+                src = infer_code(mi, world)
             else
                 src, rt = Base.get_oc_code_rt(nothing, arginfo.oc, arginfo.tt, true)
             end
@@ -258,7 +264,7 @@ function _dump_function(arginfo::ArgInfo, native::Bool, wrapper::Bool,
         end
     else
         if arginfo.oc === nothing
-            src = Base.Compiler.typeinf_code(Base.Compiler.NativeInterpreter(world), mi, true)
+            src = infer_code(mi, world)
         else
             src, rt = Base.get_oc_code_rt(nothing, arginfo.oc, arginfo.tt, true)
         end
