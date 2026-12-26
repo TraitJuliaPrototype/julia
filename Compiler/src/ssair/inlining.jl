@@ -2130,7 +2130,7 @@ function assemble_inline_todo!(ir::IRCode, state::InliningState)
             continue
         end
         if isa(info, CallableCallInfo)
-            handle_callable_call!(ir, idx, stmt, info, sig, state)
+            handle_callable_call!(todo, ir, idx, stmt, info, sig, state)
             continue
         end
 
@@ -2257,9 +2257,25 @@ callable_kind(sig::Signature) =
     called_for_effect(widenconst(sig.ft), sig.argtypes) ? IR_FLAG_TRUSTED_FOR_EFFECT : IR_FLAG_TRUSTED_CALLABLE
 
 # A call of a value known as `Callable{A, S}` (compiler §7.4): its arguments checked against `A`
-# (`MethodError`), then the dynamic call, its result asserted to `S`.
-function handle_callable_call!(ir::IRCode, idx::Int, stmt::Expr, info::CallableCallInfo, sig::Signature, state::InliningState)
+# (`MethodError`), then the dynamic call, its result asserted to `S`. Where the arguments are of `A` the call goes
+# through a split's table (§7.3), as an operation's does past its candidates: the arguments and the result are not boxed.
+function handle_callable_call!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, stmt::Expr, info::CallableCallInfo,
+                               sig::Signature, state::InliningState)
     inst = ir[SSAValue(idx)]
+    if info.A === nothing && !info.open && !closed_build(state.interp) && CALLABLE_CALL[] !== nothing
+        C = Core.apply_type(CALLABLE_CALL[], info.rt)::DataType
+        if isdefined(C, :instance)
+            c = C.instance
+            argtypes = Any[Const(c), sig.argtypes...]
+            table = split_fallback_table(Signature(c, C, argtypes), info.rt, false)
+            atype = argtypes_to_type(argtypes)
+            if table !== nothing && atype isa DataType
+                inst[:stmt] = Expr(:call, QuoteNode(c), stmt.args...)
+                push!(todo, idx=>UnionSplit(false, false, atype, InliningCase[], info.rt, table))
+                return nothing
+            end
+        end
+    end
     if info.A !== nothing
         check = Expr(:call, GlobalRef(Core, :_callable_argcheck), stmt.args[1], info.A, stmt.args[2:end]...)
         insert_node!(ir, SSAValue(idx), NewInstruction(check, Nothing, NoCallInfo(), inst[:line], nothing))

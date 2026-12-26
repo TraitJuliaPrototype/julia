@@ -17,6 +17,8 @@ defined the target; `nothing` before. The
 inliner reads it here: it runs in the compiler's world, which precedes Base's definitions.
 """
 const SPLIT_TARGET = RefValue{Any}(nothing)
+"Base's `_CallableCall`, the call of a function known only by its signature as a split's table takes it, set as `SPLIT_TARGET` is."
+const CALLABLE_CALL = RefValue{Any}(nothing)
 
 """
 A split table's state: pairs (type address, pointer) by open addressing in `kv` (0 is empty), the

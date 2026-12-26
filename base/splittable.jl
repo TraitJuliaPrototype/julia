@@ -10,6 +10,7 @@
 
 # the compiler reads the target here, not by a binding of Base it would look up in its own world
 Compiler.SPLIT_TARGET[] = _SplitTarget
+Compiler.CALLABLE_CALL[] = _CallableCall
 
 "The `:caller_world` pointer to the target for type `T` of a split table's call (`f` of type `F`, arguments `A` at the site, result `R`)."
 @generated function _split_pointer(::Type{F}, ::Type{T}, ::Type{R}, ::Type{A}) where {F,T,R,A}

@@ -21,3 +21,13 @@ for n in 0:Compiler.MAX_SPLIT_TABLE_ARGS
         ((f::F)(x::T, $(typed...)))::R
 end
 
+"""
+The call of a function known only by its signature `Callable{A, S}` (compiler §7.4), as a split's table takes it: a
+function whose first argument is the function called, so that one table holds each function met at the signature. Its
+result is checked against `S` as a box's call checks it (traits §9); at `Nothing` the call is for its effect.
+"""
+struct _CallableCall{S} end
+for n in 0:Compiler.MAX_SPLIT_TABLE_ARGS
+    local as = Any[_SPLIT_TARGET_ARGS[k] for k in 1:n]
+    @eval (::_CallableCall{S})(f, $(as...)) where {S} = (r = f($(as...)); S === Nothing ? nothing : Core._callable_result(r, S)::S)
+end
