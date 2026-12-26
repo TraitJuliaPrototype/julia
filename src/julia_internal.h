@@ -484,9 +484,9 @@ void jl_call_module_end_hook(jl_module_t *m);
 // `__init__` runs where any process loads it, also one that writes an output that is not incremental
 #define JL_MODULE_LIBRARY 128
 // The module's package check passed (compiler §2.7), a bit a submodule does not take either: the code of the methods it
-// has by then asks nothing when it runs. A method defined in it later is marked (`JL_METHOD_AFTER_CHECK`)
+// has by then asks nothing when it runs. A method defined in it later is marked (`JL_METHOD_UNCHECKED`)
 #define JL_MODULE_CHECKED 8
-#define JL_METHOD_AFTER_CHECK 16 // a bit of `jl_method_t.facts`
+#define JL_METHOD_UNCHECKED 16 // a bit of `jl_method_t.facts`
 void jl_run_library_initializer(jl_module_t *m);
 extern jl_array_t *jl_declared_memberships JL_GLOBALLY_ROOTED; // this session's, for images (datatype.c)
 extern jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED; // the sets' candidates (datatype.c)
