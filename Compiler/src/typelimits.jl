@@ -410,9 +410,9 @@ end
     typeb === Union{} && return typea
     typea === typeb && return typea
 
-    suba = ⊑(lattice, typea, typeb)
+    suba = covers(lattice, typeb, typea)
     suba && issimplertype(lattice, typeb, typea) && return typeb
-    subb = ⊑(lattice, typeb, typea)
+    subb = covers(lattice, typea, typeb)
     suba && subb && return typea
     subb && issimplertype(lattice, typea, typeb) && return typea
     return nothing
@@ -452,8 +452,8 @@ end
         causesb = typeb.causes
         typea = typea.typ
         typeb = typeb.typ
-        suba = ⊑(lattice, typea, typeb)
-        subb = ⊑(lattice, typeb, typea)
+        suba = covers(lattice, typeb, typea)
+        subb = covers(lattice, typea, typeb)
 
         # Approximated types are lattice equal. Merge causes.
         if suba && subb
@@ -476,7 +476,7 @@ end
         causes = typea.causes
         typea = typea.typ
 
-        suba = ⊑(lattice, typea, typeb)
+        suba = covers(lattice, typeb, typea)
         if suba
             issimplertype(lattice, typeb, typea) && return typeb
             # `typea` was narrower than `typeb`. Whatever tmerge produces,
@@ -484,7 +484,7 @@ end
             # causes.
             causes = nothing
         end
-        subb = ⊑(lattice, typeb, typea)
+        subb = covers(lattice, typea, typeb)
     end
 
     suba && subb && return LimitedAccuracy(typea, causes)
@@ -818,13 +818,13 @@ end
             ijname = tname_intersect(typenames[i], typenames[j])
             if !(ijname === nothing)
                 tj = types[j]
-                if ti <: tj
+                if subtype_declared(ti, tj)
                     types[i] = Union{}
                     typenames[i] = Any.name
                     simplify[i] = false
                     simplify[j] = true
                     break
-                elseif tj <: ti
+                elseif subtype_declared(tj, ti)
                     types[j] = Union{}
                     typenames[j] = Any.name
                     simplify[j] = false
@@ -941,22 +941,22 @@ function tuplemerge(a::DataType, b::DataType)
                 #   `tuplemerge(Tuple{Int}, Tuple{String}, Tuple{Int, String})`
                 #   c.f. tname_intersect in the algorithm above
                 hasfree = has_free_typevars(ti)
-                if hasfree || !(ti <: tail)
-                    if !hasfree && tail <: ti
+                if hasfree || !subtype_declared(ti, tail)
+                    if !hasfree && subtype_declared(tail, ti)
                         tail = ti # widen to ti
                     else
                         uw = unwrap_unionall(tail)
                         if uw isa DataType && tail <: uw.name.wrapper
                             # widen tail to wrapper(tail)
                             tail = uw.name.wrapper
-                            if !(ti <: tail)
+                            if !subtype_declared(ti, tail)
                                 #assert !(tail <: ti)
                                 uw = unwrap_unionall(ti)
                                 if uw isa DataType && ti <: uw.name.wrapper
                                     # widen ti to wrapper(ti)
                                     ti = uw.name.wrapper
                                     #assert !(ti <: tail)
-                                    if tail <: ti
+                                    if subtype_declared(tail, ti)
                                         tail = ti
                                     else
                                         tail = Any # couldn't find common super-type
