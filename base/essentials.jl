@@ -1223,11 +1223,12 @@ _no_option(@nospecialize T) = (@noinline;
     throw(ArgumentError(LazyString("Option{", T, "}: `T` is the type of a value that is there, so it may not hold `missing` itself"))))
 ismissing(x::Option) = x.held === missing
 
-# An `Option` compared with any other value, asked by the fallbacks of `==`, `<` and `<=`: as methods of those functions
+# An `Option` compared with any other value, asked by the fallbacks of `==`, `isequal`, `<` and `<=`: as methods of those functions
 # (`==(::Option, ::Any)`) they would match every call at an `Any`, and Julia would know less of plain code's.
 _option_equal(x, y) =
     (x isa Option ? (a = x.held; y isa Option ? (b = y.held; a === missing ? b === missing : b !== missing && a == b) : a !== missing && a == y) :
                     (b = (y::Option).held; b !== missing && x == b))::Bool
+_option_isequal(x, y) = isequal(x isa Option ? x.held : x, y isa Option ? y.held : y)::Bool
 _option_order(f, x, y) =
     (x isa Option ? (a = x.held; a === missing ? Option{Bool}(missing) : Option{Bool}(f(a, y))) :
                     (b = (y::Option).held; b === missing ? Option{Bool}(missing) : Option{Bool}(f(x, b))))::Option{Bool}

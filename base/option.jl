@@ -29,7 +29,7 @@ map(f, x::Option{T}) where {T} = (S = promote_op(f, T); v = x.held; Option{S}(v 
 ==(a::Option, b::Option) = _option_equal(a, b)
 ==(a::Option, ::Missing) = ismissing(a)
 ==(::Missing, b::Option) = ismissing(b)
-isequal(a::Option, b::Option) = isequal(a.held, b.held)::Bool
+isequal(a::Option, b::Option) = _option_isequal(a, b)
 isequal(a::Option, ::Missing) = ismissing(a)
 isequal(::Missing, b::Option) = ismissing(b)
 hash(x::Option, h::UInt) = hash(x.held, h)::UInt
