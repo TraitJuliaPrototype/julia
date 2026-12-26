@@ -51,8 +51,8 @@ closed_place_of(s::ClosedSite, @nospecialize(T)) = closed_site_typed(T) ? s : cl
 
 """
 How the code computes the type of an object that it makes at a type that is not concrete: `family{params...}`, where a parameter is a
-constant (`Const`), another such type, the type of each value at a place (`ClosedSite`), or what the variable `var` is where a value at
-the place `at` is taken as `T` (a method's static parameter). `family` is `nothing` for a type computed otherwise.
+constant (`Const`), another such type, or taken from each value at the place `at` that the code can have there (`T`, a tuple of its one type): the value's
+type (`var` is `nothing`), or what the variable `var` of `T` is for it (a method's static parameter). `family` is `nothing` for a type computed otherwise.
 """
 struct MadeType
     family::Any
@@ -61,7 +61,7 @@ end
 struct MadeParameter
     at::ClosedSite
     T::Any
-    var::TypeVar
+    var::Union{TypeVar,Nothing}
 end
 
 function forgotten_of(x::Union{CodeInstance,InferenceResult})
@@ -746,7 +746,7 @@ function forgotten_type_of!(r::ForgottenReader, w::WideField, n::RefValue{Int}, 
     isconcretetype(T) && !(T <: Type) && return Const(T)
     P = forgotten_site!(r, w, (n.x += 1), Any)
     forgotten_value!(r, x, P)
-    return P
+    return MadeParameter(P::ClosedSite, Tuple{T}, nothing)
 end
 # how the code computes the type `x`, or a parameter of one (`MadeType`); `nothing` where this does not follow it
 function forgotten_made_type!(r::ForgottenReader, w::WideField, n::RefValue{Int}, @nospecialize(x))
@@ -1413,16 +1413,18 @@ function closed_made_types!(a::ClosedArrivals, @nospecialize(x), done::BitSet)
         return Ts
     end
     t = closed_tables()
-    for b in closed_arrivals!(a, x isa MadeParameter ? x.at : x)
+    x = x::MadeParameter
+    for b in closed_arrivals!(a, x.at)
         b == 0 && return nothing
         if iseven(b)
             T = t.used_types[b >> 1]
+            hasintersect(Tuple{T}, x.T) || continue      # (it reaches the place by another path of the count, and is no value of this code's)
             T <: Type && return nothing
-            x isa MadeParameter && (T = closed_parameter_of(T, x); T === nothing && return nothing)
+            x.var === nothing || (T = closed_parameter_of(T, x); T === nothing && return nothing)
             push!(out, T)
         else
             y = t.wide[b >> 1]::Pair{Any,Any}
-            y.second isa MadeType || continue
+            y.second isa MadeType && hasintersect(Tuple{(y.first::WideField).object}, x.T) || continue
             b in done || (push!(done, b); closed_name_object!(a, y, done))
             haskey(t.unknown, closed_objects_place(y.first)) && return nothing
         end
