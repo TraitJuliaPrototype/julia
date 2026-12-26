@@ -312,7 +312,7 @@ which are judged as one: an edge to a member counts, whether it names the member
 MethodInstance. Another CodeInstance of the same MethodInstance is judged by its bit. Any other callee
 named by its MethodInstance alone is outside the class: its backedge carries whatever code it gets.
 An absence edge (the signature of `Core.implements` at a pair, compiler §4.8) needs nothing more: only
-a membership of the pair, by an owner of the trait or the type or by a pirate, breaks it (facts §10). An edge that names a Method alone names no code; the call's own signature decides. An invoke at a declared signature is
+a membership of the pair, by an owner of the trait or the type or by a pirate, breaks it (facts §10). A recorded lookup is judged at the call's own signature. An edge that names a Method alone names no code. An invoke at a declared signature is
 not gated; a binding edge is not a dispatch.
 """
 function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any}})
@@ -326,17 +326,14 @@ function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any
             is_own(own, e) || is_membership_mi(e) || return false
         end
     end
-    # a call recorded by its lookup that names a match by its Method alone (a recursion into an instance wider than the call,
-    # a call inference did not follow): no callee among the edges says the call's signature, so it is judged itself
+    # a call recorded by its lookup rests on it at the call's own signature, whatever the list names: the match's code can
+    # be at a fact where the call is not, and a match named by its Method alone says no signature
     i = 1
     while i < length(edges)
         n = edges[i]
         n isa Int || (i += 1; continue)
-        sig, last = edges[i+1], i + 1 + abs(n)
-        for j in i+2:last
-            edges[j] isa Method && !(is_fact_sig(sig) || is_absence_sig(sig)) && return false
-        end
-        i = last + 1
+        is_fact_sig(edges[i+1]) || is_absence_sig(edges[i+1]) || return false
+        i += 2 + abs(n)
     end
     for (invokesig, item) in ForwardToBackedgeIterator(edges)
         if item isa Core.Binding
@@ -357,49 +354,59 @@ function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any
 end
 
 """
-The code instances of an inference cycle's members, for each policy (compiler §2.4), by instance. A member that no cache
-keeps is left out: the cache has other code for its instance, or none.
+The code instances of an inference cycle's members, for each policy (compiler §2.4) by instance, and by method.
 """
 struct CycleCode
     plain::IdDict{MethodInstance,CodeInstance}
     facts::IdDict{MethodInstance,CodeInstance}
+    methods::IdDict{Method,Vector{MethodInstance}}
 end
 function CycleCode(frames::Vector{AbsIntState}, cycleid::Int)
-    code = CycleCode(IdDict{MethodInstance,CodeInstance}(), IdDict{MethodInstance,CodeInstance}())
+    code = CycleCode(IdDict{MethodInstance,CodeInstance}(), IdDict{MethodInstance,CodeInstance}(), IdDict{Method,Vector{MethodInstance}}())
     for frameid = cycleid:length(frames)
         frame = frames[frameid]::InferenceState
-        result = frame.result
-        isdefined(result, :ci) && is_cached(frame) || continue
-        (facts_mode(frame.interp) ? code.facts : code.plain)[result.linfo] = result.ci
+        mi, result = frame.linfo, frame.result
+        isdefined(result, :ci) && mi.def isa Method || continue
+        (facts_mode(frame.interp) ? code.facts : code.plain)[mi] = result.ci
+        insts = get!(Vector{MethodInstance}, code.methods, mi.def)
+        contains_is(insts, mi) || push!(insts, mi)
     end
     return code
 end
+# whether `interp`'s code reaches `mi`'s by facts (`return_type`'s run-time interpreter infers every method plainly)
+reaches_facts(::AbstractInterpreter, ::MethodInstance) = false
+reaches_facts(interp::NativeInterpreter, mi::MethodInstance) = interp.mode.policy === :method && mi_policy_facts_at(mi, interp.facts)
+cycle_code(interp::AbstractInterpreter, cycle::CycleCode, mi::MethodInstance) =
+    get(reaches_facts(interp, mi) ? cycle.facts : cycle.plain, mi, nothing)
 
 """
-An edge that names a callee by its MethodInstance alone names the callee's CodeInstance where one exists
-when the caller finishes (compiler §3.2): inference had no CodeInstance for the callee where it reached the
-call (a recursion through it, a limited inference). The CodeInstance is that of the policy the caller's call
-reaches: the caller's own (`own`), a member's of its inference cycle (`cycle`), or one in the cache, valid in the
-caller's worlds. The backedge is the same, on the instance: a definition that changes dispatch at the callee ends the
-caller as before; of the callee's code, only the CodeInstance named ends it. So where the plain code of a cycle's member
-ends, the cycle's code by facts, which does not rest on it, holds. A membership's instance and an interpreter of no
-policy are left as they are.
+An edge that does not name the callee's code names it where it exists when the caller finishes (compiler §3.2): inference
+had no CodeInstance for the callee where it reached the call (a recursion through it, a limited inference).
+
+An edge that names the callee by its MethodInstance names the CodeInstance of the policy the caller's call reaches: the
+caller's own (`own`), a member's of its inference cycle (`cycle`), or one in the cache, valid in the caller's worlds. The
+backedge is the same, on the instance: a definition that changes dispatch at the callee ends the caller as before; of the
+callee's code, only the CodeInstance named ends it. So where the plain code of a cycle's member ends, the cycle's code by
+facts, which does not rest on it, holds. A membership's instance and an interpreter of no policy are left as they are.
+
+A lookup or an `invoke` that names a match by its Method alone names the code of the cycle's member that it reached: the
+caller used the member's result, and an edge to a Method leads to no code (`name_cycle_methods`).
 """
 function name_callee_code(interp::AbstractInterpreter, caller::MethodInstance, own::Union{Nothing,CodeInstance}, edges::SimpleVector,
                           worlds::WorldRange, cycle::Union{Nothing,CycleCode} = nothing)
+    cycle === nothing || (edges = name_cycle_methods(interp, own, edges, cycle))
     interp isa NativeInterpreter && (interp.mode.policy === :method || interp.mode.owner === :plain_rt) || return edges
     out = nothing
     for i in 1:length(edges)
         e = edges[i]
         e isa MethodInstance || continue
         (!(e.def isa Method) || is_membership_mi(e)) && continue
-        # (`return_type`'s run-time interpreter infers every method plainly)
-        facts = interp.mode.policy === :method && mi_policy_facts_at(e, interp.facts)
+        facts = reaches_facts(interp, e)
         ci = nothing
         if e === caller && facts === interp.facts
             ci = own
         else
-            cycle === nothing || (ci = get(facts ? cycle.facts : cycle.plain, e, nothing))
+            cycle === nothing || (ci = cycle_code(interp, cycle, e))
             if ci === nothing
                 policy = interp.mode.policy === :method ? Cint(facts) : code_policy(interp)
                 ci = get(WorldView(InternalCodeCache(cache_owner(interp), cache_policy(interp, policy)), worlds), e, nothing)
@@ -408,6 +415,43 @@ function name_callee_code(interp::AbstractInterpreter, caller::MethodInstance, o
         ci isa CodeInstance || continue
         out === nothing && (out = Any[edges...])
         out[i] = ci
+    end
+    return out === nothing ? edges : Core.svec(out...)
+end
+
+function name_cycle_methods(interp::AbstractInterpreter, own::Union{Nothing,CodeInstance}, edges::SimpleVector, cycle::CycleCode)
+    out = nothing
+    i = 1
+    while i < length(edges)
+        e = edges[i]
+        if e isa Int
+            lo, hi = i + 2, i + 1 + abs(e)
+        elseif e isa Type
+            lo = hi = i + 1
+        else
+            i += 1
+            continue
+        end
+        sig = e isa Int ? edges[i+1] : e
+        for j = lo:hi
+            m = edges[j]
+            m isa Method && haskey(cycle.methods, m) || continue
+            named = false
+            for mi in cycle.methods[m]
+                ci = cycle_code(interp, cycle, mi)
+                (ci === nothing || ci === own || typeintersect(mi.specTypes, sig) === Bottom) && continue
+                out === nothing && (out = Any[edges...])
+                if !named
+                    out[j] = ci
+                    named = true
+                else    # one more member of the same method that the call can have reached: the same edge once more
+                    n = length(out)
+                    append!(out, edges[i:hi])
+                    out[n + 1 + j - i] = ci
+                end
+            end
+        end
+        i = hi + 1
     end
     return out === nothing ? edges : Core.svec(out...)
 end
