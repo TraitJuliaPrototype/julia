@@ -5605,6 +5605,8 @@ function closed_callable_split(interp::AbstractInterpreter, @nospecialize(ft), @
         n += 1
     end
     n <= MAX_CLOSED_MEMBERS || return nothing
+    # (what is counted, for the split's last branch: `split_counted_types`)
+    closed_tables().member_unions[ft] = (U, n)
     U !== Union{} && closed_box_object(arginfo, 1, sv) && (U = closed_drop_boxes(U))
     if U === Union{}
         # a package's check (§2.7): the call at its declared signature's result, `S`, as an operation's call

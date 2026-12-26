@@ -307,6 +307,26 @@ CFI_NORETURN
 
 #endif
 
+// The types of the functions that a closed build counted as a task's (`closed_task_functions!`, compiler §7.6), a `svec`; kept by the image
+// (staticdata.c). NULL in every other image
+jl_value_t *jl_task_functions JL_GLOBALLY_ROOTED = NULL;
+
+JL_DLLEXPORT void jl_set_task_functions(jl_value_t *types)
+{
+    jl_task_functions = jl_as_global_root(types, 1);
+}
+
+static void check_task_function(jl_value_t *T)
+{
+    for (size_t i = 0; i < jl_svec_len(jl_task_functions); i++) {
+        if (jl_svecref(jl_task_functions, i) == T)
+            return;
+    }
+    // (the build's own process still compiles)
+    if (!jl_generating_output())
+        jl_missed_member(T, NULL, NULL);
+}
+
 /* Rooted by the base module */
 static _Atomic(jl_value_t*) task_done_hook_func JL_GLOBALLY_ROOTED = NULL;
 
@@ -1285,6 +1305,8 @@ CFI_NORETURN
         res = ct->result;
     }
     else {
+        if (jl_task_functions != NULL)
+            check_task_function((jl_value_t*)jl_typeof(ct->start));
         JL_TRY {
             if (ptls->defer_signal) {
                 ptls->defer_signal = 0;

@@ -1,7 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import ..Compiler: verify_typeinf_trim, NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
-    threads_deferred_call_type, is_threads_call_def
+    threads_deferred_call_type, is_threads_call_def, opaque_closure_instance
 
 using ..Compiler:
      # operators
@@ -1040,9 +1040,12 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 end
             end
         elseif isexpr(stmt, :new_opaque_closure)
-            error = "unresolved opaque closure"
-            # TODO: check that this opaque closure has a valid signature for possible codegen and code defined for it
-            warn = true
+            # (its code is named where it is made, or compiled when the program runs, which a binary cannot: `get_oc_function`)
+            mi = opaque_closure_instance(stmt, codeinfo, sptypes)
+            ci = mi === nothing ? nothing : get(caches, mi, nothing)
+            ub = argextype(stmt.args[3], codeinfo, sptypes)
+            ci isa CodeInstance && ub isa Const && ci.rettype === ub.val && continue
+            error = mi === nothing ? "unresolved opaque closure: it captures a value whose type is not known where it is made" : "unresolved opaque closure"
         end
         if !isempty(error)
             push!(errors, warn => CallMissing(codeinst, codeinfo, sptypes, i, error))

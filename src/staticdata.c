@@ -121,7 +121,7 @@ extern "C" {
 // TODO: put WeakRefs on the weak_refs list during deserialization
 // TODO: handle finalizers
 
-#define NUM_TAGS    12
+#define NUM_TAGS    13
 
 // An array of special references that need to be restored from the sysimg
 static void get_tags(jl_value_t **tags[NUM_TAGS])
@@ -145,6 +145,8 @@ static void get_tags(jl_value_t **tags[NUM_TAGS])
     // the split tables' miss: code compiled once reaches it before Base's __init__ runs, and while
     // an image is generated, when no __init__ runs (compiler §7.3)
     INSERT_TAG(jl_split_table_miss_func);
+    // the functions a closed build's program may run as a task (compiler §7.6)
+    INSERT_TAG(jl_task_functions);
     // n.b. must update NUM_TAGS when you add something here
 #undef INSERT_TAG
     assert(i == NUM_TAGS - 1);

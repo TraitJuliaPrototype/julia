@@ -434,6 +434,7 @@
     XX(jl_set_sysimg_so) \
     XX(jl_set_task_tid) \
     XX(jl_set_task_threadpoolid) \
+    XX(jl_set_task_functions) \
     XX(jl_set_typeinf_func) \
     XX(jl_set_zero_subnormals) \
     XX(jl_sigatomic_begin) \
