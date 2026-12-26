@@ -254,7 +254,7 @@ for (mask, fs) in ((0x01, (setproperty!, setindex!, getproperty, propertynames, 
     end
 end
 
-# --- Julia's own containers (traits §10.4): one row per form of a call, at `Array`, `Dict`, `Set` and `Tuple` themselves,
+# --- Julia's own containers (traits §10.4): one row per form of a call, at `Array`, `Dict` and `Set` themselves,
 # where no package has a method of its own. A row states the result and what it asks of the arguments. Where an argument
 # does not count (above) and its place is the container's own variable, the function converts it (`push!(v, x)` stores
 # `convert(T, x)`), so a value that `convert` is stated to take to `T` stands there too; the check asks that.
@@ -282,13 +282,12 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     end
     _declare_base(getindex,        (Array{T,N}, Vararg{Index}),         T,              (T, N), @__LINE__)
     _declare_base(getindex,        (Vector{T}, Some),                   Vector{T},      (T,),   @__LINE__)
-    _declare_base(getindex,        (Type{T}, Vararg{T}),                Vector{T},      (T,),   @__LINE__)
     _declare_base(setindex!,       (Array{T,N}, T, Vararg{Index}),      Array{T,N},     (T, N), @__LINE__)
     _declare_base(iterate,         (Array{T,N},),                       Union{Nothing, Tuple{T, Int}}, (T, N), @__LINE__)
     _declare_base(iterate,         (Array{T,N}, Int),                   Union{Nothing, Tuple{T, Int}}, (T, N), @__LINE__)
     _declare_base(indexed_iterate, (Array{T,N}, Int),                   Tuple{T, Int},  (T, N), @__LINE__)
     _declare_base(indexed_iterate, (Array{T,N}, Int, Int),              Tuple{T, Int},  (T, N), @__LINE__)
-    _declare_base(length,          (Union{Array, Dict, Set, Tuple},),   Int,            (),     @__LINE__)
+    _declare_base(length,          (Union{Array, Dict, Set},),          Int,            (),     @__LINE__)
     _declare_base(size,            (Array{T,N},),                       NTuple{N, Int}, (T, N), @__LINE__)
     _declare_base(size,            (Array, Integer),                    Int,            (),     @__LINE__)
     _declare_base(first,           (Vector{T},),                        T,              (T,),   @__LINE__)
