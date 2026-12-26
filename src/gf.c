@@ -8934,52 +8934,69 @@ JL_DLLEXPORT jl_value_t *jl_invoke_oc(jl_value_t *F, jl_value_t **args, uint32_t
     return ret;
 }
 
-// A method-cache entry whose signature has only concrete types and `Any` (no varargs, no type
-// variables, no `Type{}` or kinds), no guard signatures, and a simple signature implied by it holds for every type at its `Any`
-// positions: Julia gives an entry guard signatures where a more specific method intersects it. The
-// per-call-site cache can hold it as it is, matched with `Any` as a wildcard (`sig_match_any`):
-// `setindex!(::Array{Any}, @nospecialize(x), ::Int)` at a site that sees 16 value types took 163 ns,
-// thrashing the site's four exact entries.
-static int call_cache_any_ok(jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
+// The per-call-site cache holds a method-cache entry as it is, for every call its signature matches.
+// An entry with no guard signatures is right for each of them: Julia gives an entry guards where a more
+// specific method intersects it. So all that decides is whether the match is cheap (`sig_match_site`).
+// It is at a concrete type (a kind too), at `Any`, `Tuple`, `Type` and `Function`, at `Type{X}` by
+// identity (a constructor's callee), and at a tail `Vararg{Any}` (a builtin called as a value).
+static int site_decl_ok(jl_value_t *p) JL_NOTSAFEPOINT
 {
-    if (entry->isleafsig || entry->va || !entry->issimplesig || entry->guardsigs != jl_emptysvec)
+    return p == (jl_value_t*)jl_any_type || p == (jl_value_t*)jl_anytuple_type || p == (jl_value_t*)jl_type_type ||
+           p == (jl_value_t*)jl_function_type || jl_is_type_type(p) || jl_is_concrete_type(p);
+}
+
+static int site_cache_ok(jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
+{
+    if (entry->guardsigs != jl_emptysvec || !jl_is_datatype(entry->sig))
         return 0;
     jl_svec_t *ps = entry->sig->parameters;
-    if (entry->simplesig != (void*)jl_nothing) {
-        // the method cache matches the simple signature too: it must be implied by the signature
-        // (each of its parameters `Any` or the signature's own), so that matching the signature is enough
-        jl_svec_t *ss = ((jl_tupletype_t*)entry->simplesig)->parameters;
-        if (jl_svec_len(ss) != jl_svec_len(ps))
+    size_t n = jl_svec_len(ps), np = n - entry->va;
+    if (entry->va && (jl_vararg_kind(jl_svecref(ps, np)) != JL_VARARG_UNBOUND ||
+                      jl_unwrap_vararg(jl_svecref(ps, np)) != (jl_value_t*)jl_any_type))
+        return 0;
+    for (size_t i = 0; i < np; i++)
+        if (!site_decl_ok(jl_svecref(ps, i)))
             return 0;
-        for (size_t i = 0; i < jl_svec_len(ss); i++) {
-            jl_value_t *q = jl_svecref(ss, i);
-            if (q != (jl_value_t*)jl_any_type && q != jl_svecref(ps, i))
+    if (entry->simplesig != (void*)jl_nothing) {
+        // the method cache matches the simple signature too: the signature must imply it
+        jl_svec_t *ss = ((jl_tupletype_t*)entry->simplesig)->parameters;
+        if (jl_svec_len(ss) != n)
+            return 0;
+        for (size_t i = 0; i < n; i++) {
+            jl_value_t *p = jl_svecref(ps, i), *q = jl_svecref(ss, i);
+            if (q != (jl_value_t*)jl_any_type && q != p && !(jl_is_type_type(p) && q == jl_typeof(jl_tparam0(p))))
                 return 0;
         }
     }
-    int anyany = 0;
-    for (size_t i = 0; i < jl_svec_len(ps); i++) {
-        jl_value_t *p = jl_svecref(ps, i);
-        if (p == (jl_value_t*)jl_any_type) {
-            if (i == 0)
-                return 0;                       // the function itself is concrete
-            anyany = 1;
-            continue;
-        }
-        if (!jl_is_concrete_type(p) || jl_is_kind(p) || jl_is_type_type(p))
-            return 0;
-    }
-    return anyany;
+    return 1;
 }
-STATIC_INLINE int sig_match_any(jl_value_t *arg1t, jl_value_t **args, jl_value_t **sig, size_t n) JL_NOTSAFEPOINT
+
+STATIC_INLINE int site_decl_match(jl_value_t *a, jl_value_t *at, jl_value_t *decl) JL_NOTSAFEPOINT
 {
-    if (arg1t != sig[0])
+    if (at == decl || decl == (jl_value_t*)jl_any_type)
+        return 1;
+    if (jl_is_type_type(decl))
+        return jl_tparam0(decl) == a;
+    if (decl == (jl_value_t*)jl_anytuple_type)
+        return jl_is_tuple_type(at);
+    if (decl == (jl_value_t*)jl_type_type)
+        return jl_is_kind(at);
+    if (decl == (jl_value_t*)jl_function_type)
+        for (jl_datatype_t *t = (jl_datatype_t*)at; t != jl_any_type; t = t->super)
+            if (t == jl_function_type)
+                return 1;
+    return 0;
+}
+
+static int sig_match_site(jl_value_t *F, jl_value_t *FT, jl_value_t **args, jl_typemap_entry_t *entry, size_t n) JL_NOTSAFEPOINT
+{
+    jl_value_t **sig = jl_svec_data(entry->sig->parameters);
+    size_t np = jl_svec_len(entry->sig->parameters) - entry->va;
+    if ((entry->va ? n < np : n != np) || (np > 0 && !site_decl_match(F, FT, sig[0])))
         return 0;
-    for (size_t i = 1; i < n; i++) {
-        jl_value_t *decl = sig[i];
-        if (decl != (jl_value_t*)jl_any_type && jl_typeof(args[i - 1]) != decl)
+    for (size_t i = 1; i < np; i++)
+        if (!site_decl_match(args[i - 1], jl_typeof(args[i - 1]), sig[i]))
             return 0;
-    }
     return 1;
 }
 
@@ -9005,44 +9022,6 @@ STATIC_INLINE int sig_match_fast(jl_value_t *arg1t, jl_value_t **args, jl_value_
 
 _Atomic(jl_typemap_entry_t*) call_cache[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
 static _Atomic(uint8_t) pick_which[N_CALL_CACHE];
-
-// The call site's memo (W-174): for a dynamic call whose cache entry the per-site cache above cannot
-// hold (a constructor, whose callee is a type; an entry with guard signatures; one that does not
-// specialize), the dispatch key of each argument the lookup was made for and the entry it found. A key
-// is the argument's type, or the argument itself where it is a type (dispatch on `Type{T}` reads the
-// value). A hit is checked against the entry's own world range, so an invalidation that ends the entry
-// ends the memo too: the leaf cache's rule (exact types to an entry), kept at the site, with no hashing.
-// One immutable svec per slot, [entry, which positions are types keyed as values (a bitmask, boxed),
-// key of the callee, keys of the arguments...], published whole. The mask tells the type `Int` keyed as
-// itself from an instance of `Int` keyed by its type.
-_Atomic(jl_svec_t*) site_memo[N_CALL_CACHE] JL_GLOBALLY_ROOTED;
-#define SITE_MEMO_MAX_ARGS 6
-STATIC_INLINE jl_value_t *dispatch_key(jl_value_t *v) JL_NOTSAFEPOINT
-{
-    jl_value_t *t = jl_typeof(v);
-    return jl_is_kind(t) ? v : t;
-}
-// bit k: position k (0 the callee) holds a type, keyed as itself
-STATIC_INLINE unsigned dispatch_kind_mask(jl_value_t *F, jl_value_t **args, size_t nargs) JL_NOTSAFEPOINT
-{
-    unsigned m = jl_is_kind(jl_typeof(F)) ? 1u : 0u;
-    for (size_t k = 1; k < nargs; k++)
-        if (jl_is_kind(jl_typeof(args[k - 1])))
-            m |= 1u << k;
-    return m;
-}
-static int site_memo_off = -1;
-static int site_memo_verify = 0;
-STATIC_INLINE int site_memo_enabled(void) JL_NOTSAFEPOINT
-{
-    if (__unlikely(site_memo_off < 0)) {
-        // off by default (not taken: decisions §10, E-549); "1" turns it on, "2" verifies each hit
-        const char *e = getenv("JULIA_SITE_MEMO");
-        site_memo_off = !(e != NULL && (e[0] == '1' || e[0] == '2'));
-        site_memo_verify = e != NULL && e[0] == '2';
-    }
-    return !site_memo_off;
-}
 
 // ---- a dispatch profiler (JULIA_DISPATCH_PROFILE=1) ----
 // Counts dynamic calls per callee method and per the path their lookup took (the per-call-site
@@ -11322,9 +11301,9 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
 #define LOOP_BODY(_i) do { \
             i = _i; \
             entry = jl_atomic_load_relaxed(&call_cache[cache_idx[i]]); \
-            if (entry && nargs == jl_svec_len(entry->sig->parameters) && \
-                (entry->isleafsig ? sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) : \
-                                    sig_match_any(FT, args, jl_svec_data(entry->sig->parameters), nargs)) && \
+            if (entry && (entry->isleafsig ? nargs == jl_svec_len(entry->sig->parameters) && \
+                                             sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) : \
+                                             sig_match_site(F, FT, args, entry, nargs)) && \
                 world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) { \
                 goto have_entry; \
             } \
@@ -11334,47 +11313,6 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
     LOOP_BODY(2);
     LOOP_BODY(3);
 #undef LOOP_BODY
-    if (nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled()) {
-      // four ways, the call cache's four slots for this site: a polymorphic site keeps up to four
-      long kmask = (long)dispatch_kind_mask(F, args, nargs);
-      jl_value_t *fkey = dispatch_key(F);
-      for (int way = 0; way < 4; way++) {
-        jl_svec_t *memo = jl_atomic_load_acquire(&site_memo[cache_idx[way]]);
-        if (memo != NULL && jl_svec_len(memo) == nargs + 2 && jl_svecref(memo, 2) == fkey &&
-                jl_unbox_long(jl_svecref(memo, 1)) == kmask) {
-            size_t k;
-            for (k = 1; k < nargs; k++)
-                if (jl_svecref(memo, k + 2) != dispatch_key(args[k - 1]))
-                    break;
-            if (k == nargs) {
-                entry = (jl_typemap_entry_t*)jl_svecref(memo, 0);
-                if (world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) {
-                    if (__unlikely(site_memo_verify)) {
-                        jl_tupletype_t *vt = arg_type_tuple(F, args, nargs);
-                        JL_GC_PUSH2(&vt, &entry);
-                        jl_method_instance_t *want = jl_mt_assoc_by_type(jl_method_table, jl_method_table->cache, vt, world);
-                        // the same method is the same dispatch (a specialization may differ: a vararg one, say)
-                        if (want == NULL || want->def.method != entry->func.linfo->def.method) {
-                            jl_safe_printf("site memo MISMATCH at world %zu: call ", world);
-                            jl_static_show(JL_STDERR, (jl_value_t*)vt);
-                            jl_safe_printf("\n  memo entry sig ");
-                            jl_static_show(JL_STDERR, (jl_value_t*)entry->sig);
-                            jl_safe_printf(" worlds %zu:%zu leaf %d guards %d simplesig %d\n  lookup gives ", jl_atomic_load_relaxed(&entry->min_world),
-                                           jl_atomic_load_relaxed(&entry->max_world), (int)entry->isleafsig, (int)jl_svec_len(entry->guardsigs),
-                                           entry->simplesig != (void*)jl_nothing);
-                            jl_static_show(JL_STDERR, want ? want->specTypes : jl_nothing);
-                            jl_safe_printf("\n");
-                            abort();
-                        }
-                        JL_GC_POP();
-                    }
-                    goto have_entry;
-                }
-            }
-        }
-      }
-        entry = NULL;
-    }
     i = 4;
     if (i == 4) {
         // if no method was found in the associative cache, check the full cache
@@ -11406,8 +11344,8 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
                 }
             }
         }
-        if (entry != NULL && entry->isleafsig && entry->simplesig == (void*)jl_nothing && entry->guardsigs == jl_emptysvec) {
-            // put the entry into the cache if it's valid for a leafsig lookup,
+        if (entry != NULL && site_cache_ok(entry)) {
+            // put the entry into the cache if a site can match it (above),
             // using pick_which to slightly randomize where it ends up
             // (intentionally not atomically synchronized, since we're just using it for randomness)
             // TODO: use the thread's `cong` instead as a source of randomness
@@ -11419,34 +11357,6 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
             // mfunc was found in slow path, so log --trace-dispatch
             jl_method_instance_t *mfunc = entry->func.linfo;
             record_dispatch_statement_on_first_dispatch(mfunc);
-        }
-        if (entry != NULL && call_cache_any_ok(entry)) {
-            // one entry for every type at its `Any` positions: the cache entry itself, shared, so its
-            // max_world stays open and invalidation lowers it (a polymorphic site does not thrash)
-            int which = jl_atomic_load_relaxed(&pick_which[cache_idx[0]]) + 1;
-            jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
-            jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
-        }
-        else if (entry != NULL && (jl_is_kind(FT) || // a constructor: the cache above never matches a callee that is a type
-                                   !(entry->isleafsig && entry->simplesig == (void*)jl_nothing && entry->guardsigs == jl_emptysvec)) &&
-                 nargs <= SITE_MEMO_MAX_ARGS + 1 && site_memo_enabled() &&
-                 // a site's first miss writes a memo, then every eighth: a megamorphic site stops paying for one
-                 ((uint8_t)(jl_atomic_fetch_add_relaxed(&pick_which[cache_idx[2]], 1) & 7) == 0)) {
-            // the call site's memo (above): the keys of this call's arguments, and the entry found for them
-            jl_svec_t *memo = NULL;
-            jl_value_t *mask = NULL;
-            JL_GC_PUSH3(&entry, &memo, &mask);
-            mask = jl_box_long((long)dispatch_kind_mask(F, args, nargs));
-            memo = jl_alloc_svec_uninit(nargs + 2);
-            jl_svecset(memo, 0, (jl_value_t*)entry);
-            jl_svecset(memo, 1, mask);
-            jl_svecset(memo, 2, dispatch_key(F));
-            for (size_t k = 1; k < nargs; k++)
-                jl_svecset(memo, k + 2, dispatch_key(args[k - 1]));
-            int which = jl_atomic_load_relaxed(&pick_which[cache_idx[1]]) + 1;   // rotate over the four ways
-            jl_atomic_store_relaxed(&pick_which[cache_idx[1]], which);
-            jl_atomic_store_release(&site_memo[cache_idx[which & 3]], memo);
-            JL_GC_POP();
         }
     }
 
