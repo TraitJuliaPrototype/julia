@@ -665,7 +665,8 @@ JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *asked, jl_value
         if (counted == jl_bottom_type ? !jl_is_concrete_type(s) : !jl_isa(x, jl_tparam(counted, i)))
             break;
     }
-    jl_missed_member((jl_value_t*)jl_typeof(x), s, f);
+    x = (jl_value_t*)jl_typeof(x);
+    jl_missed_member(x, s, f);
 }
 
 JL_CALLABLE(jl_f_ifelse)

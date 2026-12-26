@@ -1362,43 +1362,43 @@ end
 
 # whether the code of `ci` was read for what it forgets, or is a constant's, which has none
 closed_was_read(ci::CodeInstance) = use_const_api(ci) || (f = forgotten_of(ci); f !== nothing && f.read)
-# the code of `mi` that the check or build in progress holds and that was read. Returns whether it holds any
+# the code of `mi` that the check or build in progress holds and that was read
 function closed_code_forgotten!(work::Vector{Any}, mi::MethodInstance)
-    isdefined(mi, :cache) || return false
+    isdefined(mi, :cache) || return nothing
     s = closed_active()
     owner = s isa ClosedCheck ? s : nothing
-    holds = false
     ci = mi.cache
     while true
-        if reads_owner(ci.owner, owner) && ci.max_world == typemax(UInt)
-            holds = true
-            closed_was_read(ci) && push!(work, ci)
-        end
-        isdefined(ci, :next) || return holds
+        reads_owner(ci.owner, owner) && ci.max_world == typemax(UInt) && closed_was_read(ci) && push!(work, ci)
+        isdefined(ci, :next) || return nothing
         ci = ci.next
     end
 end
 # What the answers `roots` forget, with the answers their calls took, and so on down: the `Forgotten` of each, or the code instance of a
 # constant. Code is read when it is optimized (`read_forgotten!`), so code that was not read and may run is a fault of the compiler, and stops the
-# build (`closed_not_read`). Two answers are not read, and are no fault:
-# - what inference kept for one call and did not optimize (a frame at constants, a frame cut short in a recursion, which holds no code): it does not
-#   run, its instance's code does;
-# - an instance without code, which inference did not ask, since the call's result was `Any` before it, or of which it kept only such a frame. The
-#   call is left to dispatch, which a build refuses, or the optimizer names the instance: then its code is made, and is a root
+# build (`closed_not_read`): a root's, and the code of an answer, which the optimizer may put into the caller. Two answers hold no such code:
+# - what inference kept for one call and did not optimize (a frame at constants, or one cut short in a recursion): its instance's code runs;
+# - an instance that inference did not ask, since the call's result was `Any` before it. The call is left to dispatch, which a build refuses.
+# Where the optimizer names an instance, its code is a root
 function closed_reached_forgotten(roots::Vector{Any})
     out = Any[]
     seen = IdSet{Any}()
     work = copy(roots)
     while !isempty(work)
         x = pop!(work)
-        coded = x isa CodeInstance && isdefined(x, :inferred) && x.inferred !== nothing
-        x isa CodeInstance && !use_const_api(x) && (x = closed_was_read(x) ? forgotten_of(x) : get_ci_mi(x))
+        coded = nothing
+        if x isa CodeInstance && !use_const_api(x)
+            f = closed_was_read(x) ? forgotten_of(x) : get_ci_mi(x)
+            f isa MethodInstance && isdefined(x, :inferred) && x.inferred !== nothing && (coded = x)
+            x = f
+        end
         x isa Forgotten && !x.read && (x = x.mi)
-        x in seen && continue
+        x in seen && coded === nothing && continue
         push!(seen, x)
         if x isa MethodInstance
             n = length(work)
-            (closed_code_forgotten!(work, x) || coded) && length(work) == n && closed_not_read(x)
+            closed_code_forgotten!(work, x)
+            length(work) == n && coded !== nothing && closed_not_read(coded)
         else
             push!(out, x)
             x isa Forgotten && append!(work, x.answers)
@@ -1406,8 +1406,8 @@ function closed_reached_forgotten(roots::Vector{Any})
     end
     return out
 end
-function closed_not_read(@nospecialize(x))
-    Core.println(Core.stderr, "not read: ", x isa CodeInstance ? get_ci_mi(x) : x)
+function closed_not_read(ci::CodeInstance)
+    Core.println(Core.stderr, "not read: ", get_ci_mi(ci))
     error("a closed build took an answer that was not read for what it forgets")
 end
 
