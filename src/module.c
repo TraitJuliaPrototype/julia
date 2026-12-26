@@ -943,6 +943,7 @@ static jl_binding_t *new_binding(jl_module_t *mod, jl_sym_t *name)
     b->globalref = NULL;
     b->backedges = NULL;
     jl_atomic_store_relaxed(&b->flags, 0);
+    jl_atomic_store_relaxed(&b->owner_args, 0);
     JL_GC_PUSH1(&b);
     b->globalref = jl_new_globalref(mod, name, b);
     jl_gc_wb(b, b->globalref);
@@ -1695,17 +1696,26 @@ JL_DLLEXPORT int jl_module_public_p(jl_module_t *m, jl_sym_t *var)
     return b && (jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP);
 }
 
-// An owner-only function by declaration (compiler §1.2; traits §12.2, `@owner_only`): its methods are
-// its owner's only, exported or not. Kept on the function's binding, beside its public flag.
-JL_DLLEXPORT void jl_set_owner_only(jl_module_t *m, jl_sym_t *var)
+// Who else than a function's owner may define its methods, declared by that owner (compiler §1.2; traits §12.2,
+// `@owner_only`): the owner of a type at an argument that counts, and nobody else. `mask` names the arguments that
+// count (`owner_args`); 0 is an owner-only function. Kept on the function's binding, beside its public flag.
+JL_DLLEXPORT void jl_set_owner_arguments(jl_module_t *m, jl_sym_t *var, uint8_t mask)
 {
     jl_binding_t *b = jl_get_module_binding(m, var, 1);
-    jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_OWNER_ONLY);
+    jl_atomic_store_relaxed(&b->owner_args, mask);
+    jl_atomic_fetch_or_release(&b->flags, BINDING_FLAG_OWNER_ONLY);
 }
-JL_DLLEXPORT int jl_binding_owner_only_p(jl_module_t *m, jl_sym_t *var)
+JL_DLLEXPORT void jl_set_owner_only(jl_module_t *m, jl_sym_t *var)
+{
+    jl_set_owner_arguments(m, var, 0);
+}
+// the mask, or -1 where the function's owner declared nothing: every argument counts
+JL_DLLEXPORT int jl_binding_owner_arguments(jl_module_t *m, jl_sym_t *var)
 {
     jl_binding_t *b = jl_get_module_binding(m, var, 0);
-    return b && (jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_OWNER_ONLY);
+    if (!b || !(jl_atomic_load_acquire(&b->flags) & BINDING_FLAG_OWNER_ONLY))
+        return -1;
+    return jl_atomic_load_relaxed(&b->owner_args);
 }
 // A trait's operation (traits §12.2): open to its members from its declaration, so not owner-only by its
 // module's default; `@owner_only` still closes it. Set by the library where the trait is declared, kept on the

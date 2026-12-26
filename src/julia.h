@@ -888,6 +888,9 @@ typedef struct _jl_binding_t {
     _Atomic(jl_binding_partition_t*) partitions;
     jl_array_t *backedges;
     _Atomic(uint8_t) flags;
+    // with BINDING_FLAG_OWNER_ONLY: which arguments of the function make a method their type's owner's too
+    // (compiler §1.2): bit i the argument i+1, bit 7 the eighth and every later one; 0, only the function's owner
+    _Atomic(uint8_t) owner_args;
 } jl_binding_t;
 
 typedef struct {

@@ -20,8 +20,8 @@ const MAX_FACT_SPLITS = 4
 const FACT_UNION_SPLITTING = InferenceParams().max_union_splitting
 
 """
-Whether `T` (a call's argument types) is a fact signature (compiler §1.2): a call of an owner-only
-function at any signature; a dispatch tuple; a tuple whose tuple-typed arguments have unions of
+Whether `T` (a call's argument types) is a fact signature (compiler §1.2): a call that names every
+owner its function admits (`owner_only_call`); a dispatch tuple; a tuple whose tuple-typed arguments have unions of
 concrete element types that split by Julia's cost; concrete members followed by a `Vararg` of a
 concrete member; or a closure's call at kinds.
 """
@@ -30,37 +30,45 @@ is_fact_sig(@nospecialize(T), max_union_splitting::Int = FACT_UNION_SPLITTING) =
     (T <: Tuple && length(T.parameters) >= 1 && is_closure_type(T.parameters[1]) && kinds_ok(T.parameters)))
 
 """
-Whether `F` (a function's type) is owner-only (compiler §1.2; facts §1): only its owner may define its
-methods, so a call of it is a fact at any signature (Lemma O with a pirate's wider reading). A function
-of a module whose `owner_only` option is on (a trait module, its submodules included) that the module
-neither exports nor declares `public`, a closure of such a module among them, but for a trait's operation,
-open to its members (`jl_set_open_operation`, traits §12.2); or a function its owner declared so
-(`jl_set_owner_only`), an operation too. Read where the call is inferred.
+Who may define a method of `F` (a function's type) beside `F`'s owner (compiler §1.2; facts §1): the owner of a type at an
+argument that counts. `-1`: every argument counts (a function of which nothing is declared). Else a mask: bit `i` the
+argument `i + 1`, bit 7 the eighth and every later one; at a tuple type nobody is another owner (`Tuple{Mine}` is not mine).
+`0`: only `F`'s owner, `F` is owner-only. Declared by `F`'s owner (`jl_set_owner_arguments`, on the function's binding), an
+operation too; without a declaration `0` for a function of a module whose `owner_only` option is on (a trait module, its
+submodules included) that the module neither exports nor declares `public`, a closure of such a module among them, but for a
+trait's operation, open to its members (`jl_set_open_operation`, traits §12.2). A constructor (facts §3) is `Type{T}`,
+declared at `T`'s name. Read where the call is inferred.
 """
-# A constructor (facts §3): `F` is `Type{T}`; owner-only where `T`'s binding carries the owner-only flag, or
-# where `T`'s module has the scope option `owner_only` and `T` is neither exported nor `public` there
-function is_owner_only_type(@nospecialize(F))
-    T = F.parameters[1]
-    T isa UnionAll && (T = unwrap_unionall(T))
-    T isa DataType || return false
-    tn = T.name
+function owner_arguments(@nospecialize(F))
+    F isa DataType || return Cint(-1)
+    if F <: Type && F !== Union{} && length(F.parameters) == 1
+        T = F.parameters[1]
+        T isa UnionAll && (T = unwrap_unionall(T))
+        T isa DataType || return Cint(-1)
+        tn = T.name
+        name = tn.name
+    elseif F <: Function
+        tn = F.name
+        name = tn.singletonname
+    else
+        return Cint(-1)
+    end
     m = tn.module
-    ccall(:jl_binding_owner_only_p, Cint, (Any, Any), m, tn.name) != 0 && return true
-    (ccall(:jl_get_module_trait_options, Cint, (Any,), m) & Cint(64)) != 0 || return false
-    return ccall(:jl_module_public_p, Cint, (Any, Any), m, tn.name) == 0
-end
-function is_owner_only(@nospecialize(F))
-    F isa DataType || return false
-    F <: Type && F !== Union{} && length(F.parameters) == 1 && return is_owner_only_type(F)
-    F <: Function || return false
-    tn = F.name
-    m = tn.module
-    name = tn.singletonname
-    ccall(:jl_binding_owner_only_p, Cint, (Any, Any), m, name) != 0 && return true
+    declared = ccall(:jl_binding_owner_arguments, Cint, (Any, Any), m, name)
+    declared == Cint(-1) || return declared
     # a trait's operation is open to its members, exported or not (traits §12.2)
-    ccall(:jl_binding_open_operation_p, Cint, (Any, Any), m, name) != 0 && return false
-    (ccall(:jl_get_module_trait_options, Cint, (Any,), m) & Cint(64)) != 0 || return false
-    return ccall(:jl_module_public_p, Cint, (Any, Any), m, name) == 0
+    F <: Type || ccall(:jl_binding_open_operation_p, Cint, (Any, Any), m, name) == 0 || return Cint(-1)
+    (ccall(:jl_get_module_trait_options, Cint, (Any,), m) & Cint(64)) != 0 || return Cint(-1)
+    return ccall(:jl_module_public_p, Cint, (Any, Any), m, name) == 0 ? Cint(0) : Cint(-1)
+end
+is_owner_only(@nospecialize(F)) = owner_arguments(F) == Cint(0)
+"Whether the argument `i` (the function's first is 1) counts by a declaration's mask."
+argument_counts(mask::Cint, i::Int) = (mask >> min(i - 1, 7)) & Cint(1) != 0
+"Whether an argument's type settles whose methods apply there: a concrete type, a tuple of anything (Julia's own), or a union of such."
+function owner_known(@nospecialize(p))
+    p isa Union && return owner_known(p.a) && owner_known(p.b)
+    isdispatchelem(p) && return !iskindtype(p)
+    return p <: Tuple && p !== Union{}
 end
 
 # The module whose code an owner-only function's methods are: the function's, or a constructor's type's.
@@ -79,25 +87,42 @@ function reached_by_facts(m::Module)
     mf == Cint(2) && return ccall(:jl_compiler_by_facts, Cint, ()) != 0
     return ccall(:jl_compile_by_facts_all, Cint, ()) != 0
 end
-fact_by_ownership(@nospecialize(F)) =
-    is_owner_only(F) && (m = owner_module(F); m isa Module && reached_by_facts(m))
 
 """
-A call of an owner-only function whose code code compiled by facts reaches by facts (facts §3): the
-function's type first, or after a keyword call's `NamedTuple`. An owner-only function compiled plainly
-(Base's internals and the compiler's in the product setting) makes no call a fact by its ownership: its plain
-code at a signature that is no other fact signature is outside the deep class, so an edge to it would take
-the caller out (facts §2.2).
+A call whose methods are all of owners that the call names (facts §3; Lemma O): the function's owner declared which
+arguments count, and each of them is known at the call, whatever stands at the others; at an owner-only function, any
+call. The function's type is first, or after a keyword call's `NamedTuple`. The function's code must be reached by facts:
+one compiled plainly (Base's in the product setting) makes no call a fact by its ownership, for its plain code at a
+signature that is no other fact signature is outside the deep class, so an edge to it would take the caller out (facts §2.2).
 """
 function owner_only_call(@nospecialize(T))
     T <: Tuple || return false
     ps = T.parameters
     n = length(ps)
     n >= 1 || return false
-    f = ps[1]
-    isvarargtype(f) && return false
-    f === typeof(Core.kwcall) && return n >= 3 && !isvarargtype(ps[3]) && fact_by_ownership(ps[3])
-    return fact_by_ownership(f)
+    k = 1
+    F = ps[1]
+    isvarargtype(F) && return false
+    if F === typeof(Core.kwcall)
+        n >= 3 || return false
+        k = 3
+        F = ps[3]
+        isvarargtype(F) && return false
+    end
+    mask = owner_arguments(F)
+    mask == Cint(-1) && return false
+    m = owner_module(F)
+    m isa Module && reached_by_facts(m) || return false
+    mask == Cint(0) && return true
+    for i in k+1:n
+        p = ps[i]
+        if isvarargtype(p)
+            (mask >> min(i - k - 1, 7)) == Cint(0) || owner_known(unwrapva(p)) || return false
+        else
+            !argument_counts(mask, i - k) || owner_known(p) || return false
+        end
+    end
+    return true
 end
 
 "Concrete members followed by a `Vararg{E}` tail of a concrete member `E`, every element a concrete member."

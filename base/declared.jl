@@ -236,6 +236,85 @@ let T = TypeVar(:T), N = TypeVar(:N)
     _declare_base(copy,     (Array{T,N},),             Array{T,N},        (T, N), @__LINE__)
 end
 
+# --- Who defines a method of Base's container functions (compiler §1.2; traits §12.2) ------------------------------------
+# A method of these is its author's own by a type at the argument that is read or written, the first, and by no other: a
+# method of `setindex!` for a value's type, `setindex!(A, v::Mine, i)`, is a pirate's, and so is one for a tuple of one's
+# own types. The value's owner writes how it is stored: a method of `convert`. So a call is settled where the container is
+# known, whatever value or state stands beside it (Lemma O). Chosen by a census of packages: each owns every method it has
+# of these by that argument. `getindex` has methods owned by an index (`getindex(::Vector, ::MyIndex)`), so all its
+# arguments count; only a tuple of one's own types makes none one's own.
+for (mask, fs) in ((0x01, (setproperty!, setindex!, getproperty, propertynames, push!, append!, pushfirst!, insert!, iterate,
+                           indexed_iterate, length, isempty, first, last, firstindex, lastindex, size, axes, haskey)),
+                   (0xff, (getindex,)))
+    for f in fs
+        local tn = typeof(f).name
+        ccall(:jl_set_owner_arguments, Cvoid, (Any, Any, UInt8), tn.module, tn.singletonname, mask)
+    end
+end
+
+# --- Julia's own containers (traits §10.4): one row per form of a call, at `Array`, `Dict`, `Set` and `Tuple` themselves,
+# where no package has a method of its own. A row states the result and what it asks of the arguments. Where an argument
+# does not count (above) and its place is the container's own variable, the function converts it (`push!(v, x)` stores
+# `convert(T, x)`), so a value that `convert` is stated to take to `T` stands there too; the check asks that.
+let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = TypeVar(:D), Index = Union{Integer, CartesianIndex},
+    Some = Union{UnitRange{Int}, OneTo{Int}, StepRange{Int,Int}, Vector{Int}, Vector{Bool}, BitVector, Colon}
+    _declare_base(push!,           (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
+    _declare_base(pushfirst!,      (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
+    _declare_base(insert!,         (Vector{T}, Integer, T),             Vector{T},      (T,),   @__LINE__)
+    _declare_base(append!,         (Vector{T}, Vector{T}),              Vector{T},      (T,),   @__LINE__)
+    _declare_base(pop!,            (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(popfirst!,       (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(getindex,        (Array{T,N}, Vararg{Index}),         T,              (T, N), @__LINE__)
+    _declare_base(getindex,        (Vector{T}, Some),                   Vector{T},      (T,),   @__LINE__)
+    _declare_base(getindex,        (Type{T}, Vararg{T}),                Vector{T},      (T,),   @__LINE__)
+    _declare_base(setindex!,       (Array{T,N}, T, Vararg{Index}),      Array{T,N},     (T, N), @__LINE__)
+    _declare_base(iterate,         (Array{T,N},),                       Union{Nothing, Tuple{T, Int}}, (T, N), @__LINE__)
+    _declare_base(iterate,         (Array{T,N}, Int),                   Union{Nothing, Tuple{T, Int}}, (T, N), @__LINE__)
+    _declare_base(indexed_iterate, (Array{T,N}, Int),                   Tuple{T, Int},  (T, N), @__LINE__)
+    _declare_base(indexed_iterate, (Array{T,N}, Int, Int),              Tuple{T, Int},  (T, N), @__LINE__)
+    _declare_base(length,          (Union{Array, Dict, Set, Tuple},),   Int,            (),     @__LINE__)
+    _declare_base(size,            (Array{T,N},),                       NTuple{N, Int}, (T, N), @__LINE__)
+    _declare_base(size,            (Array, Integer),                    Int,            (),     @__LINE__)
+    _declare_base(first,           (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(last,            (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(lastindex,       (Array,),                            Int,            (),     @__LINE__)
+    _declare_base(eachindex,       (Array,),                            OneTo{Int},     (),     @__LINE__)
+    _declare_base(similar,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
+    # what a comprehension is stored in: its element type, the iterator's shape
+    _declare_base(_array_for,      (Type{T}, Array{V,N}, HasShape{N}),  Array{T,N},     (T, V, N), @__LINE__)
+    _declare_base(_array_for,      (Type{T}, Union{OneTo{Int}, UnitRange{Int}, StepRange{Int,Int}}, HasShape{1}), Vector{T}, (T,), @__LINE__)
+    _declare_base(_array_for,      (Type{T}, Any, HasLength),           Vector{T},      (T,),   @__LINE__)
+    _declare_base(Generator,       (V, T),                              Generator{T,V}, (T, V), @__LINE__)
+    # a dictionary: a key is compared by `isequal` and `hash`, which every value has, and converted where it is stored
+    _declare_base(getindex,        (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
+    _declare_base(setindex!,       (Dict{K,V}, V, K),                   Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(push!,           (Dict{K,V}, Pair{K,V}),              Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(haskey,          (Dict, Any),                         Bool,           (),     @__LINE__)
+    _declare_base(get,             (Dict{K,V}, Any, D),                 Union{V, D},    (K, V, D), @__LINE__)
+    _declare_base(pop!,            (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
+    _declare_base(iterate,         (Dict{K,V},),                        Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
+    _declare_base(iterate,         (Dict{K,V}, Int),                    Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
+    _declare_base(push!,           (Set{T}, T),                         Set{T},         (T,),   @__LINE__)
+    _declare_base(iterate,         (Set{T},),                           Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
+    _declare_base(iterate,         (Set{T}, Int),                       Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
+end
+# The tests over a container, in two rows each, as `==` (above): `Bool` where the items are compared, or answer, with one;
+# a `BoolLike` elsewhere, for `missing in x` is `missing`.
+let A = TypeVar(:A, Equatable), B = TypeVar(:B, Equatable), T = TypeVar(:T), N = TypeVar(:N)
+    _declare_base(in,  (Any, Any),                                      BoolLike,       (),     @__LINE__)
+    _declare_base(in,  (A, Array{B,N}),                                 Bool,           (A, B, N), @__LINE__)
+    _declare_base(in,  (Any, Union{Set, KeySet}),                       Bool,           (),     @__LINE__)
+    for f in (any, all)
+        _declare_base(f, (Any,),                                        BoolLike,       (),     @__LINE__)
+        _declare_base(f, (Any, Any),                                    BoolLike,       (),     @__LINE__)
+        _declare_base(f, (Core.Callable{Tuple{T}, Bool}, Array{T,N}),   Bool,           (T, N), @__LINE__)
+    end
+end
+# A sum of floats is one; an integer's may be wider than its items (`Int8` sums to an `Int`), so none is stated.
+let T = TypeVar(:T, FloatLike), N = TypeVar(:N)
+    _declare_base(sum, (Array{T,N},),                                   T,              (T, N), @__LINE__)
+end
+
 # --- Base's traits: the numeric hierarchy, `Comparable`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
 # lowering §2, §10) ---------------------------------------------------------------------------------------------------
 # Their operations are Base's functions over Base's types, and only `length`'s owner declares `length`'s signature: so
