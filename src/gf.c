@@ -4465,9 +4465,12 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
         }
         else {
             if (env->kept != NULL && !once) {
+                jl_array_t *kept = env->kept; // (the insertion roots it, the list `d` the edge)
                 jl_code_instance_t *left = (jl_code_instance_t*)d[i];
-                JL_GC_PROMISE_ROOTED(left); // (the list `d` holds it)
-                kept_edge(env->kept, backedgetyp, left);
+                JL_GC_PROMISE_ROOTED(kept);
+                JL_GC_PROMISE_ROOTED(backedgetyp);
+                JL_GC_PROMISE_ROOTED(left);
+                kept_edge(kept, backedgetyp, left);
             }
             d[ins++] = d[i - 1];
             d[ins++] = d[i - 0];
@@ -11538,8 +11541,9 @@ static jl_method_instance_t *lookup_generic_miss(jl_value_t *F, jl_value_t **arg
         // TODO: use the thread's `cong` instead as a source of randomness
         int which = jl_atomic_load_relaxed(&pick_which[SITE_IDX(callsite, 0)]) + 1;
         jl_atomic_store_relaxed(&pick_which[SITE_IDX(callsite, 0)], which);
-        uint32_t cache_idx = SITE_IDX(callsite, which & 3);
-        jl_atomic_store_release(&call_cache[cache_idx], entry);
+#ifndef __clang_gcanalyzer__ // (it takes the globally rooted array for a single root)
+        jl_atomic_store_release(&call_cache[SITE_IDX(callsite, which & 3)], entry);
+#endif
     }
     if (entry) {
         // mfunc was found in slow path, so log --trace-dispatch
@@ -11591,7 +11595,7 @@ static jl_method_instance_t *lookup_generic_miss(jl_value_t *F, jl_value_t **arg
 // a copy of, for its own policy; all that is rare is here, out of its frame: a miss, code to compile, a policy not
 // read yet, the dispatch profiler, the build mode of the compiler's image.
 static NOINLINE jl_value_t *apply_generic_rare(jl_value_t *F, jl_value_t **args, uint32_t nargs, void *ip, int reach,
-                                               jl_typemap_entry_t *entry)
+                                               jl_method_instance_t *mfunc)
 {
     size_t world = jl_current_task->world_age;
     uint32_t callsite = jl_int32hash_fast((uint32_t)(uintptr_t)ip);
@@ -11601,11 +11605,13 @@ static NOINLINE jl_value_t *apply_generic_rare(jl_value_t *F, jl_value_t **args,
         dp_last_slot = NULL;
         dp_last_site = NULL;
         dp_t0 = cycleclock();
-        entry = site_lookup(F, args, nargs + 1, callsite, world);
-        if (entry != NULL)
-            dp_count(entry->func.linfo, DP_SITE);
+        jl_typemap_entry_t *entry = site_lookup(F, args, nargs + 1, callsite, world); // (again, inside its clock)
+        mfunc = entry != NULL ? entry->func.linfo : NULL;
+        if (mfunc != NULL)
+            dp_count(mfunc, DP_SITE);
     }
-    jl_method_instance_t *mfunc = entry != NULL ? entry->func.linfo : lookup_generic_miss(F, args, nargs, callsite, world);
+    if (mfunc == NULL)
+        mfunc = lookup_generic_miss(F, args, nargs, callsite, world);
     if (__unlikely(dp_t0 != 0)) {
         uint64_t dt = cycleclock() - dp_t0;
         if (dp_last_slot)
@@ -11621,14 +11627,18 @@ JL_FORCE_INLINE jl_value_t *apply_generic(jl_value_t *F, jl_value_t **args, uint
 {
     size_t world = jl_current_task->world_age;
     jl_typemap_entry_t *entry = site_lookup(F, args, nargs + 1, jl_int32hash_fast((uint32_t)(uintptr_t)ip), world);
-    if (__likely(entry != NULL && dp_on <= 0)) {
+    jl_method_instance_t *mfunc = NULL;
+    if (entry != NULL) {
+        mfunc = entry->func.linfo;
+        JL_GC_PROMISE_ROOTED(mfunc); // (`call_cache` is globally rooted)
+    }
+    if (__likely(mfunc != NULL && dp_on <= 0)) {
         jl_code_instance_t *codeinst = NULL;
-        jl_callptr_t invoke = compiled_callptr_at(entry->func.linfo, world, reach, &codeinst);
+        jl_callptr_t invoke = compiled_callptr_at(mfunc, world, reach, &codeinst);
         if (__likely(invoke != NULL))
             return verify_type(invoke(F, args, nargs, codeinst));
     }
-    JL_GC_PROMISE_ROOTED(entry); // (in the cache of the site: `call_cache` is globally rooted)
-    return apply_generic_rare(F, args, nargs, ip, reach, entry);
+    return apply_generic_rare(F, args, nargs, ip, reach, mfunc);
 }
 
 // the runtime's own entry: the setting's default reaches
