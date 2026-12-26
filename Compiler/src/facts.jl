@@ -312,7 +312,7 @@ which are judged as one: an edge to a member counts, whether it names the member
 MethodInstance. Another CodeInstance of the same MethodInstance is judged by its bit. Any other callee
 named by its MethodInstance alone is outside the class: its backedge carries whatever code it gets.
 An absence edge (the signature of `Core.implements` at a pair, compiler §4.8) needs nothing more: only
-a membership of the pair, by an owner of the trait or the type or by a pirate, breaks it (facts §10). An edge that names a Method alone names no code. An invoke at a declared signature is
+a membership of the pair, by an owner of the trait or the type or by a pirate, breaks it (facts §10). An edge that names a Method alone names no code; the call's own signature decides. An invoke at a declared signature is
 not gated; a binding edge is not a dispatch.
 """
 function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any}})
@@ -325,6 +325,18 @@ function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any
             # code (compiler §5.6): a membership edge, which the class allows (§3.2)
             is_own(own, e) || is_membership_mi(e) || return false
         end
+    end
+    # a call recorded by its lookup that names a match by its Method alone (a recursion into an instance wider than the call,
+    # a call inference did not follow): no callee among the edges says the call's signature, so it is judged itself
+    i = 1
+    while i < length(edges)
+        n = edges[i]
+        n isa Int || (i += 1; continue)
+        sig, last = edges[i+1], i + 1 + abs(n)
+        for j in i+2:last
+            edges[j] isa Method && !(is_fact_sig(sig) || is_absence_sig(sig)) && return false
+        end
+        i = last + 1
     end
     for (invokesig, item) in ForwardToBackedgeIterator(edges)
         if item isa Core.Binding
