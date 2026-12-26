@@ -36,8 +36,9 @@ const FG_UNKNOWN = 8        # a value of a type that nothing in the program name
 """
 A field of an object whose type the code does not know (`object`, not concrete). `how`: it is read (`:read`) or stored to
 (`:store`), where the object may be any that reaches the place of the objects so read (`closed_objects`); or the object is made
-there (`:made`; `:type`: with how its type is computed, `MadeType`). `name`: the field's name or number, `nothing` for one not known, or `:element!` for a memory's elements. `at`: the
-instance whose code it is, so that two functions' objects of one type are two; `nothing` for elements.
+there (`:made`; `:type`: with how its type is computed, `MadeType`). `name`: the field's name or number, `nothing` for one not
+known, or `:element!` for a memory's elements. `at`: the instance whose code it is, so that two functions' objects of one type
+are two; `nothing` for elements.
 """
 struct WideField
     object::Any
@@ -1339,7 +1340,7 @@ const CLOSED_TASK_CODE = ClosedSite(Task, fieldindex(Task, :code, false))
 function closed_name_made!(a::ClosedArrivals)
     t = closed_tables()
     done = BitSet()
-    for p in t.flows
+    for places in (t.flows, a.own), p in places
         P = p.first
         asks = P isa ClosedSite ? P === CLOSED_TASK_CODE || P.key === ClosedRaised : closed_typed_by_set(P)
         asks || continue
