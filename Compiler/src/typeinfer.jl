@@ -125,7 +125,7 @@ function equivalent_cached_ci(callee::CodeInstance, world::UInt)
 end
 
 function finish!(interp::AbstractInterpreter, caller::InferenceState, validation_world::UInt, time_before::UInt64;
-                 in_cycle::Bool = false)
+                 in_cycle::Bool = false, cycle::Union{Nothing,CycleCode} = nothing)
     result = caller.result
     # (the record keeps the bits of the frame's finished code: a constant's frame has no code instance that keeps them)
     let rec = call_record(result)
@@ -133,7 +133,8 @@ function finish!(interp::AbstractInterpreter, caller::InferenceState, validation
     end
     edges = result_edges(interp, caller)
     # a callee named by its instance alone names its code where it exists now (compiler §3.2)
-    edges = name_callee_code(interp, result.linfo, edges, result.valid_worlds)
+    own = isdefined(result, :ci) ? result.ci : nothing
+    edges = name_callee_code(interp, result.linfo, own, edges, result.valid_worlds, cycle)
     #@assert last(result.valid_worlds) <= get_world_counter() || isempty(edges)
     if caller.cache_mode === CACHE_MODE_LOCAL
         @assert !isdefined(result, :ci)
@@ -391,12 +392,14 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
     time_start = cycletop.time_start
     validation_world = get_world_counter()
     cis = CodeInstance[]
+    # the members name each other by their code, whichever is finished first (compiler §3.2)
+    cycle = CycleCode(frames, cycleid)
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
         caller.time_start = time_start
         caller.time_caches = time_caches
         caller.time_paused = time_paused
-        finish!(caller.interp, caller, validation_world, time_before; in_cycle = true)
+        finish!(caller.interp, caller, validation_world, time_before; in_cycle = true, cycle)
         if isdefined(caller.result, :ci)
             push!(cis, caller.result.ci)
         end
@@ -1199,7 +1202,9 @@ function codeinst_as_edge(interp::AbstractInterpreter, sv::InferenceState, @nosp
     if max_world >= get_world_counter()
         max_world = typemax(UInt)
     end
-    edges = name_callee_code(interp, mi, Core.svec(sv.edges...), sv.world.valid_worlds)
+    # (an edge to the frame's own instance names the code found for it, as that code's own edges do)
+    own = existing_edge isa CodeInstance && get_ci_mi(existing_edge) === mi ? existing_edge : nothing
+    edges = name_callee_code(interp, mi, own, Core.svec(sv.edges...), sv.world.valid_worlds)
     if existing_edge isa CodeInstance && !closed_reads_less(sv)
         # return an existing_edge, if the existing edge has more restrictions already (more edges and narrower worlds)
         if existing_edge.min_world >= min_world &&

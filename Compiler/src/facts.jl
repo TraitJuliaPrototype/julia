@@ -357,24 +357,54 @@ function edges_satisfy_g2(edges::SimpleVector, own::Union{CodeInstance,IdSet{Any
 end
 
 """
+The code instances of an inference cycle's members, for each policy (compiler §2.4), by instance. A member that no cache
+keeps is left out: the cache has other code for its instance, or none.
+"""
+struct CycleCode
+    plain::IdDict{MethodInstance,CodeInstance}
+    facts::IdDict{MethodInstance,CodeInstance}
+end
+function CycleCode(frames::Vector{AbsIntState}, cycleid::Int)
+    code = CycleCode(IdDict{MethodInstance,CodeInstance}(), IdDict{MethodInstance,CodeInstance}())
+    for frameid = cycleid:length(frames)
+        frame = frames[frameid]::InferenceState
+        result = frame.result
+        isdefined(result, :ci) && is_cached(frame) || continue
+        (facts_mode(frame.interp) ? code.facts : code.plain)[result.linfo] = result.ci
+    end
+    return code
+end
+
+"""
 An edge that names a callee by its MethodInstance alone names the callee's CodeInstance where one exists
 when the caller finishes (compiler §3.2): inference had no CodeInstance for the callee where it reached the
-call (a recursion through it, a limited inference), and the callee was finished before the caller. The
-CodeInstance is the one of the policy the caller's call reaches, valid in the caller's worlds. The backedge
-is the same, on the instance: a definition that changes dispatch at the callee ends the caller as before;
-of the callee's code, only the CodeInstance named ends it. The caller's own instance, the members of its
-inference cycle (not yet cached), a membership's instance and an interpreter of no policy are left as they
-are.
+call (a recursion through it, a limited inference). The CodeInstance is that of the policy the caller's call
+reaches: the caller's own (`own`), a member's of its inference cycle (`cycle`), or one in the cache, valid in the
+caller's worlds. The backedge is the same, on the instance: a definition that changes dispatch at the callee ends the
+caller as before; of the callee's code, only the CodeInstance named ends it. So where the plain code of a cycle's member
+ends, the cycle's code by facts, which does not rest on it, holds. A membership's instance and an interpreter of no
+policy are left as they are.
 """
-function name_callee_code(interp::AbstractInterpreter, caller::MethodInstance, edges::SimpleVector, worlds::WorldRange)
-    interp isa NativeInterpreter && interp.mode.policy === :method || return edges
+function name_callee_code(interp::AbstractInterpreter, caller::MethodInstance, own::Union{Nothing,CodeInstance}, edges::SimpleVector,
+                          worlds::WorldRange, cycle::Union{Nothing,CycleCode} = nothing)
+    interp isa NativeInterpreter && (interp.mode.policy === :method || interp.mode.owner === :plain_rt) || return edges
     out = nothing
     for i in 1:length(edges)
         e = edges[i]
         e isa MethodInstance || continue
-        (e === caller || !(e.def isa Method) || is_membership_mi(e)) && continue
-        cache = WorldView(InternalCodeCache(cache_owner(interp), cache_policy(interp, Cint(mi_policy_facts_at(e, interp.facts)))), worlds)
-        ci = get(cache, e, nothing)
+        (!(e.def isa Method) || is_membership_mi(e)) && continue
+        # (`return_type`'s run-time interpreter infers every method plainly)
+        facts = interp.mode.policy === :method && mi_policy_facts_at(e, interp.facts)
+        ci = nothing
+        if e === caller && facts === interp.facts
+            ci = own
+        else
+            cycle === nothing || (ci = get(facts ? cycle.facts : cycle.plain, e, nothing))
+            if ci === nothing
+                policy = interp.mode.policy === :method ? Cint(facts) : code_policy(interp)
+                ci = get(WorldView(InternalCodeCache(cache_owner(interp), cache_policy(interp, policy)), worlds), e, nothing)
+            end
+        end
         ci isa CodeInstance || continue
         out === nothing && (out = Any[edges...])
         out[i] = ci
