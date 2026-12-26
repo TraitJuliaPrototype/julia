@@ -1219,8 +1219,8 @@ struct Option{T}
     Option{T}(::Missing) where {T} = Missing <: T ? _no_option(T) : new{T}(missing)
 end
 public Option
-@noinline _no_option(@nospecialize T) =
-    throw(ArgumentError(LazyString("Option{", T, "}: `T` is the type of a value that is there, so it may not hold `missing` itself")))
+_no_option(@nospecialize T) = (@noinline;
+    throw(ArgumentError(LazyString("Option{", T, "}: `T` is the type of a value that is there, so it may not hold `missing` itself"))))
 ismissing(x::Option) = x.held === missing
 
 # An `Option` compared with any other value, asked by the fallbacks of `==`, `<` and `<=`: as methods of those functions

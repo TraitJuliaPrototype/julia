@@ -91,9 +91,5 @@ let T = TypeVar(:T)
     for f in (<, <=, >, >=), (A, B) in ((Option{T}, Option{T}), (Option{T}, T), (T, Option{T}))
         _declare_base(f,     (A, B),                    Option{Bool},     (T,), @__LINE__)
     end
-    # `Option{T}(x)` and `Option{T}(missing)`: a constructor's rows are on its own TypeName
-    for A in (T, Missing)
-        ccall(:jl_declare_signature, Cvoid, (Any, Any), Option,
-              Core.svec(UnionAll(T, Tuple{Type{Option{T}}, A}), Option{T}, nothing, Base, Symbol(@__FILE__), @__LINE__))
-    end
+    _declare_base(Option,    (T,),                      Option{T},        (T,), @__LINE__)
 end
