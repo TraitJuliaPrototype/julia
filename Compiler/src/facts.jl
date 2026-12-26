@@ -359,16 +359,18 @@ The code instances of an inference cycle's members, for each policy (compiler §
 struct CycleCode
     plain::IdDict{MethodInstance,CodeInstance}
     facts::IdDict{MethodInstance,CodeInstance}
-    methods::IdDict{Method,Vector{MethodInstance}}
+    methods::IdDict{Method,Any}     # Vector{MethodInstance}; as `Any`, a value put in calls no `convert` that a package can meet
 end
 function CycleCode(frames::Vector{AbsIntState}, cycleid::Int)
-    code = CycleCode(IdDict{MethodInstance,CodeInstance}(), IdDict{MethodInstance,CodeInstance}(), IdDict{Method,Vector{MethodInstance}}())
+    code = CycleCode(IdDict{MethodInstance,CodeInstance}(), IdDict{MethodInstance,CodeInstance}(), IdDict{Method,Any}())
     for frameid = cycleid:length(frames)
         frame = frames[frameid]::InferenceState
         mi, result = frame.linfo, frame.result
         isdefined(result, :ci) && mi.def isa Method || continue
         (facts_mode(frame.interp) ? code.facts : code.plain)[mi] = result.ci
-        insts = get!(Vector{MethodInstance}, code.methods, mi.def)
+        insts = get(code.methods, mi.def, nothing)
+        insts === nothing && (code.methods[mi.def] = insts = MethodInstance[])
+        insts = insts::Vector{MethodInstance}
         contains_is(insts, mi) || push!(insts, mi)
     end
     return code
@@ -435,9 +437,11 @@ function name_cycle_methods(interp::AbstractInterpreter, own::Union{Nothing,Code
         sig = e isa Int ? edges[i+1] : e
         for j = lo:hi
             m = edges[j]
-            m isa Method && haskey(cycle.methods, m) || continue
+            m isa Method || continue
+            insts = get(cycle.methods, m, nothing)
+            insts === nothing && continue
             named = false
-            for mi in cycle.methods[m]
+            for mi in insts::Vector{MethodInstance}
                 ci = cycle_code(interp, cycle, mi)
                 (ci === nothing || ci === own || typeintersect(mi.specTypes, sig) === Bottom) && continue
                 out === nothing && (out = Any[edges...])
