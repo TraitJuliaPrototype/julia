@@ -1889,6 +1889,20 @@ function take_notes!(sv::AbsIntState, answer::InferenceResult)
     end
     return nothing
 end
+# Whether the code of `sv`'s instance read something of the closed program that `sv`, an inference of it with constants, did not: a set's
+# members, or what holds for this program alone. No edge says so, and a caller that named that code would take its notes.
+function closed_reads_less(sv::InferenceState)
+    c = closed_active()
+    c isa ClosedCheck || return false
+    members = haskey(closed_tables().members_read, sv.linfo)
+    program = sv.linfo in c.reads
+    notes = sv.result.notes
+    notes === nothing || for note in notes
+        note.kind === :members && (members = false)
+        note.kind === :program && (program = false)
+    end
+    return members || program
+end
 # What a note means at a frame it reaches, by its kind: at the frame that holds the answer (`holds`), and at those between it and
 # the frame that read, whose instances have code of their own at wider types, which is inferred again with them.
 # - `:operation`: it met an operation's call or a split; its instance is inferred again where a set grows (`closed_build_reinfer!`)

@@ -51,6 +51,8 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         return invoke(typejoin, Tuple{Any, Any}, a, invoke(typejoin, Tuple{Any, Any}, getfield(b, :a), getfield(b, :b)))
     end
     # a and b are DataTypes
+    # (an element of unknown type is written through `invoke` at the method's own signature, as the calls
+    # above: a call left to dispatch would take this function's asserted effects away under the facts mode)
     # We have to hide Constant info from inference, see #44390
     a, b = compilerbarrier(:type, a)::DataType, compilerbarrier(:type, b)::DataType
     if a <: Tuple
@@ -71,21 +73,21 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         if laf < lbf
             if isa(ap[lar], Core.TypeofVararg) && !afixed
                 c = Vector{Any}(undef, laf)
-                c[laf] = Vararg{invoke(typejoin, Tuple{Any, Any}, invoke(unwrapva, Tuple{Any}, ap[lar]), tailjoin(bp, laf))}
+                invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, Vararg{invoke(typejoin, Tuple{Any, Any}, invoke(unwrapva, Tuple{Any}, ap[lar]), tailjoin(bp, laf))}, laf)
                 n = laf-1
             else
                 c = Vector{Any}(undef, laf+1)
-                c[laf+1] = Vararg{tailjoin(bp, laf+1)}
+                invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, Vararg{tailjoin(bp, laf+1)}, laf+1)
                 n = laf
             end
         elseif lbf < laf
             if isa(bp[lbr], Core.TypeofVararg) && !bfixed
                 c = Vector{Any}(undef, lbf)
-                c[lbf] = Vararg{invoke(typejoin, Tuple{Any, Any}, invoke(unwrapva, Tuple{Any}, bp[lbr]), tailjoin(ap, lbf))}
+                invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, Vararg{invoke(typejoin, Tuple{Any, Any}, invoke(unwrapva, Tuple{Any}, bp[lbr]), tailjoin(ap, lbf))}, lbf)
                 n = lbf-1
             else
                 c = Vector{Any}(undef, lbf+1)
-                c[lbf+1] = Vararg{tailjoin(ap, lbf+1)}
+                invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, Vararg{tailjoin(ap, lbf+1)}, lbf+1)
                 n = lbf
             end
         else
@@ -95,7 +97,7 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         for i = 1:n
             ai = ap[min(i,lar)]; bi = bp[min(i,lbr)]
             ci = invoke(typejoin, Tuple{Any, Any}, invoke(unwrapva, Tuple{Any}, ai), invoke(unwrapva, Tuple{Any}, bi))
-            c[i] = i == length(c) && (isa(ai, Core.TypeofVararg) || isa(bi, Core.TypeofVararg)) ? Vararg{ci} : ci
+            invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, i == length(c) && (isa(ai, Core.TypeofVararg) || isa(bi, Core.TypeofVararg)) ? Vararg{ci} : ci, i)
         end
         return Tuple{c...}
     elseif b <: Tuple
@@ -132,7 +134,7 @@ function typejoin(@nospecialize(a), @nospecialize(b))
                     aprimary = aprimary::UnionAll
                     # pushfirst!(vars, aprimary.var)
                     _growbeg!(vars, 1)
-                    vars[1] = getfield(aprimary, :var)
+                    invoke(setindex!, Tuple{Vector{Any}, Any, Int}, vars, getfield(aprimary, :var), 1)
                     aprimary = getfield(aprimary, :body)
                 end
             end
@@ -234,9 +236,9 @@ function typejoin_union_tuple(T::DataType)
             ci = U isa Type ? invoke(promote_typejoin_union, Tuple{Type}, U) : promote_typejoin_union(U::TypeVar)
         end
         if i == lr && pi isa Core.TypeofVararg
-            c[i] = isdefined(pi, :N) ? Vararg{ci, getfield(pi, :N)} : Vararg{ci}
+            invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, isdefined(pi, :N) ? Vararg{ci, getfield(pi, :N)} : Vararg{ci}, i)
         else
-            c[i] = ci
+            invoke(setindex!, Tuple{Vector{Any}, Any, Int}, c, ci, i)
         end
     end
     return invoke(rewrap_unionall, Tuple{Any, Any}, Tuple{c...}, T)
