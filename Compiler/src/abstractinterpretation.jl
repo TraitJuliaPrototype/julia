@@ -3055,9 +3055,10 @@ function edge_matches_sv(interp::AbstractInterpreter, frame::AbsIntState,
     if callee_method2 !== inf_method2 # limit only if user token match
         return false
     end
-    if isa(frame, InferenceState) && at_interp(cache_owner)(frame.interp) !== cache_owner(interp)
+    if isa(frame, InferenceState)
+        i = frame.interp
         # Don't assume that frames in different interpreters are the same
-        return false
+        (@at_interp i isa typeof(interp) cache_owner(i)) === cache_owner(interp) || return false
     end
     if !hardlimit || InferenceParams(interp).ignore_recursion_hardlimit
         # if this is a soft limit,
@@ -7323,6 +7324,7 @@ end
 # make as much progress on `frame` as possible (by handling cycles)
 warnlength::Int = 2500
 function typeinf(interp::AbstractInterpreter, frame::InferenceState)
+    I = typeof(interp)
     time_before = _time_ns()
     callstack = frame.callstack::Vector{AbsIntState}
     nextstates = CurrentState[]
@@ -7343,12 +7345,12 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState)
                 takenext = length(callstack)
             end
         end
-        interp = callee.interp
+        i = callee.interp
         nextstateid = takenext + 1 - frame.frameid
         while length(nextstates) < nextstateid
             push!(nextstates, CurrentState())
         end
-        if at_interp(doworkloop)(interp, callee)::Bool
+        if (@at_interp i isa I doworkloop(i, callee))::Bool
             # First drain the workloop. Note that since some scheduled work doesn't
             # affect the result (e.g. cfunction or abstract_call_method on
             # get_compileable_sig), but still must be finished up since it may see and
@@ -7357,14 +7359,14 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState)
         elseif isdefined(nextstates[nextstateid], :result) || !isempty(callee.ip)
             # Next make progress on this frame
             prev = length(callee.tasks) + 1
-            nextstates[nextstateid] = at_interp(typeinf_local)(interp, callee, nextstates[nextstateid])::CurrentState
+            nextstates[nextstateid] = (@at_interp i isa I typeinf_local(i, callee, nextstates[nextstateid]))::CurrentState
             reverse!(callee.tasks, prev)
         elseif callee.cycleid == length(callstack)
             # With no active ip's and no cycles, frame is done
             time_now = _time_ns()
             callee.time_self_ns += (time_now - time_before)
             time_before = time_now
-            at_interp(finish_nocycle)(interp, callee, time_before)
+            @at_interp i isa I finish_nocycle(i, callee, time_before)
             callee.frameid == 0 && break
             takenext = length(callstack)
             nextstateid = takenext + 1 - frame.frameid
@@ -7388,7 +7390,7 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState)
                 end
             end
             if no_active_ips_in_cycle
-                at_interp(finish_cycle)(interp, callstack, callee.cycleid, time_before)
+                @at_interp i isa I finish_cycle(i, callstack, callee.cycleid, time_before)
             end
             takenext = length(callstack)
             nextstateid = takenext + 1 - frame.frameid

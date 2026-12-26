@@ -264,7 +264,7 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState, time
     finishinfer!(frame, interp, frame.cycleid, opt_cache)
     opt = frame.result.src
     if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
-        at_interp(optimize)(interp, opt, frame.result) # (`opt` holds an interpreter too, of no known type)
+        @at_interp opt isa OptimizationState{typeof(interp)} optimize(interp, opt, frame.result)
     end
     # (rule 11: a frame that calls itself is a cycle of one, its calls into itself have its own answer below)
     record_calls_itself(frame.result) && record_share_cycle!(AbsIntState[frame], 1)
@@ -290,7 +290,8 @@ end
 names_own_code(opt_cache::IdDict{MethodInstance,CodeInstance}, result::InferenceResult) =
     isdefined(result, :ci) && get(opt_cache, result.linfo, nothing) === result.ci
 
-function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cycleid::Int, time_before::UInt64)
+function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState}, cycleid::Int, time_before::UInt64)
+    I = typeof(interp)
     cycle_valid_worlds = WorldRange()
     cycle_valid_effects = EFFECTS_TOTAL
     for frameid = cycleid:length(frames)
@@ -308,7 +309,8 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
         adjust_cycle_frame!(caller, cycle_valid_worlds, cycle_valid_effects)
-        at_interp(finishinfer!)(caller, caller.interp, cycleid, opt_cache, cycle_results)
+        i = caller.interp
+        @at_interp i isa I finishinfer!(caller, i, cycleid, opt_cache, cycle_results)
         time_now = _time_ns()
         caller.time_self_ns += (time_now - time_before)
         time_before = time_now
@@ -327,7 +329,8 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
             caller = frames[frameid]::InferenceState
             opt = caller.result.src
             opt isa OptimizationState || continue
-            irs[frameid] = at_interp(optimize_passes)(caller.interp, opt, caller.result)
+            i = caller.interp
+            irs[frameid] = @at_interp (i isa I && opt isa OptimizationState{I}) optimize_passes(i, opt, caller.result)
             dyn |= !is_nodyncall(caller.result.ipo_effects)
         end
         for frameid = length(frames):-1:cycleid
@@ -335,9 +338,10 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
             dyn && (caller.result.ipo_effects = Effects(caller.result.ipo_effects; nodyncall = false))
             opt = caller.result.src
             if opt isa OptimizationState
-                at_interp(optimize_finish!)(caller.interp, opt, caller.result, irs[frameid]::IRCode)
+                i = caller.interp
+                @at_interp (i isa I && opt isa OptimizationState{I}) optimize_finish!(i, opt, caller.result, irs[frameid]::IRCode)
                 if names_own_code(opt_cache, caller.result)
-                    opt.src.inlining_cost = at_interp(compute_inlining_cost)(caller.interp, caller.result, opt.optresult)::InlineCostType
+                    opt.src.inlining_cost = (@at_interp i isa I compute_inlining_cost(i, caller.result, opt.optresult))::InlineCostType
                 end
                 time_now = _time_ns()
                 caller.time_self_ns += (time_now - time_before)
@@ -357,9 +361,10 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         caller = frames[frameid]::InferenceState
         opt = caller.result.src
         if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
-            at_interp(optimize)(caller.interp, opt, caller.result)
+            i = caller.interp
+            @at_interp (i isa I && opt isa OptimizationState{I}) optimize(i, opt, caller.result)
             if names_own_code(opt_cache, caller.result)
-                opt.src.inlining_cost = at_interp(compute_inlining_cost)(caller.interp, caller.result, opt.optresult)::InlineCostType
+                opt.src.inlining_cost = (@at_interp i isa I compute_inlining_cost(i, caller.result, opt.optresult))::InlineCostType
                 cycle_results[caller.linfo] = caller.result
             end
             time_now = _time_ns()
@@ -399,7 +404,8 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         caller.time_start = time_start
         caller.time_caches = time_caches
         caller.time_paused = time_paused
-        at_interp(finish!)(caller.interp, caller, validation_world, time_before; in_cycle = true, cycle)
+        i = caller.interp
+        @at_interp i isa I finish!(i, caller, validation_world, time_before; in_cycle = true, cycle)
         if isdefined(caller.result, :ci)
             push!(cis, caller.result.ci)
         end
@@ -1111,8 +1117,9 @@ end
 
 function is_same_frame(interp::AbstractInterpreter, mi::MethodInstance, frame::InferenceState)
     # (an instance has code of each policy: its frame under the other one is another frame, compiler §2.4)
-    return mi === frame_instance(frame) && cache_owner(interp) === at_interp(cache_owner)(frame.interp) &&
-           facts_mode(interp) === facts_mode(frame.interp)
+    mi === frame_instance(frame) || return false
+    i = frame.interp
+    return cache_owner(interp) === (@at_interp i isa typeof(interp) cache_owner(i)) && facts_mode(interp) === facts_mode(i)
 end
 
 function poison_callstack!(infstate::InferenceState, topmost::InferenceState)
