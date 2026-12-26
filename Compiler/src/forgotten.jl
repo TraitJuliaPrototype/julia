@@ -101,11 +101,7 @@ for f in Any[===, <:, isa, typeof, Core.sizeof, nfields, isdefined, isdefinedglo
              Core._typevar, Core._compute_sparams, Core._defaultctors, Core._import, Core._using, Core.declare_global]
     push!(CLOSED_KEEPS, f)
 end
-# of them, those that give a type, and those that call a function
-const CLOSED_TYPES = IdSet{Any}()
-for f in Any[typeof, fieldtype, Core.declared_fieldtype, apply_type, Core.get_binding_type, Core._typevar]
-    push!(CLOSED_TYPES, f)
-end
+# of them, those that call a function
 const CLOSED_CALLS = IdSet{Any}()
 for f in Any[Core._apply_iterate, invoke, Core.invokelatest, Core.invoke_in_world, Core._call_in_world_total]
     push!(CLOSED_CALLS, f)
@@ -130,11 +126,6 @@ for s in (:jl_new_structv, :jl_new_structt, :jl_new_struct, :jl_new_struct_unini
 end
 for s in (:jl_call, :jl_call0, :jl_call1, :jl_call2, :jl_call3, :jl_call4, :jl_invoke, :jl_apply_generic)
     CLOSED_RUNTIME_MAKES[s] = false
-end
-# the runtime's functions that give a type
-const CLOSED_RUNTIME_TYPES = IdSet{Any}()
-for s in (:jl_type_unionall, :jl_type_union, :jl_type_intersection, :jl_instantiate_unionall, :jl_apply_type, :jl_rewrap_unionall)
-    push!(CLOSED_RUNTIME_TYPES, s)
 end
 # (Not the functions that run code given as an expression or a file, `jl_toplevel_eval_in`, `jl_load_`. A closed build is of the code it is
 # given: that no other method is defined and no other code runs is its premise, as it is for every call it resolves, compiler
@@ -209,28 +200,9 @@ function forgotten_field!(r::ForgottenReader, @nospecialize(O), @nospecialize(nm
     return forgotten_wide!(r, WideField(O, name, store ? :store : :read, forgotten_key(r.result)), T)
 end
 function forgotten_wide!(r::ForgottenReader, w::WideField, @nospecialize(T))
-    # (what is stored is of the type the field has at the object's: where that keeps its values' types, they are known without a value)
-    P = forgotten_site!(r, w, 0, w.how === :read ? T : closed_wide_type(w))
+    P = forgotten_site!(r, w, 0, w.how === :read ? T : Any)
     forgotten_note!(r, FG_WIDE, w, P)
     return P
-end
-# the type that a `WideField`'s value has at every type under its object's
-function closed_wide_type(w::WideField)
-    T = unwrap_unionall(w.object)
-    T isa DataType || return Any
-    T = T::DataType
-    if w.name === :element!
-        return T <: GenericMemoryRef ? rewrap_unionall(T.parameters[2], w.object) : Any
-    end
-    if T <: Tuple && !isempty(T.parameters) && isvarargtype(T.parameters[end])
-        n = length(T.parameters)
-        name = w.name
-        k = name isa Int ? name : n == 1 ? 1 : 0
-        F = k == 0 ? Any : k < n ? T.parameters[k] : unwrapva(T.parameters[n])
-        return rewrap_unionall(F, w.object)
-    end
-    i = isstructtype(T) ? closed_field_index(T, w.name) : 0
-    return i == 0 ? Any : rewrap_unionall(fieldtype(T, i), w.object)
 end
 function forgotten_element!(r::ForgottenReader, @nospecialize(R), @nospecialize(T), store::Bool)
     R isa DataType && isconcretetype(R) && R <: GenericMemoryRef && return forgotten_elements!(r, R)
@@ -290,19 +262,6 @@ function taken_answer!(out::Vector{Any}, @nospecialize(res), @nospecialize(edge)
         # (inference did not ask it: the optimizer names its instance)
         taken_answer!(out, specialize_method(match))
     end
-    isempty(out) || taken_compiled!(out, (out[end]::TakenAnswer).mi)
-    return nothing
-end
-# where a parameter of the method is not known, the code that runs is the instance at the compileable signature
-# (`compileable_specialization`), which may forget more of the arguments
-function taken_compiled!(out::Vector{Any}, mi::MethodInstance)
-    m = mi.def
-    m isa Method && any(@nospecialize(p) -> p isa TypeVar, mi.sparam_vals) || return nothing
-    sig = get_compileable_sig(m, mi.specTypes, mi.sparam_vals)
-    (sig === nothing || sig === mi.specTypes) && return nothing
-    sp_ = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::SimpleVector
-    wide = specialize_method(m, sig, sp_[2]::SimpleVector)
-    wide === nothing || wide === mi || taken_answer!(out, wide)
     return nothing
 end
 function taken_matches!(out::Vector{Any}, info::MethodMatchInfo, results, base::Int)
@@ -453,11 +412,9 @@ function forgotten_origins!(out::Vector{Any}, r::ForgottenReader, @nospecialize(
             none = forgotten_no_member(r, args)
             as = none || f isa Builtin && row !== nothing ? Any[] : taken_call(info)
             if none || !isempty(as)
-            elseif f isa Builtin && f in CLOSED_TYPES
-                push!(out, forgotten_types!(r, f))
             elseif f isa Builtin ? !(f in CLOSED_CALLS) || called_builtin(r, f, args) :
                    forgotten_type(r, args[1]) <: Core.OpaqueClosure || info isa DeclaredResultInfo || info isa CallableCallInfo
-                push!(out, T)
+                push!(out, T !== Union{} && T <: Type ? Any : T)     # (a type that a builtin gives may be of any kind)
             end                         # (else a call that is not resolved: the build refuses the code that makes it)
             for a in as
                 forgotten_results!(out, r, a::TakenAnswer)
@@ -481,14 +438,6 @@ end
 # whether a builtin that calls a function is given a builtin
 called_builtin(r::ForgottenReader, @nospecialize(f), args::Vector{Any}) =
     (k = f === Core._apply_iterate || f === Core.invoke_in_world ? 3 : 2; k <= length(args) && singleton_type(argextype(args[k], r.ir)) isa Builtin)
-# the place of a type that `f`, a builtin or a function of the runtime, gives
-function forgotten_types!(r::ForgottenReader, @nospecialize(f))
-    P = forgotten_site!(r, f, 0, Any)
-    for K in Any[DataType, UnionAll, Union, Core.TypeofBottom, TypeVar]
-        forgotten_type!(r, K, P)
-    end
-    return P
-end
 struct UpsilonValue; value::Any; end
 function upsilon_value(ir::IRCode, @nospecialize(u))
     u isa SSAValue || return nothing
@@ -790,9 +739,6 @@ function forgotten_foreign!(r::ForgottenReader, stmt::Expr, @nospecialize(T))
         (name === :jl_get_global || name === :jl_eval_globalref) && return forgotten_global!(r, nothing, nothing, false)
         (name === :jl_eqtable_get || name === :jl_eqtable_pop) && return forgotten_site!(r, IdDict, 0, Any)
         name === :jl_value_ptr && return forgotten_site!(r, Ptr, 0, Any)
-        if name in CLOSED_RUNTIME_TYPES
-            return forgotten_types!(r, name)
-        end
         haskey(CLOSED_RUNTIME_MAKES, name) || return T
     end
     what = name === nothing ? foreigncall_library(stmt.args[1]) : name
@@ -1378,23 +1324,11 @@ function closed_count_elements!(w::WideField, @nospecialize(P), done::BitSet)
     return nothing
 end
 
-# whether two names, one a symbol and one a number, may be of one field of an object under both types
+# whether two names may be of one field: a symbol and a number may (an element is no field)
 function closed_same_field(w::WideField, v::WideField)
     a, b = w.name, v.name
     (a === nothing || b === nothing || a === b) && return true
-    (a isa Symbol && b isa Int) || return a isa Int && b isa Symbol && closed_same_field(v, w)
-    a === :element! && return false
-    for O in (w.object, v.object)
-        T = unwrap_unionall(O)
-        T isa DataType || continue
-        T <: Tuple && return false
-        if T.name === _NAMEDTUPLE_NAME
-            names = T.parameters[1]
-            return !(names isa Tuple) || (b <= length(names) && names[b] === a)
-        end
-        isabstracttype(T) || return fieldindex(T, a, false) == b
-    end
-    return true
+    return a !== :element! && b !== :element! && typeof(a) !== typeof(b)
 end
 
 # the code of `mi` that the check or build in progress holds
