@@ -276,6 +276,7 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(vcat,            (Vector{T}, Vararg{Vector{T}}),      Vector{T},      (T,),   @__LINE__)
     _declare_base(reverse,         (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
     _declare_base(identity,        (T,),                                T,              (T,),   @__LINE__)
+    _declare_base(deepcopy,        (T,),                                T,              (T,),   @__LINE__)
     for f in (zeros, ones)
         _declare_base(f,           (Type{T}, Integer),                  Vector{T},      (T,),   @__LINE__)
         _declare_base(f,           (Type{T}, Integer, Integer),         Matrix{T},      (T,),   @__LINE__)
