@@ -240,6 +240,14 @@ _declare_base(string,       (Any, Any, Vararg{Any}),   String,            (), @_
 # (the items may be annotated strings, whose joined text is one: no `String` is stated)
 _declare_base(join,         (Union{Tuple, AbstractArray, AbstractDict, AbstractSet, Generator, KeySet, ValueIterator, AbstractString, Iterators.Reverse}, Vararg{Any}),
               AbstractString, (), @__LINE__)
+let Text = Union{AbstractChar, AbstractString}
+    _declare_base(*,        (Text, Text, Vararg{Text}), AbstractString,   (), @__LINE__)
+end
+for f in (lpad, rpad)
+    _declare_base(f,        (Any, Integer, Vararg{Union{AbstractChar, AbstractString}}), AbstractString, (), @__LINE__)
+end
+# (every string converts to a `String`, by one method of Base's)
+_declare_base(convert,      (Type{String}, AbstractString), String,       (), @__LINE__)
 # A number, or another value of a stated type, from text: `parse` raises where the text is none, `tryparse` returns `nothing`.
 let T = TypeVar(:T)
     _declare_base(parse,    (Type{T}, AbstractString), T,                 (T,), @__LINE__)
