@@ -72,7 +72,7 @@ struct _PlainCells{T,N,A<:AbstractArray{Option{T},N}} <: AbstractArray{Union{Mis
 end
 size(u::_PlainCells) = size(u.cells)
 axes(u::_PlainCells) = axes(u.cells)
-IndexStyle(::Type{_PlainCells{T,N,A}}) where {T,N,A} = IndexStyle(A)::IndexStyle
+IndexStyle(::Type{_PlainCells{T,N,A}}) where {T,N,A} = IndexStyle(A)::Union{IndexLinear,IndexCartesian}
 @propagate_inbounds getindex(u::_PlainCells, i::Int...) = u.cells[i...].held
 skipmissing(v::AbstractArray{Option{T},N}) where {T,N} = SkipMissing(_PlainCells{T,N,typeof(v)}(v))
 
