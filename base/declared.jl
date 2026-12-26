@@ -258,8 +258,7 @@ end
 # where no package has a method of its own. A row states the result and what it asks of the arguments. Where an argument
 # does not count (above) and its place is the container's own variable, the function converts it (`push!(v, x)` stores
 # `convert(T, x)`), so a value that `convert` is stated to take to `T` stands there too; the check asks that.
-let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = TypeVar(:D),
-    F = TypeVar(:F, Union{Function, Core.Dynamic, Core.Compiled}), Index = Union{Integer, CartesianIndex},
+let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = TypeVar(:D), Index = Union{Integer, CartesianIndex},
     Some = Union{UnitRange{Int}, OneTo{Int}, StepRange{Int,Int}, Vector{Int}, Vector{Bool}, BitVector, Colon}
     _declare_base(push!,           (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
     _declare_base(pushfirst!,      (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
@@ -301,8 +300,6 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(_array_for,      (Type{T}, Array{V,N}, HasShape{N}),  Array{T,N},     (T, V, N), @__LINE__)
     _declare_base(_array_for,      (Type{T}, Union{OneTo{Int}, UnitRange{Int}, StepRange{Int,Int}}, HasShape{1}), Vector{T}, (T,), @__LINE__)
     _declare_base(_array_for,      (Type{T}, Any, HasLength),           Vector{T},      (T,),   @__LINE__)
-    # (a type given as the function is kept as `Type{X}`, which no row says)
-    _declare_base(Generator,       (F, T),                              Generator{T,F}, (T, F), @__LINE__)
     # a dictionary: a key is compared by `isequal` and `hash`, which every value has, and converted where it is stored
     _declare_base(getindex,        (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
     _declare_base(setindex!,       (Dict{K,V}, V, K),                   Dict{K,V},      (K, V), @__LINE__)
