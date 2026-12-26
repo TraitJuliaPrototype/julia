@@ -1140,6 +1140,7 @@ STATIC_INLINE int jl_is_all_type(jl_value_t *v) JL_NOTSAFEPOINT
 }
 JL_DLLEXPORT jl_value_t *jl_type_all(jl_value_t **ts, size_t n);
 JL_DLLEXPORT jl_value_t *jl_supertrait_instances(jl_value_t *x);
+JL_DLLEXPORT int jl_holds_standin(jl_value_t *t, int depth) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_has_standin_type(jl_value_t *t, int depth) JL_NOTSAFEPOINT;
 // dispatch at a declaration (gf.c; compiler §5.4, §5.5): replay "insert m with the
 // member substituted" for every method m at the set or a set the member joins, and
