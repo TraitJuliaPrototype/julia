@@ -495,6 +495,8 @@ extern _Atomic(jl_svec_t*) jl_activated_entries JL_GLOBALLY_ROOTED; // the entri
 extern jl_genericmemory_t *jl_absence_sigs JL_GLOBALLY_ROOTED; // each set's absence signatures (datatype.c)
 extern jl_genericmemory_t *jl_func_set_methods JL_GLOBALLY_ROOTED; // each function's methods at sets (gf.c)
 extern jl_value_t *jl_split_table_miss_func JL_GLOBALLY_ROOTED; // the split tables' miss (gf.c, compiler §7.3)
+extern jl_value_t *jl_task_functions JL_GLOBALLY_ROOTED; // a closed build's task functions (task.c, compiler §7.6)
+JL_DLLEXPORT void JL_NORETURN jl_missed_member(jl_value_t *T, jl_value_t *set, jl_value_t *f);
 JL_DLLEXPORT jl_value_t *jl_call_shadows(jl_value_t *tt, jl_value_t *m0, int allow_final);
 // membership cells (compiler §5.6, datatype.c)
 void jl_activate_memberships(jl_array_t *list, size_t world);

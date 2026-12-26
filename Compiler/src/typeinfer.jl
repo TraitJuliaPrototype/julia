@@ -1907,8 +1907,12 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             t, _, _, _ = instanceof_tfunc(argextype(stmt.args[1], ci, sptypes))
             t <: Function || continue
             atype = Tuple{t, Vararg}
+        elseif isexpr(stmt, :new_opaque_closure)
+            # (a closure that stays is made with a pointer to its compiled code)
+            mi = opaque_closure_instance(stmt, ci, sptypes)
+            mi === nothing || push!(invokelatest_queue, mi)
+            continue
         else
-            # TODO: handle other StmtInfo like OpaqueClosure?
             continue
         end
         let workqueue = invokelatest_queue
@@ -1920,6 +1924,17 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             push!(workqueue, mi)
         end
     end
+end
+
+# The instance whose code codegen names where a closure `:new_opaque_closure` is made (`get_oc_function`): `nothing` where the closure's
+# signature or the types of what it captures are not known there, so that its code can only be compiled when the program runs
+function opaque_closure_instance(stmt::Expr, ci::CodeInfo, sptypes::Vector{VarState})
+    argt = argextype(stmt.args[1], ci, sptypes)
+    source = argextype(stmt.args[5], ci, sptypes)
+    argt isa Const && argt.val isa DataType && source isa Const && source.val isa Method || return nothing
+    env = argtypes_to_type(Any[widenconst(argextype(stmt.args[k], ci, sptypes)) for k in 6:length(stmt.args)])
+    isconcretetype(env) || return nothing
+    return specialize_method(source.val::Method, Tuple{env, (argt.val::DataType).parameters...}, svec())
 end
 
 function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UInt8)
@@ -2307,6 +2322,8 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim_m
         closed_build_reinfer!(latest, stale)
         closed_invalidate_callers!(codeinfos, stale, latest)
     end
+    # (what the binary's tasks may run: a task given another function ends the process with the build's message, compiler §7.6)
+    trim_mode != TRIM_NO && latest > 0 && ccall(:jl_set_task_functions, Cvoid, (Any,), svec(closed_tables().task_functions...))
     trim_mode != TRIM_NO && latest > 0 && closed_warn_script_globals()
     trim_mode != TRIM_NO && latest > 0 && closed_report_saturated()
     # the build's report of its sets (compiler §7.6), asked for by `JULIA_CLOSED_BUILD_REPORT`

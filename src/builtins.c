@@ -617,16 +617,47 @@ JL_CALLABLE(jl_f_throw_methoderror)
     return jl_nothing;
 }
 
+// A value of the type `T` that a closed build did not count reached a call of `f` that was built for the other members of `set` alone, or,
+// where `f` is NULL, a task. The process ends here, with the message: what the program would do next is wrong. So no handler catches it,
+// no task keeps it as its failure, and no exit hook of the program runs (Rust's `abort`, Swift's fatal error). The exit code is 1,
+// as an uncaught error's: a signal's is 0 in Julia's `Process.exitcode`
+JL_DLLEXPORT void JL_NORETURN jl_missed_member(jl_value_t *T, jl_value_t *set, jl_value_t *f)
+{
+    ios_t b;
+    ios_mem(&b, 1024);
+    JL_STREAM *s = (JL_STREAM*)&b;
+    jl_printf(s, "fatal: the build of this program missed ");
+    if (f == NULL) {
+        jl_printf(s, "a function that a task runs: a value of type ");
+        jl_static_show(s, T);
+        jl_printf(s, ", for which it made no code");
+    }
+    else {
+        jl_printf(s, "a member of ");
+        jl_static_show(s, set);
+        jl_printf(s, ": a value of type ");
+        jl_static_show(s, T);
+        jl_printf(s, " reached a call of ");
+        jl_static_show(s, f);
+        jl_printf(s, " that was built for the other members alone");
+    }
+    jl_printf(s, ". This is a fault of the build, not of the program, unless code that the program evaluates at run time "
+              "(`eval`, `include`) made the value: a build does not see such code\n");
+    ios_write(ios_safe_stderr, b.buf, (size_t)b.size);
+    uv_tty_reset_mode();
+    fflush(NULL);
+    _exit(1);
+}
+
 // Past the branches of a closed build's split at a set (`Core._split_rest`): `args`, the function first, are of the types
-// `counted` that the build counted; else the build missed a member of a set in `asked`, the call's types before the split, and
-// the error says so.
+// `counted` that the build counted; else the build missed a member of a set in `asked`, the call's types before the split
 JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *asked, jl_value_t *args)
 {
     if (jl_isa(args, counted))
         return;
     size_t i, n = jl_nfields(args);
     jl_value_t *x = NULL, *f = jl_get_nth_field(args, 0), *s = NULL;
-    JL_GC_PUSH3(&x, &f, &s);
+    JL_GC_PUSH2(&x, &f);
     for (i = 0; i < n; i++) {
         x = jl_get_nth_field(args, i);
         s = jl_tparam(asked, i);
@@ -634,22 +665,8 @@ JL_DLLEXPORT void jl_split_rest(jl_value_t *counted, jl_value_t *asked, jl_value
         if (counted == jl_bottom_type ? !jl_is_concrete_type(s) : !jl_isa(x, jl_tparam(counted, i)))
             break;
     }
-    ios_t b[3];
-    jl_value_t *shown[3] = {(jl_value_t*)jl_typeof(x), s, f};
-    for (i = 0; i < 3; i++) {
-        ios_mem(&b[i], 256);
-        jl_static_show((JL_STREAM*)&b[i], shown[i]);
-        ios_putc(0, &b[i]);
-    }
-    x = jl_pchar_to_string(b[0].buf, strlen(b[0].buf));
-    s = jl_pchar_to_string(b[1].buf, strlen(b[1].buf));
-    f = jl_pchar_to_string(b[2].buf, strlen(b[2].buf));
-    for (i = 0; i < 3; i++)
-        ios_close(&b[i]);
-    jl_errorf("the build of this program missed a member of %s: a value of type %s reached a call of %s that was built for the "
-              "other members alone. This is a fault of the build, not of the program, unless code that the program evaluates at "
-              "run time (`eval`, `include`) made the value: a build does not see such code",
-              jl_string_data(s), jl_string_data(x), jl_string_data(f));
+    x = (jl_value_t*)jl_typeof(x);
+    jl_missed_member(x, s, f);
 }
 
 JL_CALLABLE(jl_f_ifelse)
