@@ -564,20 +564,8 @@ end
 declared_open_argument(::AbstractInterpreter, @nospecialize(p)) =
     (!isconcretetype(p) && ccall(:jl_has_open_set, Cint, (Any,), p) != 0) || has_standin(p)
 
-# Whether `p` holds an opaque stand-in (a type whose TypeName carries the bit `jl_set_standin` sets), at any depth
-function has_standin(@nospecialize(p), depth::Int = 0)
-    depth > 8 && return false
-    p isa Union && return has_standin(p.a, depth + 1) || has_standin(p.b, depth + 1)
-    p isa UnionAll && return has_standin(p.body, depth + 1)
-    isvarargtype(p) && return isdefined(p, :T) && has_standin(unwrapva(p), depth + 1)
-    p isa DataType || return false
-    getfield(p.name, :flags)::UInt8 & 0x40 == 0x40 && return true
-    ps = p.parameters
-    for i = 1:length(ps)
-        has_standin(ps[i], depth + 1) && return true
-    end
-    return false
-end
+# Whether `p` holds an opaque stand-in (a type whose TypeName carries the bit `jl_set_standin` sets), at any depth, in a variable's bound too
+has_standin(@nospecialize(p)) = ccall(:jl_has_standin_type, Cint, (Any, Cint), p, 0) != 0
 
 # Whether the call's keywords, `nt` (a NamedTuple type, or nothing for a call without keywords), are declared by
 # the entry's keywords `kw`: each name declared, its type within the declared one (bounded by the variables of `sig`)

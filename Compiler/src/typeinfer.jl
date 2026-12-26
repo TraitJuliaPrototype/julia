@@ -851,7 +851,7 @@ function closed_keep_unopt!(interp::NativeInterpreter, me::InferenceState)
     (interp.mode.unopt && c isa ClosedCheck && c.unopt !== nothing) || return nothing
     mi = me.linfo
     (mi.def isa Method && !is_constproped(me)) || return nothing
-    ccall(:jl_has_standin_type, Cint, (Any, Cint), mi.specTypes, 0) == 0 && return nothing
+    has_standin(mi.specTypes) || return nothing
     (c.unopt::IdDict{MethodInstance,CodeInfo})[mi] = copy(me.src)
     return nothing
 end
