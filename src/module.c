@@ -834,10 +834,10 @@ JL_DLLEXPORT int jl_method_fully_typed(jl_method_t *m) JL_NOTSAFEPOINT
 }
 // Whether the method's code asks at its run where it holds a run-time site (compiler §2.7): the mode, but 0 where its
 // module's check has passed. Full typing is settled there, and the mark stays, for the checks and builds that read it. A
-// method's own mode, and a method defined after the check that no check of its own passed, ask as before.
+// method's own mode, and a method that no check that passed has read, ask as before.
 JL_DLLEXPORT int jl_method_asks_at_run(jl_method_t *m) JL_NOTSAFEPOINT
 {
-    if (!(m->facts & (4 | 8 | JL_METHOD_AFTER_CHECK)) && (m->module->trait_options & JL_MODULE_CHECKED))
+    if (!(m->facts & (4 | 8 | JL_METHOD_UNCHECKED)) && (m->module->trait_options & JL_MODULE_CHECKED))
         return 0;
     return jl_method_fully_typed(m);
 }
@@ -846,10 +846,11 @@ JL_DLLEXPORT void jl_set_module_checked(jl_module_t *self)
 {
     self->trait_options |= JL_MODULE_CHECKED;
 }
-// a method defined in such a module later, whose own check, where it is defined, passed
-JL_DLLEXPORT void jl_set_method_checked(jl_method_t *m)
+// whether a check that passed read the method: one defined in such a module later, by its own check where it is defined; one
+// of the module's that no entry reaches, none: a call of it from elsewhere asks when it runs
+JL_DLLEXPORT void jl_set_method_checked(jl_method_t *m, int read)
 {
-    m->facts &= (uint8_t)~JL_METHOD_AFTER_CHECK;
+    m->facts = read ? m->facts & (uint8_t)~JL_METHOD_UNCHECKED : m->facts | JL_METHOD_UNCHECKED;
 }
 // The trait language's scope options (compiler §2.1), as bits: 1 bounded, 2 no_pirates; fully typed
 // mode 16 warn, 32 enforce; 64 owner_only (compiler §1.2: the functions the module neither exports nor

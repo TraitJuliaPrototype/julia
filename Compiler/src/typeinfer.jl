@@ -851,7 +851,7 @@ function closed_keep_unopt!(interp::NativeInterpreter, me::InferenceState)
     (interp.mode.unopt && c isa ClosedCheck && c.unopt !== nothing) || return nothing
     mi = me.linfo
     (mi.def isa Method && !is_constproped(me)) || return nothing
-    ccall(:jl_has_standin_type, Cint, (Any, Cint), mi.specTypes, 0) == 0 && return nothing
+    has_standin(mi.specTypes) || return nothing
     (c.unopt::IdDict{MethodInstance,CodeInfo})[mi] = copy(me.src)
     return nothing
 end
@@ -1752,7 +1752,7 @@ function follow_named_instance(queue::CompilationQueue, m::MethodInstance, namer
         if a.def === method && p isa MethodInstance && p.def === namer.def
             interp = queue.interp
             depth = interp === nothing ? InferenceParams().tuple_complexity_limit_depth :
-                                         InferenceParams(interp).tuple_complexity_limit_depth
+                                         (at_interp(InferenceParams)(interp)::InferenceParams).tuple_complexity_limit_depth
             spec_len = length((unwrap_unionall(method.sig)::DataType).parameters) + 1
             if namer.def === method
                 # (a direct recursion: compared with the caller, as inference compares with the frame that calls)
@@ -1922,7 +1922,7 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
             mi = at_interp(compileable_specialization_for_call)(workqueue.interp, atype)::Union{Nothing,MethodInstance}
             mi === nothing && continue
 
-            isexpr(stmt, :cfunction) && closed_build(workqueue.interp) && closed_called_by_c!(mi)
+            isexpr(stmt, :cfunction) && at_interp(closed_build)(workqueue.interp)::Bool && closed_called_by_c!(mi)
             push!(workqueue, mi)
         end
     end
@@ -1976,10 +1976,10 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         sptypes = sptypes_from_meth_instance(mi)
         collectinvokes!(workqueue, src, sptypes)
         if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
-            cached = equivalent_cached_ci(callee, get_inference_world(workqueue.interp))
+            cached = equivalent_cached_ci(callee, at_interp(get_inference_world)(workqueue.interp)::UInt)
             if cached === callee
                 # make sure callee is gc-rooted and cached, as required by jl_add_codeinst_to_jit
-                code_cache(workqueue.interp)[mi] = callee
+                at_interp(cache_code!)(workqueue.interp, mi, callee)
             else
                 # use an existing CI from the cache, if there is available one that is compatible
                 callee === ci && (ci = cached)
@@ -2008,9 +2008,10 @@ function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt
     return typeinf_ext_toplevel(NativeInterpreter(world; inf_params, facts), mi, source_mode)
 end
 
-# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`, of the kind `interp` makes.
-function holds_plain_code(interp::AbstractInterpreter, mi::MethodInstance, world::UInt)
-    output = cache_policy(interp) >= POLICY_FOR_OUTPUT - 1
+cache_code!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstance) = (code_cache(interp)[mi] = ci; nothing)
+
+# Whether `mi` has a CodeInstance of Julia's own owner compiled plainly, valid in `world`, for output or not.
+function holds_plain_code(mi::MethodInstance, world::UInt, output::Bool)
     isdefined(mi, :cache) || return false
     ci = mi.cache
     while true
@@ -2027,7 +2028,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
     external_linkage::Bool,
 )
     interp = workqueue.interp
-    world = get_inference_world(interp)
+    world = at_interp(get_inference_world)(interp)::UInt
     # the queue's roots: no instance's code reached them (the chain `follow_named_instance` reads ends there)
     for item in workqueue.tocompile
         mi = queue_item_mi(item)
@@ -2045,14 +2046,14 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             if item.def.primary_world <= world
                 # under the policy of the method as the queue reaches it (compiler §2.3); under the setting
                 # `all` an image's list is reached as the runtime reaches it, by facts (compiler §2.5)
-                reach_facts = code_policy(interp) == 1 || ccall(:jl_compile_by_facts_all, Cint, ()) != 0
+                reach_facts = at_interp(code_policy)(interp)::Cint == 1 || ccall(:jl_compile_by_facts_all, Cint, ()) != 0
                 facts = item.def isa Method && mi_policy_facts_at(item, reach_facts)
                 ci = at_interp(typeinf_ext)(item.def isa Method ? interp_for_policy(interp, facts) : interp,
                                  item, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(workqueue, ci)
                 # and plainly too where plain code (the compiler's, under `all`) reached it in this process:
                 # an image keeps machine code for each policy of code it holds
-                if facts && holds_plain_code(interp, item, world)
+                if facts && ci isa CodeInstance && holds_plain_code(item, world, ci_for_output(ci))
                     ci = at_interp(typeinf_ext)(interp_for_policy(interp, false), item, SOURCE_MODE_GET_SOURCE)
                     ci isa CodeInstance && push!(workqueue, ci)
                 end
@@ -2102,7 +2103,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 collectinvokes!(workqueue, src, sptypes; invokelatest_queue, external_linkage, instances = true, from = mi)
                 # an image holds the code a facts run-time site reaches whatever the values (compiler §9)
                 if invokelatest_queue !== nothing && callee.owner === nothing && ci_policy_facts(callee)
-                    for target in rtsite_targets(interp, src, sptypes)
+                    for target in at_interp(rtsite_targets)(interp, src, sptypes)::Vector{MethodInstance}
                         isinspected(workqueue, target) && continue
                         note_reached!(workqueue, target, mi)
                         markinspected!(workqueue, target)
@@ -2115,7 +2116,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 if iszero(ccall(:jl_mi_cache_has_ci, Cint, (Any, Any), mi, callee))
                     cached = equivalent_cached_ci(callee, world)
                     if cached === callee
-                        code_cache(interp)[mi] = callee
+                        at_interp(cache_code!)(interp, mi, callee)
                     else
                         # Use an existing CI from the cache, if there is available one that is compatible
                         closed_active() === nothing || push!(closed_tables().made_again, callee)

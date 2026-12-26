@@ -484,9 +484,9 @@ void jl_call_module_end_hook(jl_module_t *m);
 // `__init__` runs where any process loads it, also one that writes an output that is not incremental
 #define JL_MODULE_LIBRARY 128
 // The module's package check passed (compiler §2.7), a bit a submodule does not take either: the code of the methods it
-// has by then asks nothing when it runs. A method defined in it later is marked (`JL_METHOD_AFTER_CHECK`)
+// has by then asks nothing when it runs. A method defined in it later is marked (`JL_METHOD_UNCHECKED`)
 #define JL_MODULE_CHECKED 8
-#define JL_METHOD_AFTER_CHECK 16 // a bit of `jl_method_t.facts`
+#define JL_METHOD_UNCHECKED 16 // a bit of `jl_method_t.facts`
 void jl_run_library_initializer(jl_module_t *m);
 extern jl_array_t *jl_declared_memberships JL_GLOBALLY_ROOTED; // this session's, for images (datatype.c)
 extern jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED; // the sets' candidates (datatype.c)
@@ -1142,6 +1142,7 @@ STATIC_INLINE int jl_is_all_type(jl_value_t *v) JL_NOTSAFEPOINT
 }
 JL_DLLEXPORT jl_value_t *jl_type_all(jl_value_t **ts, size_t n);
 JL_DLLEXPORT jl_value_t *jl_supertrait_instances(jl_value_t *x);
+JL_DLLEXPORT int jl_holds_standin(jl_value_t *t, int depth) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_has_standin_type(jl_value_t *t, int depth) JL_NOTSAFEPOINT;
 // dispatch at a declaration (gf.c; compiler §5.4, §5.5): replay "insert m with the
 // member substituted" for every method m at the set or a set the member joins, and

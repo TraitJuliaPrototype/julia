@@ -97,7 +97,7 @@ function hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsI
     intersects_now(a, b) && return true
     negative_fold_blocked(a, b, sv) || return false
     sv = recording_frame(sv)
-    return !(sv isa InferenceState && program_answers!(sv, closed_program(sv.interp), :final_disjoint))
+    return !(sv isa InferenceState && program_answers!(sv, closed_program(sv), :final_disjoint))
 end
 # Base's question, by the members of this world: for who records what the "no" rests on (gate n241 lists the uses).
 intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bottom

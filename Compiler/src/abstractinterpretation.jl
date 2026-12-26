@@ -564,20 +564,8 @@ end
 declared_open_argument(::AbstractInterpreter, @nospecialize(p)) =
     (!isconcretetype(p) && ccall(:jl_has_open_set, Cint, (Any,), p) != 0) || has_standin(p)
 
-# Whether `p` holds an opaque stand-in (a type whose TypeName carries the bit `jl_set_standin` sets), at any depth
-function has_standin(@nospecialize(p), depth::Int = 0)
-    depth > 8 && return false
-    p isa Union && return has_standin(p.a, depth + 1) || has_standin(p.b, depth + 1)
-    p isa UnionAll && return has_standin(p.body, depth + 1)
-    isvarargtype(p) && return isdefined(p, :T) && has_standin(unwrapva(p), depth + 1)
-    p isa DataType || return false
-    getfield(p.name, :flags)::UInt8 & 0x40 == 0x40 && return true
-    ps = p.parameters
-    for i = 1:length(ps)
-        has_standin(ps[i], depth + 1) && return true
-    end
-    return false
-end
+# Whether `p` holds an opaque stand-in (a type whose TypeName carries the bit `jl_set_standin` sets), at any depth, in a variable's bound too
+has_standin(@nospecialize(p)) = ccall(:jl_has_standin_type, Cint, (Any, Cint), p, 0) != 0
 
 # Whether the call's keywords, `nt` (a NamedTuple type, or nothing for a call without keywords), are declared by
 # the entry's keywords `kw`: each name declared, its type within the declared one (bounded by the variables of `sig`)
@@ -728,6 +716,7 @@ closed_package(interp::NativeInterpreter) = interp.mode.methods_final === :own
 # call in the latest world) read `closed_build(interp)`: no package changes them.
 closed_program(interp::AbstractInterpreter) = closed_build(interp) && !closed_package(interp)
 closed_program(interp::NativeInterpreter) = interp.mode.members_final
+closed_program(sv::InferenceState) = (i = sv.interp; (@at_interp i isa NativeInterpreter closed_program(i))::Bool)
 # `Compiled{<:X}` where the call is the wrapper's constructor at a value known only by its trait `X`; else nothing
 function closed_wrapper_of(@nospecialize(func), argtypes::Vector{Any})
     (func === Core.Compiled && length(argtypes) == 2) || return nothing
@@ -2767,7 +2756,7 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
     alias = nothing
     thentype = elsetype = Any
     condval = maybe_extract_const_bool(rt)
-    ⊑, ⋤, closed = partialorder(𝕃ᵢ), strictneqpartialorder(𝕃ᵢ), closed_program(sv.interp)
+    ⊑, ⋤, closed = partialorder(𝕃ᵢ), strictneqpartialorder(𝕃ᵢ), closed_program(sv)
     for i in 1:length(fargs)
         # find the first argument which supports refinement,
         # and intersect all equivalent arguments with it
@@ -3883,7 +3872,7 @@ function matching_cache_argtypes(𝕃::AbstractLattice, mi::MethodInstance,
             if slotid !== nothing
                 # using union-split signature, we may be able to narrow down `Conditional`
                 sigt = widenconst(slotid > nargs ? argtypes[slotid] : cache_argtypes[slotid])
-                closed = closed_program(sv.interp)
+                closed = closed_program(sv)
                 thentype = relied_meet(𝕃, cnd.thentype, sigt, sv, closed)
                 elsetype = relied_meet(𝕃, cnd.elsetype, sigt, sv, closed)
                 if thentype === Bottom && elsetype === Bottom

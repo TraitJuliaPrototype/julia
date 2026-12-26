@@ -2035,29 +2035,62 @@ JL_DLLEXPORT void jl_set_standin(jl_value_t *T)
     ((jl_datatype_t*)uw)->name->standin = 1;
 }
 
-// Whether a stand-in occurs in `t` at any depth (an instance at a stand-in is the library's check's, traits §14.1)
+// Whether a stand-in occurs in `t` at any depth (an instance at a stand-in is the library's check's, traits §14.1): 1, or 0;
+// 2 where this does not say (a type's parameter that is a value with objects in it, other than names; nested past the limit)
+JL_DLLEXPORT int jl_holds_standin(jl_value_t *t, int depth) JL_NOTSAFEPOINT
+{
+    if (depth > 64)
+        return 2;
+    int r = 0;
+#define HOLDS(x) do { \
+        int q = jl_holds_standin((jl_value_t*)(x), depth + 1); \
+        if (q == 1) \
+            return 1; \
+        r |= q; /* (0 or 2) */ \
+    } while (0)
+    if (jl_is_datatype(t)) {
+        if (((jl_datatype_t*)t)->name->standin)
+            return 1;
+        size_t i, n = jl_nparams(t);
+        for (i = 0; i < n; i++)
+            HOLDS(jl_tparam(t, i));
+    }
+    else if (jl_is_typevar(t)) {
+        HOLDS(((jl_tvar_t*)t)->ub);
+        HOLDS(((jl_tvar_t*)t)->lb);
+    }
+    else if (jl_is_unionall(t)) {
+        HOLDS(((jl_unionall_t*)t)->var);
+        HOLDS(((jl_unionall_t*)t)->body);
+    }
+    else if (jl_is_uniontype(t)) {
+        HOLDS(((jl_uniontype_t*)t)->a);
+        HOLDS(((jl_uniontype_t*)t)->b);
+    }
+    else if (jl_is_vararg(t)) {
+        if (((jl_vararg_t*)t)->T != NULL)
+            HOLDS(((jl_vararg_t*)t)->T);
+        if (((jl_vararg_t*)t)->N != NULL)
+            HOLDS(((jl_vararg_t*)t)->N);
+    }
+    else if (!jl_is_symbol(t)) {
+        jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(t);
+        size_t i, objects = dt->layout->npointers;
+        for (i = 0; jl_is_tuple(t) && i < jl_datatype_nfields(dt); i++) {
+            if (jl_field_isptr(dt, i)) {
+                HOLDS(jl_get_nth_field_noalloc(t, i));
+                objects--;
+            }
+        }
+        if (objects != 0)
+            r |= 2;
+    }
+#undef HOLDS
+    return r;
+}
 JL_DLLEXPORT int jl_has_standin_type(jl_value_t *t, int depth) JL_NOTSAFEPOINT
 {
-    if (depth > 12)
-        return 0;
-    if (jl_is_unionall(t))
-        return jl_has_standin_type(((jl_unionall_t*)t)->body, depth + 1) || jl_has_standin_type((jl_value_t*)((jl_unionall_t*)t)->var->ub, depth + 1);
-    if (jl_is_uniontype(t))
-        return jl_has_standin_type(((jl_uniontype_t*)t)->a, depth + 1) || jl_has_standin_type(((jl_uniontype_t*)t)->b, depth + 1);
-    if (jl_is_vararg(t)) {
-        jl_value_t *T = ((jl_vararg_t*)t)->T;
-        return T != NULL && jl_has_standin_type(T, depth + 1);
-    }
-    if (!jl_is_datatype(t))
-        return 0;
-    if (((jl_datatype_t*)t)->name->standin)
-        return 1;
-    size_t i, n = jl_nparams(t);
-    for (i = 0; i < n; i++) {
-        if (jl_has_standin_type(jl_tparam(t, i), depth + 1))
-            return 1;
-    }
-    return 0;
+    return jl_holds_standin(t, depth) == 1;
 }
 
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T)
