@@ -1229,8 +1229,8 @@ _option_equal(x, y) =
     (x isa Option ? (a = x.held; y isa Option ? (b = y.held; a === missing ? b === missing : b !== missing && a == b) : a !== missing && a == y) :
                     (b = (y::Option).held; b !== missing && x == b))::Bool
 _option_order(f, x, y) =
-    x isa Option ? (a = x.held; a === missing ? Option{Bool}(missing) : Option{Bool}(f(a, y))) :
-                   (b = (y::Option).held; b === missing ? Option{Bool}(missing) : Option{Bool}(f(x, b)))
+    (x isa Option ? (a = x.held; a === missing ? Option{Bool}(missing) : Option{Bool}(f(a, y))) :
+                    (b = (y::Option).held; b === missing ? Option{Bool}(missing) : Option{Bool}(f(x, b))))::Option{Bool}
 
 function popfirst! end
 

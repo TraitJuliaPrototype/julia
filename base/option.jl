@@ -8,12 +8,13 @@
 @noinline _nothing_there(@nospecialize T) =
     throw(MissingException(LazyString("the value is missing (an empty Option{", T, "}). Ask `ismissing(x)` before `x[]`, or say what a missing one counts as: `coalesce(x, d)`")))
 
-Option{T}(x::Option{T}) where {T} = x
-Option{T}(x::Option) where {T} = (v = x.held; Option{T}(v === missing ? v : convert(T, v)::T))
-Option{T}(x) where {T} = Option{T}(convert(T, x)::T)
 Option(x::T) where {T} = Option{T}(x)
+Option{T}(x) where {T} = convert(Option{T}, x)
 convert(::Type{Option{T}}, x::Option{T}) where {T} = x
-convert(::Type{Option{T}}, x) where {T} = Option{T}(x)
+# (one method: `x` may be a `T`, which may be an `Option` itself, or an `Option` of another type, whose value is converted)
+convert(::Type{Option{T}}, x) where {T} =
+    x isa Union{T,Missing} ? Option{T}(x) : x isa Option && ismissing(x) ? Option{T}(missing) :
+    Option{T}(convert(T, x isa Option ? x.held : x)::T)
 
 getindex(x::Option{T}) where {T} = (v = x.held; v === missing ? _nothing_there(T) : v)
 coalesce(x::Option{T}, d::T) where {T} = (v = x.held; v === missing ? d : v)
@@ -28,14 +29,14 @@ map(f, x::Option{T}) where {T} = (S = promote_op(f, T); v = x.held; Option{S}(v 
 ==(a::Option, b::Option) = _option_equal(a, b)
 ==(a::Option, ::Missing) = ismissing(a)
 ==(::Missing, b::Option) = ismissing(b)
-isequal(a::Option, b::Option) = isequal(a.held, b.held)
+isequal(a::Option, b::Option) = isequal(a.held, b.held)::Bool
 isequal(a::Option, ::Missing) = ismissing(a)
 isequal(::Missing, b::Option) = ismissing(b)
-hash(x::Option, h::UInt) = hash(x.held, h)
+hash(x::Option, h::UInt) = hash(x.held, h)::UInt
 
 # The order that sorts is total, a missing value last, as Julia sorts `missing`. A comparison is an `Option{Bool}`,
 # missing where a value is: `_option_order`, by the fallbacks of `<` and `<=`, which `>` and `>=` ask.
-isless(a::Option{T}, b::Option{T}) where {T} = (x = a.held; y = b.held; x !== missing && (y === missing || isless(x, y)))
+isless(a::Option{T}, b::Option{T}) where {T} = (x = a.held; y = b.held; x !== missing && (y === missing || isless(x, y)::Bool))
 for f in (:<, :<=)
     @eval $f(::Option, ::Missing) = Option{Bool}(missing)
     @eval $f(::Missing, ::Option) = Option{Bool}(missing)
@@ -46,14 +47,15 @@ for f in (:min, :max)
 end
 
 # Printed as its value or `missing` where the type is known (an array's element, a struct's field), with the type elsewhere
-print(io::IO, x::Option) = print(io, x.held)
+print(io::IO, x::Option) = (print(io, x.held); nothing)
 function show(io::IO, x::Option{T}) where {T}
     inner = IOContext(io, :typeinfo => T)
-    io_typeinfo(io) === Option{T} && return show(inner, x.held)
+    io_typeinfo(io) === Option{T} && return (show(inner, x.held); nothing)
     show(io, typeof(x.held) === T ? Option : Option{T})
     print(io, "(")
     show(inner, x.held)
     print(io, ")")
+    return nothing
 end
 function _option_hint(io::IO, ex, argtypes, kwargs)
     any(T -> T isa Type && T <: Option, argtypes) || return
