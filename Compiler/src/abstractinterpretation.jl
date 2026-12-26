@@ -1209,10 +1209,9 @@ function closed_place_name(@nospecialize(P))
     P isa ClosedSite || return Any["a value typed `", P, "`"]
     key = P.key
     key isa MethodInstance && return P.k == 0 ? Any["the result of `", key, "`"] : Any["the argument ", P.k - 1, " of `", key, "`"]
-    key isa Forgotten && return closed_place_name(ClosedSite(key.mi, P.k))
     key === Module && return Any["a global whose name the code does not know"]
     key isa GlobalRef && return Any["the global `", key, "`"]
-    key isa WideField && key.how === :made && key.name === nothing && return Any["what `", key.at isa Forgotten ? key.at.mi : key.at, "` makes"]
+    key isa WideField && key.how === :made && key.name === nothing && return Any["what `", key.at, "` makes"]
     key isa WideField && return Any["a field of a value typed `", key.object, "`"]
     key isa DataType && P.k > 0 && return Any["the field `", fieldname(key, P.k), "` of `", key, "`"]
     key isa DataType && key <: GenericMemoryRef && return Any["the elements of a memory of `", key.parameters[2], "`"]
