@@ -1706,11 +1706,13 @@ queue_item_mi(@nospecialize item) = item isa CodeInstance ? get_ci_mi(item) : it
 # into `queue`, and returns whether there is one
 function closed_task_functions!(queue::CompilationQueue)
     t = closed_tables()
-    P = ClosedSite(Task, fieldindex(Task, :code, false))
     more = false
     R = IdSet{Any}()
-    push!(R, P)
-    for S in closed_places_into!(R, Any[P]), T in t.used_types
+    push!(R, CLOSED_TASK_CODE)
+    closed_places_into!(R, Any[CLOSED_TASK_CODE])
+    unknown = closed_unknown_in(R, Any)
+    unknown === nothing || closed_note_saturated!(CLOSED_TASK_CODE, 0, unknown)
+    for S in R, T in t.used_types
         S in t.used_at[T] && !(T in t.task_functions) || continue
         push!(t.task_functions, T)
         mi = at_interp(compileable_specialization_for_call)(queue.interp, Tuple{T})::Union{Nothing,MethodInstance}

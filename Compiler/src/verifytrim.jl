@@ -19,7 +19,7 @@ using ..Compiler:
      unsafe_pointer_to_objref, widenconst, isconcretetype, use_const_api, mi_policy_facts_at, ci_policy_facts,
      findall, method_table, has_flag, isdispatchtuple, isvarargtype, unwrap_unionall, ClosedCheck, get_inference_world,
      IR_FLAG_OPEN_SET, IR_FLAG_NO_MEMBER, method_fully_typed, has_standin, declared_typename,
-     closed_drop_kept_bindings, reads_owner, closed_saturated_reason, closed_missed_set,
+     closed_drop_kept_bindings, reads_owner, closed_saturated_reason, closed_missed_set, CLOSED_TASK_CODE,
      # misc
      @nospecialize, @assert, C_NULL
 using ..IRShow: LineInfoNode, print, show, println, append_scopes!, IOContext, IO, normalize_method_name, is_expected_union
@@ -1038,6 +1038,10 @@ function verify_codeinstance!(interp::NativeInterpreter, codeinst::CodeInstance,
                 else
                     error = "disallowed ccall with non-constant name and no library"
                 end
+            elseif foreigncall isa QuoteNode && foreigncall.value === :jl_new_task
+                # (the runtime calls it: no call in the code names its method)
+                why = closed_saturated_reason(CLOSED_TASK_CODE)
+                why === nothing || (error = note_text("unresolved function of a task: the functions that tasks run cannot be listed: ", why...))
             end
         elseif isexpr(stmt, :new_opaque_closure)
             # (its code is named where it is made, or compiled when the program runs, which a binary cannot: `get_oc_function`)
