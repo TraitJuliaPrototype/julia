@@ -2017,6 +2017,10 @@ function declared_result_at(@nospecialize(sig), @nospecialize(rt), @nospecialize
         v = vals[i]
         v isa TypeVar && (rt = each_of_union(v, rt))
     end
+    # (a variable bounded by another: `T` at `max(x::S, y::S) where {S<:T}`)
+    while rt isa TypeVar
+        rt = rt.ub
+    end
     return has_free_typevars(rt) ? rewrap_unionall(rt, sig) : rt
 end
 

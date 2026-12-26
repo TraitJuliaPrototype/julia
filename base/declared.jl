@@ -303,7 +303,7 @@ end
 # does not count (above) and its place is the container's own variable, the function converts it (`push!(v, x)` stores
 # `convert(T, x)`), so a value that `convert` is stated to take to `T` stands there too; the check asks that.
 let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = TypeVar(:D), Index = Union{Integer, CartesianIndex},
-    A = TypeVar(:A, AbstractDict), VectorPairs = UnionAll(T, Pairs{Int, T, LinearIndices{1, Tuple{OneTo{Int}}}, Vector{T}}),
+    VectorPairs = UnionAll(T, Pairs{Int, T, LinearIndices{1, Tuple{OneTo{Int}}}, Vector{T}}),
     Some = Union{UnitRange{Int}, OneTo{Int}, StepRange{Int,Int}, Vector{Int}, Vector{Bool}, BitVector, Colon}
     _declare_base(push!,           (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
     _declare_base(pushfirst!,      (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
@@ -368,7 +368,7 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(getindex,        (AbstractDict{K,V}, Any),            V,              (K, V), @__LINE__)
     _declare_base(get,             (AbstractDict{K,V}, Any, D),         Union{V, D},    (K, V, D), @__LINE__)
     _declare_base(haskey,          (AbstractDict, Any),                 Bool,           (),     @__LINE__)
-    _declare_base(delete!,         (A, Any),                            A,              (A,),   @__LINE__)
+    _declare_base(delete!,         (AbstractDict{K,V}, Any),            AbstractDict{K,V}, (K, V), @__LINE__)
     # a dictionary: a key is compared by `isequal` and `hash`, which every value has, and converted where it is stored
     _declare_base(getindex,        (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
     _declare_base(setindex!,       (Dict{K,V}, V, K),                   Dict{K,V},      (K, V), @__LINE__)
