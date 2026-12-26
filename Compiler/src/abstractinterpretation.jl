@@ -1986,7 +1986,8 @@ trusted_effects(interp::AbstractInterpreter, bits::UInt8, effects::Effects = Eff
     closed_build(interp) ? effects : Effects(effects; trusted = bits)
 
 # a declared result at the call's types: the declared signature's variables instantiated where the
-# call fixes them, else bounded by their bounds
+# call fixes them, else bounded by what the call says of them (`identity(x::T)::T` at an abstract type is of that type);
+# at arguments of union types, each of the call's few splits by itself
 function declared_result_at(@nospecialize(sig), @nospecialize(rt), @nospecialize(atype))
     has_free_typevars(rt) || return rt
     env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), atype, sig)::SimpleVector
@@ -1995,14 +1996,24 @@ function declared_result_at(@nospecialize(sig), @nospecialize(rt), @nospecialize
     # not set: the declared result in the signature's variables. A caller that asks at such types, rule 10's walk at a
     # check signature that Julia's intersection of two signatures widened, meets it, FT-T1)
     env[1] === Union{} && return rewrap_unionall(rt, sig)
+    fixed = true
     for i = 1:length(vals)
         isassigned(vals, i) || return rewrap_unionall(rt, sig)
+        fixed &= !isa(vals[i], TypeVar)
     end
-    if all(v -> !isa(v, TypeVar), vals)
-        rt = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), rt, sig, vals)
-        has_free_typevars(rt) || return rt
+    if !fixed && atype isa DataType && 1 < unionsplitcost(JLTypeLattice(), atype.parameters) <= MAX_FACT_SPLITS
+        r = Union{}
+        for t in switchtupleunion(atype)
+            r = Union{r, declared_result_at(sig, rt, t)}
+        end
+        return r
     end
-    return rewrap_unionall(rt, sig)
+    rt = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), rt, sig, vals)
+    for i = length(vals):-1:1
+        v = vals[i]
+        v isa TypeVar && (rt = UnionAll(v, rt))
+    end
+    return has_free_typevars(rt) ? rewrap_unionall(rt, sig) : rt
 end
 
 function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(func),
