@@ -246,7 +246,7 @@ end
 # arguments count; only a tuple of one's own types makes none one's own.
 for (mask, fs) in ((0x01, (setproperty!, setindex!, getproperty, propertynames, push!, append!, pushfirst!, insert!, iterate,
                            indexed_iterate, length, isempty, first, last, firstindex, lastindex, size, axes, haskey,
-                           popfirst!, delete!, deleteat!, empty!, resize!, fill!)),
+                           popfirst!, deleteat!, empty!, resize!, fill!)),
                    (0x03, (get, get!, pop!)), (0xff, (getindex,)))
     for f in fs
         local tn = typeof(f).name
