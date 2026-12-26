@@ -76,6 +76,19 @@ IndexStyle(::Type{_PlainCells{T,N,A}}) where {T,N,A} = IndexStyle(A)::Union{Inde
 @propagate_inbounds getindex(u::_PlainCells, i::Int...) = u.cells[i...].held
 skipmissing(v::AbstractArray{Option{T},N}) where {T,N} = SkipMissing(_PlainCells{T,N,typeof(v)}(v))
 
+# Sorted as what the cells hold: Julia sorts a `Union{Missing, T}` with its missing values apart, and numbers by their bits
+function Sort._sort!(v::AbstractVector{Option{T}}, a::Sort.MissingOptimization, o::Sort.DirectOrdering, kw) where {T}
+    held = similar(v, Union{Missing,T})
+    copyto!(held, _PlainCells{T,1,typeof(v)}(v))
+    scratch = Sort._sort!(held, a, o, kw)
+    for i in eachindex(v, held)
+        @inbounds v[i] = held[i]
+    end
+    return scratch
+end
+Sort._sort!(v::AbstractVector, a::Sort.MissingOptimization, o::Order.Perm{<:Sort.DirectOrdering,<:AbstractVector{Option{T}}}, kw) where {T} =
+    Sort._sort!(v, a, Order.Perm(o.order, _PlainCells{T,1,typeof(o.data)}(o.data)), kw)
+
 # What fully typed code is told: the memberships (an `Option` of what is equal, or ordered, is so itself), the results
 for X in (Equatable, Comparable)
     local S = TypeVar(:S, X)
