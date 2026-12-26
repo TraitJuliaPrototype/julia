@@ -1925,7 +1925,7 @@ function closed_hold_note!(frame::AbsIntState, note::AnswerNote, holds::Bool)
     elseif kind === :no_member
         push!(t.no_member_read, mi)
     elseif holds && frame isa InferenceState
-        c = cache_owner(frame.interp)
+        c = at_interp(cache_owner)(frame.interp)
         c isa ClosedCheck || return nothing
         if c.kept !== nothing && is_cached(frame)         # (`:program`)
             push!(c.reads, mi)
@@ -3055,7 +3055,7 @@ function edge_matches_sv(interp::AbstractInterpreter, frame::AbsIntState,
     if callee_method2 !== inf_method2 # limit only if user token match
         return false
     end
-    if isa(frame, InferenceState) && cache_owner(frame.interp) !== cache_owner(interp)
+    if isa(frame, InferenceState) && at_interp(cache_owner)(frame.interp) !== cache_owner(interp)
         # Don't assume that frames in different interpreters are the same
         return false
     end
@@ -7348,7 +7348,7 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState)
         while length(nextstates) < nextstateid
             push!(nextstates, CurrentState())
         end
-        if doworkloop(interp, callee)
+        if at_interp(doworkloop)(interp, callee)::Bool
             # First drain the workloop. Note that since some scheduled work doesn't
             # affect the result (e.g. cfunction or abstract_call_method on
             # get_compileable_sig), but still must be finished up since it may see and
@@ -7357,14 +7357,14 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState)
         elseif isdefined(nextstates[nextstateid], :result) || !isempty(callee.ip)
             # Next make progress on this frame
             prev = length(callee.tasks) + 1
-            nextstates[nextstateid] = typeinf_local(interp, callee, nextstates[nextstateid])
+            nextstates[nextstateid] = at_interp(typeinf_local)(interp, callee, nextstates[nextstateid])::CurrentState
             reverse!(callee.tasks, prev)
         elseif callee.cycleid == length(callstack)
             # With no active ip's and no cycles, frame is done
             time_now = _time_ns()
             callee.time_self_ns += (time_now - time_before)
             time_before = time_now
-            finish_nocycle(interp, callee, time_before)
+            at_interp(finish_nocycle)(interp, callee, time_before)
             callee.frameid == 0 && break
             takenext = length(callstack)
             nextstateid = takenext + 1 - frame.frameid
@@ -7388,7 +7388,7 @@ function typeinf(interp::AbstractInterpreter, frame::InferenceState)
                 end
             end
             if no_active_ips_in_cycle
-                finish_cycle(interp, callstack, callee.cycleid, time_before)
+                at_interp(finish_cycle)(interp, callstack, callee.cycleid, time_before)
             end
             takenext = length(callstack)
             nextstateid = takenext + 1 - frame.frameid

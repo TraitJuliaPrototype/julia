@@ -320,7 +320,7 @@ include("ssair/passes.jl")
 include("ssair/irinterp.jl")
 
 function ir_to_codeinf!(opt::OptimizationState, frame::InferenceState, edges::SimpleVector)
-    ir_to_codeinf!(opt, edges, compute_inlining_cost(frame.interp, frame.result, opt.optresult))
+    ir_to_codeinf!(opt, edges, at_interp(compute_inlining_cost)(frame.interp, frame.result, opt.optresult)::InlineCostType)
 end
 
 function ir_to_codeinf!(opt::OptimizationState, edges::SimpleVector, inlining_cost::InlineCostType)

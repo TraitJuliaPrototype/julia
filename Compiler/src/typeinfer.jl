@@ -259,18 +259,18 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     return nothing
 end
 
-function finish_nocycle(::AbstractInterpreter, frame::InferenceState, time_before::UInt64)
+function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState, time_before::UInt64)
     opt_cache = IdDict{MethodInstance,CodeInstance}()
-    finishinfer!(frame, frame.interp, frame.cycleid, opt_cache)
+    finishinfer!(frame, interp, frame.cycleid, opt_cache)
     opt = frame.result.src
     if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
-        optimize(frame.interp, opt, frame.result)
+        at_interp(optimize)(interp, opt, frame.result) # (`opt` holds an interpreter too, of no known type)
     end
     # (rule 11: a frame that calls itself is a cycle of one, its calls into itself have its own answer below)
     record_calls_itself(frame.result) && record_share_cycle!(AbsIntState[frame], 1)
     empty!(opt_cache)
     validation_world = get_world_counter()
-    finish!(frame.interp, frame, validation_world, time_before)
+    finish!(interp, frame, validation_world, time_before)
     if isdefined(frame.result, :ci)
         # After validation, under the world_counter_lock, set max_world to typemax(UInt) for all dependencies
         # (recursively). From that point onward the ordinary backedge mechanism is responsible for maintaining
@@ -308,7 +308,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
         adjust_cycle_frame!(caller, cycle_valid_worlds, cycle_valid_effects)
-        finishinfer!(caller, caller.interp, cycleid, opt_cache, cycle_results)
+        at_interp(finishinfer!)(caller, caller.interp, cycleid, opt_cache, cycle_results)
         time_now = _time_ns()
         caller.time_self_ns += (time_now - time_before)
         time_before = time_now
@@ -327,7 +327,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
             caller = frames[frameid]::InferenceState
             opt = caller.result.src
             opt isa OptimizationState || continue
-            irs[frameid] = optimize_passes(caller.interp, opt, caller.result)
+            irs[frameid] = at_interp(optimize_passes)(caller.interp, opt, caller.result)
             dyn |= !is_nodyncall(caller.result.ipo_effects)
         end
         for frameid = length(frames):-1:cycleid
@@ -335,9 +335,9 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
             dyn && (caller.result.ipo_effects = Effects(caller.result.ipo_effects; nodyncall = false))
             opt = caller.result.src
             if opt isa OptimizationState
-                optimize_finish!(caller.interp, opt, caller.result, irs[frameid]::IRCode)
+                at_interp(optimize_finish!)(caller.interp, opt, caller.result, irs[frameid]::IRCode)
                 if names_own_code(opt_cache, caller.result)
-                    opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
+                    opt.src.inlining_cost = at_interp(compute_inlining_cost)(caller.interp, caller.result, opt.optresult)::InlineCostType
                 end
                 time_now = _time_ns()
                 caller.time_self_ns += (time_now - time_before)
@@ -357,9 +357,9 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         caller = frames[frameid]::InferenceState
         opt = caller.result.src
         if opt isa OptimizationState # implies `may_optimize(caller.interp) === true`
-            optimize(caller.interp, opt, caller.result)
+            at_interp(optimize)(caller.interp, opt, caller.result)
             if names_own_code(opt_cache, caller.result)
-                opt.src.inlining_cost = compute_inlining_cost(caller.interp, caller.result, opt.optresult)
+                opt.src.inlining_cost = at_interp(compute_inlining_cost)(caller.interp, caller.result, opt.optresult)::InlineCostType
                 cycle_results[caller.linfo] = caller.result
             end
             time_now = _time_ns()
@@ -399,7 +399,7 @@ function finish_cycle(::AbstractInterpreter, frames::Vector{AbsIntState}, cyclei
         caller.time_start = time_start
         caller.time_caches = time_caches
         caller.time_paused = time_paused
-        finish!(caller.interp, caller, validation_world, time_before; in_cycle = true, cycle)
+        at_interp(finish!)(caller.interp, caller, validation_world, time_before; in_cycle = true, cycle)
         if isdefined(caller.result, :ci)
             push!(cis, caller.result.ci)
         end
@@ -821,7 +821,7 @@ function finishinfer!(me::InferenceState, interp::AbstractInterpreter, cycleid::
             min_world, max_world,
             encode_effects(result.ipo_effects), result.analysis_results, di, edges)
         if is_cached(me) # CACHE_MODE_GLOBAL
-            already_cached = is_already_cached(me.interp, result, ci)
+            already_cached = is_already_cached(interp, result, ci)
             if already_cached
                 me.cache_mode = CACHE_MODE_VOLATILE
             elseif haskey(opt_cache, result.linfo)
@@ -1111,7 +1111,7 @@ end
 
 function is_same_frame(interp::AbstractInterpreter, mi::MethodInstance, frame::InferenceState)
     # (an instance has code of each policy: its frame under the other one is another frame, compiler §2.4)
-    return mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp) &&
+    return mi === frame_instance(frame) && cache_owner(interp) === at_interp(cache_owner)(frame.interp) &&
            facts_mode(interp) === facts_mode(frame.interp)
 end
 
@@ -1706,7 +1706,7 @@ function closed_task_functions!(queue::CompilationQueue)
     for S in closed_places_into!(R, Any[P]), T in t.used_types
         S in t.used_at[T] && !(T in t.task_functions) || continue
         push!(t.task_functions, T)
-        mi = compileable_specialization_for_call(queue.interp, Tuple{T})
+        mi = at_interp(compileable_specialization_for_call)(queue.interp, Tuple{T})::Union{Nothing,MethodInstance}
         mi === nothing && continue
         push!(queue, mi)
         more = true
@@ -1862,7 +1862,7 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
         if invokelatest_queue !== nothing && isexpr(stmt, :invoke)
             atype = threads_deferred_call_type(stmt, ci, sptypes)
             if atype !== nothing
-                mi = compileable_specialization_for_call(invokelatest_queue.interp, atype)
+                mi = at_interp(compileable_specialization_for_call)(invokelatest_queue.interp, atype)::Union{Nothing,MethodInstance}
                 mi === nothing || push!(invokelatest_queue, mi)
             end
         end
@@ -1906,7 +1906,7 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
         end
         let workqueue = invokelatest_queue
             # make a best-effort attempt to enqueue the relevant code for the dynamic invokelatest call
-            mi = compileable_specialization_for_call(workqueue.interp, atype)
+            mi = at_interp(compileable_specialization_for_call)(workqueue.interp, atype)::Union{Nothing,MethodInstance}
             mi === nothing && continue
 
             isexpr(stmt, :cfunction) && closed_build(workqueue.interp) && closed_called_by_c!(mi)
@@ -1935,7 +1935,7 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
             end
             if !isa(src, CodeInfo)
                 # inferred again under the policy it was compiled in (compiler §2.3)
-                newcallee = typeinf_ext(callee.owner === nothing ? interp_for_policy(workqueue.interp, ci_policy_facts(callee)) : workqueue.interp,
+                newcallee = at_interp(typeinf_ext)(callee.owner === nothing ? interp_for_policy(workqueue.interp, ci_policy_facts(callee)) : workqueue.interp,
                                         callee.def, source_mode) # always SOURCE_MODE_ABI
                 if newcallee isa CodeInstance
                     callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
@@ -2023,13 +2023,13 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 # `all` an image's list is reached as the runtime reaches it, by facts (compiler §2.5)
                 reach_facts = code_policy(interp) == 1 || ccall(:jl_compile_by_facts_all, Cint, ()) != 0
                 facts = item.def isa Method && mi_policy_facts_at(item, reach_facts)
-                ci = typeinf_ext(item.def isa Method ? interp_for_policy(interp, facts) : interp,
+                ci = at_interp(typeinf_ext)(item.def isa Method ? interp_for_policy(interp, facts) : interp,
                                  item, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(workqueue, ci)
                 # and plainly too where plain code (the compiler's, under `all`) reached it in this process:
                 # an image keeps machine code for each policy of code it holds
                 if facts && holds_plain_code(interp, item, world)
-                    ci = typeinf_ext(interp_for_policy(interp, false), item, SOURCE_MODE_GET_SOURCE)
+                    ci = at_interp(typeinf_ext)(interp_for_policy(interp, false), item, SOURCE_MODE_GET_SOURCE)
                     ci isa CodeInstance && push!(workqueue, ci)
                 end
             end
@@ -2043,7 +2043,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                         sig, world, #= mt_cache =# 0)
             if mi !== nothing
                 mi = mi::MethodInstance
-                ci = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
+                ci = at_interp(typeinf_ext)(interp, mi, SOURCE_MODE_GET_SOURCE)
                 ci isa CodeInstance && push!(invokelatest_queue, ci)
             end
             # additionally enqueue the ccallable entrypoint / adapter, which implicitly
@@ -2060,7 +2060,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                 src = get(interp.codegen, callee, nothing)
                 if src === nothing
                     # inferred again under the policy it was compiled in (compiler §2.3)
-                    newcallee = typeinf_ext(callee.owner === nothing ? interp_for_policy(interp, ci_policy_facts(callee)) : interp,
+                    newcallee = at_interp(typeinf_ext)(callee.owner === nothing ? interp_for_policy(interp, ci_policy_facts(callee)) : interp,
                                             mi, SOURCE_MODE_GET_SOURCE)
                     if newcallee isa CodeInstance
                         @assert use_const_api(newcallee) || haskey(interp.codegen, newcallee)
@@ -2083,7 +2083,7 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
                         note_reached!(workqueue, target, mi)
                         markinspected!(workqueue, target)
                         target.def.primary_world <= world || continue
-                        tci = typeinf_ext(interp_for_policy(interp, mi_policy_facts(target)), target, SOURCE_MODE_GET_SOURCE)
+                        tci = at_interp(typeinf_ext)(interp_for_policy(interp, mi_policy_facts(target)), target, SOURCE_MODE_GET_SOURCE)
                         tci isa CodeInstance && push!(workqueue, tci)
                     end
                 end
