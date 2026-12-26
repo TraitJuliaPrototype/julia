@@ -1823,10 +1823,7 @@ function noted_apply_type(@nospecialize(head), params::Vector{Any}, sv::Union{No
     answer = ccall(:jl_apply_type_noted, Any, (Any, Any), head, params)
     isa(answer, SimpleVector) || return answer === nothing ? Bottom : Const(answer)
     appl = answer[1]
-    # a semi-concrete result is code of the frame that asked for it, which keeps the edges
-    while isa(sv, IRInterpretationState)
-        sv = frame_parent(sv)
-    end
+    sv = recording_frame(sv)
     throws = appl === nothing
     (throws ? uncertain : (uncertain || !canconst)) && return throws ? Bottom : Const(appl)
     for i = 2:3:length(answer)

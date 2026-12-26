@@ -64,11 +64,19 @@ function negative_fold_blocked(@nospecialize(a), @nospecialize(b))::Bool
     return ccall(:jl_could_join, Cint, (Any, Any), a, b) != 0 ||
            ccall(:jl_could_join, Cint, (Any, Any), b, a) != 0
 end
+# The frame that records what an answer rests on: a semi-concrete result is code of the frame that asked for it, which keeps the edges.
+function recording_frame(sv::Union{Nothing,AbsIntState})
+    while isa(sv, IRInterpretationState)
+        sv = frame_parent(sv)
+    end
+    return sv
+end
 # A final negative folds (compiler §4.8): the pair is a concrete type and a set (or an abstract type whose
 # intersection with the set is unmet). The frame records the pair's final cell, whose opening invalidates
 # the code. Without a frame to record it in, the negative stays blocked.
 function negative_fold_blocked(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})::Bool
     negative_fold_blocked(a, b) || return false
+    sv = recording_frame(sv)
     sv isa InferenceState || return true
     cells = ccall(:jl_membership_final_cells, Any, (Any, Any), a, b)
     cells isa SimpleVector || return true
@@ -85,9 +93,12 @@ end
 hasintersect(@nospecialize(a), @nospecialize(b)) = intersects_now(a, b) || negative_fold_blocked(a, b)
 # With a frame, a "no" that a membership could end is one too, where the frame records the pair's absence, and in a closed
 # program, whose memberships are final (compiler §7.6).
-hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState}) =
-    intersects_now(a, b) || (negative_fold_blocked(a, b, sv) &&
-                             !(sv isa InferenceState && program_answers!(sv, closed_program(sv.interp), :final_disjoint)))
+function hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})
+    intersects_now(a, b) && return true
+    negative_fold_blocked(a, b, sv) || return false
+    sv = recording_frame(sv)
+    return !(sv isa InferenceState && program_answers!(sv, closed_program(sv.interp), :final_disjoint))
+end
 # Base's question, by the members of this world: for who records what the "no" rests on (gate n241 lists the uses).
 intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bottom
 # The meet of a value's type `v` with the type `t` it is asserted to have, stored at or passed as, where the code goes on
@@ -113,10 +124,7 @@ subtype_declared(@nospecialize(a), @nospecialize(b)) = ccall(:jl_subtype_declare
 # Whether what the meet of `a` and `b` leaves out of `a` is out in every world, or its absence recorded in the frame.
 function meet_relied(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})::Bool
     ccall(:jl_has_open_set, Cint, (Any,), a) != 0 || ccall(:jl_has_open_set, Cint, (Any,), b) != 0 || return true
-    # a semi-concrete result is code of the frame that asked for it, which keeps the edges
-    while isa(sv, IRInterpretationState)
-        sv = frame_parent(sv)
-    end
+    sv = recording_frame(sv)
     for x in uniontypes(a)
         subtype_declared(x, b) && continue
         for y in uniontypes(b)
@@ -249,6 +257,7 @@ function positive_fold_blocked(@nospecialize(a), @nospecialize(b))::Bool
 end
 function positive_fold_blocked(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState})::Bool
     positive_fold_blocked(a, b) || return false
+    sv = recording_frame(sv)
     sv isa InferenceState || return true
     return !record_memberships!(sv, a, b)
 end
