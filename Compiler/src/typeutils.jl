@@ -87,7 +87,7 @@ hasintersect(@nospecialize(a), @nospecialize(b)) = intersects_now(a, b) || negat
 # program, whose memberships are final (compiler §7.6).
 hasintersect(@nospecialize(a), @nospecialize(b), sv::Union{Nothing,AbsIntState}) =
     intersects_now(a, b) || (negative_fold_blocked(a, b, sv) &&
-                             !(sv isa InferenceState && program_answers!(sv, closed_program(sv.interp), :final_disjoint)))
+                             !(sv isa InferenceState && program_answers!(sv, closed_program(sv), :final_disjoint)))
 # Base's question, by the members of this world: for who records what the "no" rests on (gate n241 lists the uses).
 intersects_now(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Bottom
 # The meet of a value's type `v` with the type `t` it is asserted to have, stored at or passed as, where the code goes on
