@@ -8990,7 +8990,39 @@ STATIC_INLINE jl_value_t *verify_type(jl_value_t *v) JL_NOTSAFEPOINT
     return v;
 }
 
-JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT;
+// the code of `mi` whose policy is `want` (JL_CI_FLAGS_FACTS or 0), no closed build's output, that runs in `world`
+STATIC_INLINE __attribute__((always_inline)) jl_callptr_t callptr_of(jl_method_instance_t *mi, size_t world, uint8_t want, jl_code_instance_t **codeinst_out) JL_NOTSAFEPOINT
+{
+    jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
+    for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
+        if (codeinst->owner != jl_nothing ||
+            (jl_atomic_load_relaxed(&codeinst->flags) & (JL_CI_FLAGS_FACTS | JL_CI_FLAGS_OUTPUT)) != want)
+            continue;
+        if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
+            jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
+            if (!invoke)
+                continue;
+            *codeinst_out = codeinst;
+            return invoke;
+        }
+    }
+    return NULL;
+}
+// The code of `mi` that a call reaching it with `reach` runs, where it is there: by one test of the policy cached in the
+// instance's flags (mi_policy), then one of the code's. NULL: ask invoke_rare.
+STATIC_INLINE __attribute__((always_inline)) jl_callptr_t compiled_callptr_at(jl_method_instance_t *mi, size_t world, int reach, jl_code_instance_t **codeinst_out) JL_NOTSAFEPOINT
+{
+    if (reach == JL_REACH_RUNTIME)
+        reach = jl_compile_by_facts_all() ? JL_REACH_FACTS : JL_REACH_PLAIN;
+    uint8_t p = jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_POLICY_MASK;
+    // (its own policy, or for a method that takes the caller's that of the code reaching it)
+    if (reach == JL_REACH_PLAIN && (__likely(p == (JL_POLICY_PLAIN + 1) << MI_FLAG_POLICY_SHIFT) ||
+                                    p == (JL_POLICY_CALLER + 1) << MI_FLAG_POLICY_SHIFT))
+        return callptr_of(mi, world, 0, codeinst_out);
+    if (p == 0 || __unlikely(jl_compiler_by_facts_build_on))
+        return NULL; // the policy is not read yet, or the compiler's image is made (E-547)
+    return callptr_of(mi, world, p == (JL_POLICY_PLAIN + 1) << MI_FLAG_POLICY_SHIFT ? 0 : JL_CI_FLAGS_FACTS, codeinst_out);
+}
 // E-547: whether `m` is the compiler's module or one inside it
 static int in_compiler_module(jl_module_t *m) JL_NOTSAFEPOINT
 {
@@ -9003,11 +9035,21 @@ static int in_compiler_module(jl_module_t *m) JL_NOTSAFEPOINT
     }
 }
 // Runs the code of `mfunc` of the policy it has where `reach` reaches it (compiler §2.3, §2.4).
+static NOINLINE jl_value_t *invoke_rare(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world, int reach);
 STATIC_INLINE jl_value_t *_jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world, int reach)
 {
     jl_code_instance_t *codeinst = NULL;
+    jl_callptr_t invoke = compiled_callptr_at(mfunc, world, reach, &codeinst);
+    if (__likely(invoke != NULL))
+        return verify_type(invoke(F, args, nargs, codeinst));
+    return invoke_rare(F, args, nargs, mfunc, world, reach);
+}
+// the same where the policy was not read yet, or the code is not there: it is compiled
+static NOINLINE jl_value_t *invoke_rare(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, size_t world, int reach)
+{
+    jl_code_instance_t *codeinst = NULL;
     int facts = mi_policy_facts_at(mfunc, reach);
-    if (__unlikely(facts) && jl_compiler_by_facts_build() && jl_is_method(mfunc->def.value) &&
+    if (facts && jl_compiler_by_facts_build() && jl_is_method(mfunc->def.value) &&
         in_compiler_module(mfunc->def.method->module))
         facts = 0; // E-547: the build mode runs the compiler's plain code
     jl_callptr_t invoke = jl_method_compiled_callptr(mfunc, world, facts, &codeinst);
@@ -9083,6 +9125,8 @@ static int site_cache_ok(jl_typemap_entry_t *entry) JL_NOTSAFEPOINT
         return 0;
     jl_svec_t *ps = entry->sig->parameters;
     size_t n = jl_svec_len(ps), np = n - entry->va;
+    if (np == 0)
+        return 0; // (the callee's own type is always there: `site_match`)
     if (entry->va && (jl_vararg_kind(jl_svecref(ps, np)) != JL_VARARG_UNBOUND ||
                       jl_unwrap_vararg(jl_svecref(ps, np)) != (jl_value_t*)jl_any_type))
         return 0;
@@ -9120,11 +9164,11 @@ STATIC_INLINE int site_decl_match(jl_value_t *a, jl_value_t *at, jl_value_t *dec
     return 0;
 }
 
-static int sig_match_site(jl_value_t *F, jl_value_t *FT, jl_value_t **args, jl_typemap_entry_t *entry, size_t n) JL_NOTSAFEPOINT
+static NOINLINE int sig_match_site(jl_value_t *F, jl_value_t *FT, jl_value_t **args, jl_typemap_entry_t *entry, size_t n) JL_NOTSAFEPOINT
 {
     jl_value_t **sig = jl_svec_data(entry->sig->parameters);
     size_t np = jl_svec_len(entry->sig->parameters) - entry->va;
-    if ((entry->va ? n < np : n != np) || (np > 0 && !site_decl_match(F, FT, sig[0])))
+    if ((entry->va ? n < np : n != np) || !site_decl_match(F, FT, sig[0]))
         return 0;
     for (size_t i = 1; i < np; i++)
         if (!site_decl_match(args[i - 1], jl_typeof(args[i - 1]), sig[i]))
@@ -9132,11 +9176,10 @@ static int sig_match_site(jl_value_t *F, jl_value_t *FT, jl_value_t **args, jl_t
     return 1;
 }
 
-STATIC_INLINE int sig_match_fast(jl_value_t *arg1t, jl_value_t **args, jl_value_t **sig, size_t n)
+// whether the types of the arguments after F are those of the signature
+STATIC_INLINE int args_match_fast(jl_value_t **args, jl_value_t **sig, size_t n)
 {
     // NOTE: This function is a huge performance hot spot!!
-    if (arg1t != sig[0])
-        return 0;
     size_t i;
     for (i = 1; i < n; i++) {
         jl_value_t *decl = sig[i];
@@ -11387,8 +11430,60 @@ static void member_hook_at_method(jl_tupletype_t *tt, jl_method_t *method, jl_sv
     JL_GC_POP();
 }
 
-STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t **args, uint32_t nargs,
-                                                       uint32_t callsite, size_t world)
+#define JL_FORCE_INLINE static inline __attribute__((always_inline))
+// Does the site's entry take this call (`nargs` counts F)? Where the signature is the arguments' types it does, leaf or
+// not. Another entry of the slot is mostly of another function, whose type is concrete, or of another number of
+// arguments: refused here. What is left is asked by the wider match.
+JL_FORCE_INLINE int site_match(jl_value_t *F, jl_value_t *FT, jl_value_t **args, jl_typemap_entry_t *entry, size_t nargs) JL_NOTSAFEPOINT
+{
+    jl_svec_t *ps = entry->sig->parameters;
+    if (nargs != jl_svec_len(ps))
+        return __unlikely(entry->va) && sig_match_site(F, FT, args, entry, nargs);
+    jl_value_t *decl = jl_svecref(ps, 0);
+    if (FT == decl) {
+        if (__likely(args_match_fast(args, jl_svec_data(ps), nargs)))
+            return 1;
+        if (entry->isleafsig)
+            return 0;
+    }
+    else if (((jl_datatype_t*)decl)->isconcretetype) {
+        return 0;
+    }
+    return sig_match_site(F, FT, args, entry, nargs);
+}
+
+// The cache of the dynamic call's site, keyed by the caller's return address: the entry that takes this call, or NULL.
+#define SITE_IDX(callsite, i) (((i) == 3 ? (callsite) >> 24 | (callsite) << 8 : (callsite) >> 8 * (i)) & (N_CALL_CACHE - 1))
+JL_FORCE_INLINE jl_typemap_entry_t *site_lookup(jl_value_t *F, jl_value_t **args, uint32_t nargs, uint32_t callsite, size_t world)
+{
+    jl_value_t *FT = jl_typeof(F);
+    // use different parts of the callsite's hash, so that a collision across all of them is less likely
+#define LOOP_BODY(_i) do { \
+            jl_typemap_entry_t *entry = jl_atomic_load_relaxed(&call_cache[SITE_IDX(callsite, _i)]); \
+            if (entry && site_match(F, FT, args, entry, nargs) && \
+                world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) \
+                return entry; \
+        } while (0);
+    LOOP_BODY(0);
+    LOOP_BODY(1);
+    LOOP_BODY(2);
+    LOOP_BODY(3);
+#undef LOOP_BODY
+    return NULL;
+}
+
+// The method of a dynamic call that its site's cache does not answer
+/*
+  search order:
+  look at concrete signatures
+  if there is an exact match, return it
+  otherwise look for a matching generic signature
+  if no concrete or generic match, raise error
+  if no generic match, use the concrete one even if inexact
+  otherwise instantiate the generic method and use it
+*/
+static jl_method_instance_t *lookup_generic_miss(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+                                                 uint32_t callsite, size_t world)
 {
 #ifdef JL_GF_PROFILE
     ncalls++;
@@ -11400,101 +11495,56 @@ STATIC_INLINE jl_method_instance_t *jl_lookup_generic_(jl_value_t *F, jl_value_t
 #endif
     nargs++; // add F to argument count
     jl_value_t *FT = jl_typeof(F);
-
-    /*
-      search order:
-      check associative hash based on callsite address for leafsig match
-      look at concrete signatures
-      if there is an exact match, return it
-      otherwise look for a matching generic signature
-      if no concrete or generic match, raise error
-      if no generic match, use the concrete one even if inexact
-      otherwise instantiate the generic method and use it
-    */
-    // compute the entry hashes
-    // use different parts of the value
-    // so that a collision across all of
-    // them is less likely
-    uint32_t cache_idx[4] = {
-        (callsite) & (N_CALL_CACHE - 1),
-        (callsite >> 8) & (N_CALL_CACHE - 1),
-        (callsite >> 16) & (N_CALL_CACHE - 1),
-        (callsite >> 24 | callsite << 8) & (N_CALL_CACHE - 1)};
-    jl_typemap_entry_t *entry = NULL;
-    int i;
     jl_tupletype_t *tt = NULL;
     int64_t last_alloc = 0;
-    int dp_path = DP_SITE;                          // the dispatch profiler's path (above)
-    // check each cache entry to see if it matches
-    //#pragma unroll
-    //for (i = 0; i < 4; i++) {
-    //    LOOP_BODY(i);
-    //}
-#define LOOP_BODY(_i) do { \
-            i = _i; \
-            entry = jl_atomic_load_relaxed(&call_cache[cache_idx[i]]); \
-            if (entry && (entry->isleafsig ? nargs == jl_svec_len(entry->sig->parameters) && \
-                                             sig_match_fast(FT, args, jl_svec_data(entry->sig->parameters), nargs) : \
-                                             sig_match_site(F, FT, args, entry, nargs)) && \
-                world >= jl_atomic_load_relaxed(&entry->min_world) && world <= jl_atomic_load_relaxed(&entry->max_world)) { \
-                goto have_entry; \
-            } \
-        } while (0);
-    LOOP_BODY(0);
-    LOOP_BODY(1);
-    LOOP_BODY(2);
-    LOOP_BODY(3);
-#undef LOOP_BODY
-    i = 4;
-    if (i == 4) {
-        // if no method was found in the associative cache, check the full cache
-        JL_TIMING(METHOD_LOOKUP_FAST, METHOD_LOOKUP_FAST);
-        jl_methcache_t *mc = jl_method_table->cache;
-        jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-        entry = NULL;
-        int cache_entry_count = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->name->cache_entry_count);
-        if (leafcache != (jl_genericmemory_t*)jl_an_empty_memory_any && (cache_entry_count == 0 || cache_entry_count >= 8)) {
-            // hashing args is expensive, but so do that only if looking at mc->cache is probably even more expensive
-            tt = lookup_arg_type_tuple(F, args, nargs);
-            if (tt != NULL)
-                entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
-            dp_path = DP_LEAF;
-        }
+    int dp_path;                                    // the dispatch profiler's path (above)
+    jl_typemap_entry_t *entry;
+    // if no method was found in the associative cache, check the full cache
+    JL_TIMING(METHOD_LOOKUP_FAST, METHOD_LOOKUP_FAST);
+    jl_methcache_t *mc = jl_method_table->cache;
+    jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
+    entry = NULL;
+    int cache_entry_count = jl_atomic_load_relaxed(&((jl_datatype_t*)FT)->name->cache_entry_count);
+    if (leafcache != (jl_genericmemory_t*)jl_an_empty_memory_any && (cache_entry_count == 0 || cache_entry_count >= 8)) {
+        // hashing args is expensive, but so do that only if looking at mc->cache is probably even more expensive
+        tt = lookup_arg_type_tuple(F, args, nargs);
+        if (tt != NULL)
+            entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
+        dp_path = DP_LEAF;
+    }
+    if (entry == NULL) {
+        dp_path = DP_ASSOC;
+        jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache); // XXX: gc root required?
+        entry = jl_typemap_assoc_exact(cache, F, args, nargs, jl_cachearg_offset(), world);
         if (entry == NULL) {
-            dp_path = DP_ASSOC;
-            jl_typemap_t *cache = jl_atomic_load_relaxed(&mc->cache); // XXX: gc root required?
-            entry = jl_typemap_assoc_exact(cache, F, args, nargs, jl_cachearg_offset(), world);
-            if (entry == NULL) {
-                last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
-                if (tt == NULL) {
-                    tt = arg_type_tuple(F, args, nargs);
-                    // arg_type_tuple can allocate and hit a safepoint; a GC there may
-                    // grow/replace mc->leafcache, freeing the memory `leafcache` still
-                    // points at. Reload before dereferencing it in lookup_leafcache.
-                    leafcache = jl_atomic_load_relaxed(&mc->leafcache);
-                    entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
-                }
+            last_alloc = jl_options.malloc_log ? jl_gc_diff_total_bytes() : 0;
+            if (tt == NULL) {
+                tt = arg_type_tuple(F, args, nargs);
+                // arg_type_tuple can allocate and hit a safepoint; a GC there may
+                // grow/replace mc->leafcache, freeing the memory `leafcache` still
+                // points at. Reload before dereferencing it in lookup_leafcache.
+                leafcache = jl_atomic_load_relaxed(&mc->leafcache);
+                entry = lookup_leafcache(leafcache, (jl_value_t*)tt, world);
             }
         }
-        if (entry != NULL && site_cache_ok(entry)) {
-            // put the entry into the cache if a site can match it (above),
-            // using pick_which to slightly randomize where it ends up
-            // (intentionally not atomically synchronized, since we're just using it for randomness)
-            // TODO: use the thread's `cong` instead as a source of randomness
-            int which = jl_atomic_load_relaxed(&pick_which[cache_idx[0]]) + 1;
-            jl_atomic_store_relaxed(&pick_which[cache_idx[0]], which);
-            jl_atomic_store_release(&call_cache[cache_idx[which & 3]], entry);
-        }
-        if (entry) {
-            // mfunc was found in slow path, so log --trace-dispatch
-            jl_method_instance_t *mfunc = entry->func.linfo;
-            record_dispatch_statement_on_first_dispatch(mfunc);
-        }
+    }
+    if (entry != NULL && site_cache_ok(entry)) {
+        // put the entry into the cache if a site can match it (above),
+        // using pick_which to slightly randomize where it ends up
+        // (intentionally not atomically synchronized, since we're just using it for randomness)
+        // TODO: use the thread's `cong` instead as a source of randomness
+        int which = jl_atomic_load_relaxed(&pick_which[SITE_IDX(callsite, 0)]) + 1;
+        jl_atomic_store_relaxed(&pick_which[SITE_IDX(callsite, 0)], which);
+        jl_atomic_store_release(&call_cache[SITE_IDX(callsite, which & 3)], entry);
+    }
+    if (entry) {
+        // mfunc was found in slow path, so log --trace-dispatch
+        jl_method_instance_t *mfunc = entry->func.linfo;
+        record_dispatch_statement_on_first_dispatch(mfunc);
     }
 
     jl_method_instance_t *mfunc;
     if (entry) {
-have_entry:
         mfunc = entry->func.linfo;
     }
     else {
@@ -11532,22 +11582,26 @@ have_entry:
     return mfunc;
 }
 
-// A dynamic call (compiler §2.4): the method lookup, with the per-call-site cache keyed by the
-// caller's return address, then the code of the policy `reach` asks for. One copy, so that the
-// lookup is inlined into it as into vanilla's jl_apply_generic; the entries below jump to it.
-static NOINLINE jl_value_t *apply_generic_reach(jl_value_t *F, jl_value_t **args, uint32_t nargs, void *ip, int reach)
+// A dynamic call (compiler §2.4): the method, by the cache of the call's site or by the lookup, then the code of the
+// policy `reach` asks for. The site's answer whose code is there runs from `apply_generic`, which each entry below holds
+// a copy of, for its own policy; all that is rare is here, out of its frame: a miss, code to compile, a policy not
+// read yet, the dispatch profiler, the build mode of the compiler's image.
+static NOINLINE jl_value_t *apply_generic_rare(jl_value_t *F, jl_value_t **args, uint32_t nargs, void *ip, int reach,
+                                               jl_typemap_entry_t *entry)
 {
     size_t world = jl_current_task->world_age;
+    uint32_t callsite = jl_int32hash_fast((uint32_t)(uintptr_t)ip);
     uint64_t dp_t0 = 0;
     if (__unlikely(dp_on > 0)) {
         dp_ip = ip;
         dp_last_slot = NULL;
         dp_last_site = NULL;
         dp_t0 = cycleclock();
+        entry = site_lookup(F, args, nargs + 1, callsite, world);
+        if (entry != NULL)
+            dp_count(entry->func.linfo, DP_SITE);
     }
-    jl_method_instance_t *mfunc = jl_lookup_generic_(F, args, nargs,
-                                                     jl_int32hash_fast((uint32_t)(uintptr_t)ip),
-                                                     world);
+    jl_method_instance_t *mfunc = entry != NULL ? entry->func.linfo : lookup_generic_miss(F, args, nargs, callsite, world);
     if (__unlikely(dp_t0 != 0)) {
         uint64_t dt = cycleclock() - dp_t0;
         if (dp_last_slot)
@@ -11559,24 +11613,37 @@ static NOINLINE jl_value_t *apply_generic_reach(jl_value_t *F, jl_value_t **args
     return _jl_invoke(F, args, nargs, mfunc, world, reach);
 }
 
+JL_FORCE_INLINE jl_value_t *apply_generic(jl_value_t *F, jl_value_t **args, uint32_t nargs, void *ip, int reach)
+{
+    size_t world = jl_current_task->world_age;
+    jl_typemap_entry_t *entry = site_lookup(F, args, nargs + 1, jl_int32hash_fast((uint32_t)(uintptr_t)ip), world);
+    if (__likely(entry != NULL && dp_on <= 0)) {
+        jl_code_instance_t *codeinst = NULL;
+        jl_callptr_t invoke = compiled_callptr_at(entry->func.linfo, world, reach, &codeinst);
+        if (__likely(invoke != NULL))
+            return verify_type(invoke(F, args, nargs, codeinst));
+    }
+    return apply_generic_rare(F, args, nargs, ip, reach, entry);
+}
+
 // the runtime's own entry: the setting's default reaches
 JL_DLLEXPORT jl_value_t *jl_apply_generic(jl_value_t *F, jl_value_t **args, uint32_t nargs)
 {
-    return apply_generic_reach(F, args, nargs, (void*)jl_return_address(), JL_REACH_RUNTIME);
+    return apply_generic(F, args, nargs, (void*)jl_return_address(), JL_REACH_RUNTIME);
 }
 // the entries of compiled code of each policy
 JL_DLLEXPORT jl_value_t *jl_apply_generic_plain(jl_value_t *F, jl_value_t **args, uint32_t nargs)
 {
-    return apply_generic_reach(F, args, nargs, (void*)jl_return_address(), JL_REACH_PLAIN);
+    return apply_generic(F, args, nargs, (void*)jl_return_address(), JL_REACH_PLAIN);
 }
 JL_DLLEXPORT jl_value_t *jl_apply_generic_facts(jl_value_t *F, jl_value_t **args, uint32_t nargs)
 {
-    return apply_generic_reach(F, args, nargs, (void*)jl_return_address(), JL_REACH_FACTS);
+    return apply_generic(F, args, nargs, (void*)jl_return_address(), JL_REACH_FACTS);
 }
 // a call made for code of a policy (a builtin that calls a function, the interpreter)
 JL_DLLEXPORT jl_value_t *jl_apply_generic_reach(jl_value_t *F, jl_value_t **args, uint32_t nargs, int reach)
 {
-    return apply_generic_reach(F, args, nargs, (void*)jl_return_address(), reach);
+    return apply_generic(F, args, nargs, (void*)jl_return_address(), reach);
 }
 
 static jl_method_match_t *_gf_invoke_lookup(jl_value_t *types JL_PROPAGATES_ROOT, jl_methtable_t *mt, size_t world, int cache_result, size_t *min_valid, size_t *max_valid)

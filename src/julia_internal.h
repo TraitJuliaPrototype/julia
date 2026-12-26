@@ -834,6 +834,8 @@ JL_DLLEXPORT int jl_method_policy(jl_method_t *m) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_method_fully_typed(jl_method_t *m) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_method_asks_at_run(jl_method_t *m) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_compile_by_facts_all(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT;
+extern int jl_compiler_by_facts_build_on; // jl_compiler_by_facts_build's answer, -1 until it is asked
 // whether the code of `mi` reached with `reach` is compiled by facts
 JL_DLLEXPORT int jl_mi_policy_at(jl_method_instance_t *mi, int reach) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_ci_set_policy(jl_code_instance_t *ci, int facts) JL_NOTSAFEPOINT;
