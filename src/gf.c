@@ -2478,8 +2478,9 @@ JL_DLLEXPORT void jl_promote_mi_to_current(jl_method_instance_t *mi, size_t min_
     // finds this method alone, so no later membership makes the fast path answer wrongly.
     if (jl_membership_move1() & MOVE1_COULD) {
         jl_value_t *uw = jl_unwrap_unionall(mi->specTypes);
-        if (jl_is_datatype(uw) && jl_nparams(uw) > 0 && !jl_is_vararg(jl_tparam0(uw)) &&
-                jl_svec_len((jl_svec_t*)jl_func_methods_at_sets(jl_tparam0(uw))) > 0) {
+        if (jl_has_open_set_in(mi->specTypes) ||
+                (jl_is_datatype(uw) && jl_nparams(uw) > 0 && !jl_is_vararg(jl_tparam0(uw)) &&
+                 jl_svec_len((jl_svec_t*)jl_func_methods_at_sets(jl_tparam0(uw))) > 0)) {
             jl_methtable_t *mt = jl_method_get_table(definition);
             if (!jl_is_mtable(mt))
                 return;
@@ -3999,16 +4000,23 @@ static int jl_type_intersection2(jl_value_t *t1, jl_value_t *t2, jl_value_t **is
 // `callsig` already in the world before the membership, `max_world`? Then the call's matches are the
 // same after it (a call at `Any` or at an abstract type that met the set), and the code that inferred
 // the call is not affected: a membership adds no method. A call at the member's own type, or at a union
-// of non-members, did not match it before.
+// of non-members, did not match it before. Nor did a call that it matched in part, where the membership adds to
+// what they have in common (`Union{X,D}` against `Z`, once `D` joins `Z`): that part had no match, or another one.
 static int replay_matched_before(jl_value_t *callsig, jl_method_t *replayed, size_t max_world)
 {
     size_t mq = jl_set_membership_query_world(max_world);
     int matched = !jl_has_empty_intersection(callsig, (jl_value_t*)replayed->sig);
     if (matched) {
         // as the lookup answered: a match whose meet no type of that world was in, it dropped (`drop_unmet_matches`)
-        jl_value_t *ti = jl_type_intersection(callsig, (jl_value_t*)replayed->sig);
-        JL_GC_PUSH1(&ti);
+        jl_value_t *ti = jl_type_intersection(callsig, (jl_value_t*)replayed->sig), *now = NULL;
+        JL_GC_PUSH2(&ti, &now);
         matched = !jl_is_svec(jl_unmet_final_cells(ti));
+        if (matched) {
+            jl_set_membership_query_world(max_world + 1);
+            now = jl_type_intersection(callsig, (jl_value_t*)replayed->sig);
+            jl_set_membership_query_world(max_world);
+            matched = jl_types_egal(now, ti) || jl_subtype(now, ti);
+        }
         JL_GC_POP();
     }
     jl_set_membership_query_world(mq);
@@ -4041,9 +4049,92 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
     return 1;
 }
 
+// ---- the edges an insertion leaves (compiler §4.8, §5.5) ----
+// A new method that does not meet a call ends no code of it. Where the call names a set, that is a "no" that a membership
+// can end, as a lookup's drop is: `f(::Vector{H})` at a call at `Vector{T} where T<:S`, `H` no member of `S` yet. The code was
+// made before the method, so its lookup recorded nothing. The insertion records what a lookup after it would: `kept` holds
+// the call signatures that name a set and their code, [signature, code, ...], and `record_kept_edges` names the pairs.
+STATIC_INLINE int sig_has_open_set(jl_value_t *sig) JL_NOTSAFEPOINT;
+static int could_meet(jl_value_t *a, jl_value_t *b);
+static jl_value_t *late_method_cells(jl_value_t *q, jl_value_t *msig, size_t world);
+
+static void kept_edge(jl_array_t *kept, jl_value_t *callsig, jl_code_instance_t *caller)
+{
+    if (!sig_has_open_set(callsig))
+        return;
+    jl_array_ptr_1d_push(kept, callsig);
+    jl_array_ptr_1d_push(kept, (jl_value_t*)caller);
+}
+
+// `callers` rest on the pair `cell` (one object a session, jl_membership_final_cell): its backedges, in one pass over those there are
+static void add_pair_backedges(jl_value_t *cell, jl_array_t *callers)
+{
+    jl_methcache_t *mc = jl_method_table->cache;
+    JL_LOCK(&mc->writelock);
+    jl_value_t *implements = jl_implements_functype();
+    jl_array_t *backedges = (jl_array_t*)jl_eqtable_get(jl_method_table->backedges, (jl_value_t*)((jl_datatype_t*)implements)->name, NULL);
+    size_t i = 0, n = jl_array_nrows(callers);
+    if (backedges == NULL && n > 0) {
+        jl_method_table_add_backedge(cell, (jl_code_instance_t*)jl_array_ptr_ref(callers, i++));
+        backedges = (jl_array_t*)jl_eqtable_get(jl_method_table->backedges, (jl_value_t*)((jl_datatype_t*)implements)->name, NULL);
+    }
+    htable_t there;
+    htable_new(&there, 0);
+    for (size_t k = 1; backedges != NULL && k < jl_array_nrows(backedges); k += 2)
+        if (jl_array_ptr_ref(backedges, k - 1) == cell)
+            ptrhash_put(&there, jl_array_ptr_ref(backedges, k), cell);
+    for (; backedges != NULL && i < n; i++) {
+        jl_value_t *caller = jl_array_ptr_ref(callers, i);
+        if (ptrhash_get(&there, caller) != HT_NOTFOUND)
+            continue;
+        ptrhash_put(&there, caller, cell);
+        jl_array_ptr_1d_push(backedges, cell);
+        jl_array_ptr_1d_push(backedges, caller);
+    }
+    htable_free(&there);
+    JL_UNLOCK(&mc->writelock);
+}
+
+static void record_kept_edges(jl_array_t *kept, jl_value_t *newsig, size_t max_world)
+{
+    size_t n = jl_array_nrows(kept);
+    if (n == 0)
+        return;
+    jl_value_t *cells = NULL;
+    jl_array_t *asked = NULL, *callers = NULL; // the cells of each signature; the code that rests on one of them
+    JL_GC_PUSH3(&cells, &asked, &callers);
+    asked = jl_alloc_vec_any(0);
+    htable_t cells_of;
+    htable_new(&cells_of, 0);
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        jl_value_t *q = jl_array_ptr_ref(kept, i);
+        if (ptrhash_get(&cells_of, q) != HT_NOTFOUND)
+            continue;
+        cells = late_method_cells(q, newsig, max_world);
+        jl_array_ptr_1d_push(asked, cells); // (holds what the table names)
+        ptrhash_put(&cells_of, q, cells);
+    }
+    for (size_t k = 0; k < jl_array_nrows(asked); k++) {
+        cells = jl_array_ptr_ref(asked, k);
+        for (size_t c = 0; jl_is_svec(cells) && c < jl_svec_len(cells); c++) {
+            jl_value_t *cell = jl_svecref(cells, c);
+            callers = jl_alloc_vec_any(0);
+            for (size_t i = 0; i + 1 < n; i += 2) {
+                jl_code_instance_t *caller = (jl_code_instance_t*)jl_array_ptr_ref(kept, i + 1);
+                // (code whose last world is known was ended by another edge)
+                if (ptrhash_get(&cells_of, jl_array_ptr_ref(kept, i)) == cells && jl_atomic_load_relaxed(&caller->max_world) == ~(size_t)0)
+                    jl_array_ptr_1d_push(callers, (jl_value_t*)caller);
+            }
+            add_pair_backedges(cell, callers);
+        }
+    }
+    htable_free(&cells_of);
+    JL_GC_POP();
+}
+
 static int _invalidate_dispatch_backedges(jl_method_instance_t *mi, jl_value_t *type, jl_method_t *m,
         jl_method_t *const *d, size_t n, int replaced_dispatch, int ambig,
-        size_t max_world, char *morespec, jl_method_t *skip)
+        size_t max_world, char *morespec, jl_method_t *skip, jl_array_t *kept)
 {
     uint8_t backedge_recursion_flags = 0;
     jl_array_t *backedges = jl_mi_get_backedges_mutate(mi, &backedge_recursion_flags);
@@ -4097,6 +4188,8 @@ static int _invalidate_dispatch_backedges(jl_method_instance_t *mi, jl_value_t *
             invalidated_any = 1;
         }
         else {
+            if (kept != NULL && (invokeTypes == NULL || jl_is_svec(invokeTypes))) // (an `invoke` asks for a method that covers it)
+                kept_edge(kept, invokeTypes ? jl_svecref(invokeTypes, 0) : (jl_value_t*)mi->specTypes, caller);
             insb = set_next_edge(backedges, insb, invokeTypes, caller);
         }
     }
@@ -4260,8 +4353,25 @@ struct _typename_invalidate_backedge {
     int invalidated;
     jl_method_t *skip; // a membership's replay: the replayed method, whose own entry is live in the table; else NULL
     int removal;       // a membership taken back (compiler §5.5): a call exactly at the member's signature ends
+    jl_array_t *kept;  // an insertion: the edges it leaves whose call names a set (kept_edge); else NULL
     int laid_over;     // a method of another table than Julia's: code of Julia's own (its owner is `nothing`) looks nothing up there
 };
+
+// whether the pair a cell names and a membership's signature are of two members that are different types by name (`Type{S}`
+// against `Type{H}`): of the pairs that code rests on, a membership meets next to none
+static int pair_of_another(jl_value_t *cell, jl_value_t *type) JL_NOTSAFEPOINT
+{
+    jl_value_t *c = jl_unwrap_unionall(cell), *t = jl_unwrap_unionall(type);
+    if (!jl_is_datatype(c) || !jl_is_datatype(t) || jl_nparams(c) != 3 || jl_nparams(t) != 3)
+        return 0;
+    c = jl_tparam(c, 2);
+    t = jl_tparam(t, 2);
+    if (!jl_is_type_type(c) || !jl_is_type_type(t))
+        return 0;
+    c = jl_tparam0(c);
+    t = jl_tparam0(t);
+    return jl_is_datatype(c) && jl_is_datatype(t) && ((jl_datatype_t*)c)->name != ((jl_datatype_t*)t)->name;
+}
 
 static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *env0)
 {
@@ -4286,6 +4396,11 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
         jl_value_t *backedgetyp = d[i - 1];
         JL_GC_PROMISE_ROOTED(backedgetyp);
         if (env->laid_over && ((jl_code_instance_t*)d[i])->owner == jl_nothing) {
+            d[ins++] = d[i - 1];
+            d[ins++] = d[i - 0];
+            continue;
+        }
+        if (once && pair_of_another(backedgetyp, (jl_value_t*)env->type)) {
             d[ins++] = d[i - 1];
             d[ins++] = d[i - 0];
             continue;
@@ -4349,6 +4464,8 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
                 jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)backedgetyp);
         }
         else {
+            if (env->kept != NULL && !once)
+                kept_edge(env->kept, backedgetyp, (jl_code_instance_t*)d[i]);
             d[ins++] = d[i - 1];
             d[ins++] = d[i - 0];
         }
@@ -4884,7 +5001,7 @@ JL_DLLEXPORT int jl_set_membership_walk_invalidates(int on)
 static int invalidate_intersecting(jl_value_t *type, jl_method_t *method,
                                    jl_method_t *const *d, size_t n, char *morespec,
                                    size_t max_world, jl_array_t *oldmi,
-                                   int replay, struct membership_stats *stats,
+                                   int replay, struct membership_stats *stats, jl_array_t *kept,
                                    int *dispatch_bits, jl_genericmemory_t **interferences,
                                    jl_value_t **isect, jl_value_t **isect2, jl_value_t **loctag)
 {
@@ -4984,7 +5101,7 @@ static int invalidate_intersecting(jl_value_t *type, jl_method_t *method,
                 if (se)
                     shadow_ends_on = 1; // the callers whose selection changes: what the shadow log asks of a new side
                 int invalidatedmi = (!replay || membership_walk_invalidates) ?
-                    _invalidate_dispatch_backedges(mi, type, m, d, n, replaced_dispatch, ambig, max_world, morespec, skip) : 0;
+                    _invalidate_dispatch_backedges(mi, type, m, d, n, replaced_dispatch, ambig, max_world, morespec, skip, kept) : 0;
                 shadow_ends_on = se;
                 if (replaced_dispatch) {
                     if (stats)
@@ -5022,6 +5139,16 @@ static int invalidate_intersecting(jl_value_t *type, jl_method_t *method,
                 }
                 invalidated |= invalidatedmi;
             }
+            else if (kept != NULL && sig_has_open_set((jl_value_t*)mi->specTypes) && could_meet(type, (jl_value_t*)mi->specTypes)) {
+                // the method meets the instance only once a type joins a set: its callers hold until then
+                _invalidate_dispatch_backedges(mi, type, m, d, n, 0, ambig, max_world, morespec, NULL, kept);
+            }
+            else {
+                continue;
+            }
+            // the instance's fast path is by what could join (jl_promote_mi_to_current)
+            if (kept != NULL && sig_has_open_set((jl_value_t*)mi->specTypes))
+                jl_atomic_store_relaxed(&mi->dispatch_status, 0);
             // TODO: do we have any interesting cases left where isect3 is useful
             //jl_value_t *isect3 = NULL;
             //jl_value_t *isect4 = NULL;
@@ -5178,8 +5305,11 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
     jl_value_t *isect = NULL;
     jl_value_t *isect2 = NULL;
     jl_genericmemory_t *interferences = NULL;
+    jl_array_t *kept = NULL; // the edges left whose call names a set (kept_edge); none at a membership's method
     // method: held by newentry too, which the caller holds; the analyzer cannot see it
-    JL_GC_PUSH7(&method, &oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences);
+    JL_GC_PUSH8(&method, &oldvalue, &oldmi, &loctag, &isect, &isect2, &interferences, &kept);
+    if (!jl_is_implements_sig((jl_value_t*)newentry->sig))
+        kept = jl_alloc_vec_any(0);
     jl_methtable_t *mt = jl_method_get_table(method);
     assert(jl_is_mtable(mt));
     assert(jl_is_method(method));
@@ -5304,7 +5434,7 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
             for (j = 0; j < n; j++)
                 morespec[j] = (char)jl_type_morespecific(d[j]->sig, type);
             invalidated |= invalidate_intersecting(type, method, d, n, morespec, max_world,
-                                                   oldmi, 0, NULL, &dispatch_bits,
+                                                   oldmi, 0, NULL, kept, &dispatch_bits,
                                                    &interferences, &isect, &isect2, &loctag);
         }
     }
@@ -5326,7 +5456,7 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
         struct could_cache_env cenv = {type, method, max_world};
         membership_visit_function(jl_atomic_load_relaxed(&mc->cache), could_search, world, could_lower_mt_cache, &cenv);
     }
-    struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL, 0, mt != jl_method_table};
+    struct _typename_invalidate_backedge typename_env = {type, type, &isect, &isect2, d, n, max_world, invalidated, NULL, 0, kept, mt != jl_method_table};
     invalidate_missing_backedges(&typename_env);
     invalidated |= typename_env.invalidated;
     if (oldmi && jl_array_nrows(oldmi))
@@ -5340,6 +5470,8 @@ void jl_method_table_activate(jl_typemap_entry_t *newentry)
         method_cache_shadow(mt->cache, oldmi, newentry, max_world);
         JL_UNLOCK(&mt->cache->writelock);
     }
+    if (kept != NULL)
+        record_kept_edges(kept, type, max_world);
     if (invalidated && _jl_debug_method_invalidation) {
         jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)method);
         loctag = jl_cstr_to_string("jl_method_table_insert");
@@ -7238,7 +7370,7 @@ static void membership_dispatch_walk_core(jl_value_t *member, jl_value_t *set_in
                 jl_genericmemory_t *new_interferences =
                     (jl_genericmemory_t*)jl_atomic_load_relaxed(&m->interferences);
                 invalidated = invalidate_intersecting(dummy_sig, m, d, n, morespec, max_world,
-                                                      oldmi, 1, &membership_stats, &dispatch_bits,
+                                                      oldmi, 1, &membership_stats, NULL, &dispatch_bits,
                                                       &new_interferences, &gc[8], &gc[9], &gc[7]);
                 jl_atomic_store_release(&m->interferences, new_interferences);
                 jl_gc_wb(m, new_interferences);
@@ -12136,20 +12268,16 @@ static void drop_signature(jl_value_t *q, jl_value_t *m, jl_array_t *drops)
     JL_GC_POP();
 }
 
-// the drops of the entry `ml` at the query
-static int ml_matches_dropped(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0)
+// what a lookup at `q` that drops the method at `msig` rests on
+static void drop_method(jl_value_t *q, jl_value_t *msig, jl_array_t *drops)
 {
-    struct ml_matches_env *closure = container_of(closure0, struct ml_matches_env, match);
-    if (closure->world < jl_atomic_load_relaxed(&ml->min_world) || closure->world > jl_atomic_load_relaxed(&ml->max_world))
-        return 1;
-    jl_value_t *q = closure0->type, *msig = (jl_value_t*)ml->sig;
     jl_value_t *qu = jl_unwrap_unionall(q), *mu = jl_unwrap_unionall(msig);
     if (!jl_is_tuple_type(qu) || !jl_is_tuple_type(mu))
-        return 1;
+        return;
     size_t nq = jl_nparams(qu), nm = jl_nparams(mu);
     int qva = nq > 0 && jl_is_vararg(jl_tparam(qu, nq - 1)), mva = nm > 0 && jl_is_vararg(jl_tparam(mu, nm - 1));
     if ((!qva && nq < nm - mva) || (!mva && nm < nq - qva))
-        return 1; // the arities differ: no membership makes them meet (a `Vararg` can hold nothing)
+        return; // the arities differ: no membership makes them meet (a `Vararg` can hold nothing)
     // first the positions that name no set, which most drops rest on: where they do not meet, no membership counts
     jl_value_t *qi = NULL, *mi = NULL;
     JL_GC_PUSH2(&qi, &mi);
@@ -12162,11 +12290,19 @@ static int ml_matches_dropped(jl_typemap_entry_t *ml, struct typemap_intersectio
         mi = jl_rewrap_unionall(mi, msig);
         if (jl_has_empty_intersection(qi, mi)) {
             JL_GC_POP();
-            return 1;
+            return;
         }
     }
     JL_GC_POP();
-    drop_signature(q, msig, closure->drops);
+    drop_signature(q, msig, drops);
+}
+
+// the drops of the entry `ml` at the query
+static int ml_matches_dropped(jl_typemap_entry_t *ml, struct typemap_intersection_env *closure0)
+{
+    struct ml_matches_env *closure = container_of(closure0, struct ml_matches_env, match);
+    if (closure->world >= jl_atomic_load_relaxed(&ml->min_world) && closure->world <= jl_atomic_load_relaxed(&ml->max_world))
+        drop_method(closure0->type, (jl_value_t*)ml->sig, closure->drops);
     return 1;
 }
 
@@ -12270,6 +12406,23 @@ static jl_value_t *drop_cells(jl_array_t *drops, size_t world)
         jl_svecset(sv, i, jl_array_ptr_ref((jl_array_t*)out, i));
     JL_GC_POP();
     return (jl_value_t*)sv;
+}
+
+// The cells of a call `q` that a new method at `msig` leaves as it is (record_kept_edges): what a lookup that found the
+// method there would record, `jl_nothing` where no membership makes it meet more of the call.
+static jl_value_t *late_method_cells(jl_value_t *q, jl_value_t *msig, size_t world)
+{
+    if (!takes_members(q)) // (as in ml_matches_i: a membership's walk asks the methods at its set again)
+        return jl_nothing;
+    jl_array_t *drops = jl_alloc_vec_any(0);
+    JL_GC_PUSH1(&drops);
+    if (jl_has_empty_intersection(q, msig))
+        drop_method(q, msig, drops);
+    else
+        grow_position(q, msig, drops, 0);
+    jl_value_t *cells = drop_cells(drops, world);
+    JL_GC_POP();
+    return cells;
 }
 
 // callback for typemap_visitor
