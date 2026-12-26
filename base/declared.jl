@@ -197,6 +197,19 @@ _declare_base(allequal,    (Any,),             Bool,    (), @__LINE__)
 let T = TypeVar(:T), D = TypeVar(:D)
     _declare_base(ifelse,  (Bool, T, D),       Union{T, D}, (T, D), @__LINE__)
 end
+# A test of what a value is, and a comparison that waits for its other side (`==(x)`, given to `any` or `filter`).
+_declare_base(isnothing,   (Any,),             Bool,    (), @__LINE__)
+_declare_base(ismissing,   (Any,),             Bool,    (), @__LINE__)
+for f in (==, !=, <, <=, >, >=, isequal, in)
+    _declare_base(f,       (Any,),             Fix2{typeof(f)}, (), @__LINE__)
+end
+# The order picks one of the values it is given: at values of one type, one of that type.
+let T = TypeVar(:T)
+    _declare_base(max,     (T, T),             T,       (T,), @__LINE__)
+    _declare_base(min,     (T, T),             T,       (T,), @__LINE__)
+    _declare_base(clamp,   (T, T, T),          T,       (T,), @__LINE__)
+    _declare_base(cmp,     (T, T),             Int,     (T,), @__LINE__)
+end
 _declare_base(displaysize, (IO,),              Tuple{Int, Int}, (), @__LINE__)
 _declare_base(displaysize, (),                 Tuple{Int, Int}, (), @__LINE__)
 
@@ -236,7 +249,10 @@ end
 # `String`. A string's length, in characters or code units, is an `Int`.
 _declare_base(string,       (Any,),                    AbstractString,    (), @__LINE__)
 _declare_base(string,       (Union{Type, Number, AbstractChar, Symbol, Nothing, Missing, Tuple, AbstractArray, AbstractDict, AbstractSet},), String, (), @__LINE__)
-_declare_base(string,       (Any, Any, Vararg{Any}),   String,            (), @__LINE__)
+_declare_base(string,       (Any, Any, Vararg{Any}),   AbstractString,    (), @__LINE__)
+# (an interpolation with text of its own, `"x = $x"`; a string type of a package's joins values of its own to one of its own)
+_declare_base(string,       (String, Any, Vararg{Any}), String,           (), @__LINE__)
+_declare_base(string,       (Any, String, Vararg{Any}), String,           (), @__LINE__)
 # (the items may be annotated strings, whose joined text is one: no `String` is stated)
 _declare_base(join,         (Union{Tuple, AbstractArray, AbstractDict, AbstractSet, Generator, KeySet, ValueIterator, AbstractString, Iterators.Reverse}, Vararg{Any}),
               AbstractString, (), @__LINE__)
@@ -331,6 +347,14 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(checkbounds,     (AbstractArray, Vararg{Any}),        Nothing,        (),     @__LINE__)
     _declare_base(checkbounds,     (Type{Bool}, AbstractArray, Vararg{Any}), Bool,      (),     @__LINE__)
     _declare_base(only,            (Array{T,N},),                       T,              (T, N), @__LINE__)
+    for f in (maximum, minimum)
+        _declare_base(f,           (Array{T,N},),                       T,              (T, N), @__LINE__)
+    end
+    _declare_base(first,           (Iterators.Reverse{Vector{T}},),     T,              (T,),   @__LINE__)
+    _declare_base(last,            (Iterators.Reverse{Vector{T}},),     T,              (T,),   @__LINE__)
+    _declare_base(sort,            (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(sort!,           (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(partialsort,     (Vector{T}, Integer),                T,              (T,),   @__LINE__)
     _declare_base(repeat,          (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
     _declare_base(unique,          (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
     _declare_base(collect,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
@@ -394,8 +418,6 @@ let A = TypeVar(:A, Equatable), B = TypeVar(:B, Equatable), T = TypeVar(:T), N =
 end
 # A sum of floats is one; an integer's may be wider than its items (`Int8` sums to an `Int`), so none is stated.
 let T = TypeVar(:T, FloatLike), N = TypeVar(:N)
-    _declare_base(sort,  (Vector{T},),                                  Vector{T},      (T,),   @__LINE__)
-    _declare_base(sort!, (Vector{T},),                                  Vector{T},      (T,),   @__LINE__)
     _declare_base(sum, (Array{T,N},),                                   T,              (T, N), @__LINE__)
 end
 
