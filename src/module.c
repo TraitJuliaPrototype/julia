@@ -778,9 +778,13 @@ JL_DLLEXPORT int jl_compiler_by_facts(void) JL_NOTSAFEPOINT
 // E-547: JULIA_COMPILER_BY_FACTS=2, the build mode: the compiler's methods are neutral where code is
 // compiled, but a dynamic call into the compiler runs its plain code, so the compiler that writes an
 // image stays plain while the image's facts code of the compiler is made
+// (its answer, -1 until it is asked: a dynamic call into facts code reads it at each hit)
+int jl_compiler_by_facts_build_on = -1;
 JL_DLLEXPORT int jl_compiler_by_facts_build(void) JL_NOTSAFEPOINT
 {
-    return compiler_by_facts() && compiler_by_facts_v == 2;
+    if (jl_compiler_by_facts_build_on < 0)
+        jl_compiler_by_facts_build_on = compiler_by_facts() && compiler_by_facts_v == 2;
+    return jl_compiler_by_facts_build_on;
 }
 JL_DLLEXPORT int jl_compile_by_facts_all(void) JL_NOTSAFEPOINT
 {

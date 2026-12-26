@@ -3,7 +3,7 @@
 using ..Compiler.Base
 using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
-    morespecific, RefValue, get_require_world, Vector, IdDict, is_absence_sig, absence_lookup,
+    morespecific, RefValue, get_require_world, Vector, IdDict, is_absence_sig, absence_lookup, _findall, add_absence_edge!,
     BuildMethodTable, findall, findsup
 using .Core: CodeInstance, MethodInstance, MethodTable
 
@@ -45,9 +45,13 @@ struct VerifyMethodWorkspace
     stack::Vector{CodeInstance}
     visiting::IdDict{CodeInstance,Int}
 
+    # the absences the last lookup of a call rests on (verify_call; beside its answer, which every edge asks for: a tuple
+    # of the two would be boxed)
+    cells::RefValue{Union{Nothing,Core.SimpleVector}}
+
     function VerifyMethodWorkspace()
         new(VerifyMethodInitialState[], VerifyMethodWorkState[], VerifyMethodResultState[],
-            CodeInstance[], IdDict{CodeInstance,Int}())
+            CodeInstance[], IdDict{CodeInstance,Int}(), RefValue{Union{Nothing,Core.SimpleVector}}(nothing))
     end
 end
 
@@ -228,6 +232,7 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
             # inferred against, compiler §7.6)
             kept = initial.codeinst.owner
             kept isa MethodTable || (kept = nothing)
+            late = nothing          # the absences its lookups rest on in this session that it does not record (late_absences)
             if !isempty(initial.callees) && maxworld != get_require_world()
                 matches = []
                 j = 1
@@ -243,7 +248,9 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
 
                     if edge isa MethodInstance
                         sig = edge.specTypes
-                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j, 1, world, true, matches, kept)
+                        min_valid2, max_valid2 = verify_call(sig, initial.callees, j, 1, world, true, matches, kept, workspace.cells)
+                        cells = workspace.cells[]
+                        cells === nothing || max_valid2 == 0 || (late = late_absences(late, cells, initial.callees))
                         j += 1
                     elseif edge isa Int
                         sig = initial.callees[j+1]
@@ -252,7 +259,9 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         if edge <= 0 && is_absence_sig(sig)
                             min_valid2, max_valid2 = verify_absence(sig, initial.callees, j+2, nmatches, world, matches)
                         else
-                            min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches, kept)
+                            min_valid2, max_valid2 = verify_call(sig, initial.callees, j+2, nmatches, world, fully_covers, matches, kept, workspace.cells)
+                            cells = workspace.cells[]
+                            cells === nothing || max_valid2 == 0 || (late = late_absences(late, cells, initial.callees))
                         end
                         j += 2 + nmatches
                         edge = sig
@@ -306,6 +315,11 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                         break
                     end
                 end
+            end
+
+            if late !== nothing && maxworld == validation_world
+                # (its backedges are stored from its edges once it is found valid)
+                @atomic :release initial.codeinst.edges = Core.svec(initial.callees..., late::Vector{Any}...)
             end
 
             # Store computed minworld/maxworld in result state and transition to recursive phase
@@ -488,9 +502,38 @@ function method_morespecific_via_interferences(method1::Method, method2::Method)
     return false
 end
 
-function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, fully_covers::Bool, matches::Vector{Any}, kept::Union{Nothing,MethodTable})
+# The absences `cells` that the lookup of a call rests on in this session (compiler §4.8) and that `callees` does not record.
+# A method another package adds may meet the call only once a type joins a set the call names. The code is right until then,
+# and its image, written without the method, says nothing of the pair.
+function late_absences(late::Union{Nothing,Vector{Any}}, cells::Core.SimpleVector, callees::Core.SimpleVector)
+    for c in cells
+        sig = c isa Core.SimpleVector ? c[1] : c
+        recorded = false
+        for i in 2:length(callees)
+            recorded |= callees[i] === Core.methodtable && callees[i-1] == sig
+        end
+        recorded && continue
+        late === nothing && (late = Any[])
+        add_absence_edge!(late, c)
+    end
+    return late
+end
+
+names_open_set(@nospecialize(sig)) = ccall(:jl_has_open_set, Cint, (Any,), sig) != 0
+
+function could_intersect(@nospecialize(a), @nospecialize(b))
+    last = ccall(:jl_set_membership_could, Cint, (Cint,), 1)
+    ti = typeintersect(a, b)
+    ccall(:jl_set_membership_could, Cint, (Cint,), last)
+    return ti
+end
+
+# (min_world, max_world): since when and until when the call finds the methods it found; `cells`: the absences that rests on
+# where the call names a set
+function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n::Int, world::UInt, fully_covers::Bool, matches::Vector{Any}, kept::Union{Nothing,MethodTable}, cells::RefValue{Union{Nothing,Core.SimpleVector}})
     # verify that these edges intersect with the same methods as before
     mi = nothing
+    cells[] = nothing
     expected_deleted = false
     over = nothing      # the build's replacements, where one of them takes the call (compiler §7.6)
     for j = 1:n
@@ -564,7 +607,8 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
                         end
                     end
                     if !found_in_expecteds
-                        ti = typeintersect(sig, interference_method.sig)
+                        # (by what could join: a method that meets the call through a later membership only is no match and is no "never" either)
+                        ti = names_open_set(sig) ? could_intersect(sig, interference_method.sig) : typeintersect(sig, interference_method.sig)
                         if !(ti === Union{})
                             # try looking for a different expected method that fully covers this interference_method anyways over their intersection
                             for j = 1:n
@@ -599,12 +643,12 @@ function verify_call(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int, n
     minworld = RefValue{UInt}(1)
     maxworld = RefValue{UInt}(typemax(UInt))
     has_ambig = RefValue{Int32}(0)
-    if over === nothing
+    if over === nothing && !names_open_set(sig)
         result = _methods_by_ftype(sig, nothing, lim, world, #=ambig=#false, minworld, maxworld, has_ambig)
     else
-        found = findall(sig, BuildMethodTable(world, over))
+        found = over === nothing ? _findall(sig, nothing, world, lim) : findall(sig, BuildMethodTable(world, over))
         result = found === nothing ? nothing : found.matches
-        found === nothing || (minworld[] = found.valid_worlds.min_world; maxworld[] = found.valid_worlds.max_world)
+        found === nothing || (minworld[] = found.valid_worlds.min_world; maxworld[] = found.valid_worlds.max_world; cells[] = found.cells)
     end
     if result === nothing
         empty!(matches)
