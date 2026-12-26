@@ -396,7 +396,7 @@ julia> 5 < 3
 false
 ```
 """
-<(x, y) = isless(x, y)
+<(x, y) = x isa Option || y isa Option ? _option_order(<, x, y) : isless(x, y)
 
 """
     >(x, y)
@@ -446,7 +446,7 @@ julia> 5 <= 3
 false
 ```
 """
-<=(x, y) = (x < y) | (x == y)
+<=(x, y) = x isa Option || y isa Option ? _option_order(<=, x, y) : (x < y) | (x == y)
 const ≤ = <=
 
 """
