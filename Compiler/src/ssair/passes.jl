@@ -319,7 +319,7 @@ function walk_to_defs(compact::IncrementalCompact, @nospecialize(defssa), @nospe
                         if !haskey(visited_constraints, new_def)
                             push!(worklist_defs, new_def)
                             push!(worklist_constraints, new_constraint)
-                        elseif !(new_constraint <: visited_constraints[new_def])
+                        elseif !subtype_declared(new_constraint, visited_constraints[new_def])
                             # We have reached the same definition via a different
                             # path, with a different type constraint. We may have
                             # to redo some work here with the wider typeconstraint
