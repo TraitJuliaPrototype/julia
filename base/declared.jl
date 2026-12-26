@@ -134,13 +134,13 @@ end
 # constructor (compiler §6.8),
 # `sig` and `rt` in the variables `vars`, the signature wrapped in those it names. The runtime checks the entry's
 # shape; the nesting of two entries and Base's own methods are checked by the gate.
-function _declare_base(@nospecialize(f), @nospecialize(argtypes::Tuple), @nospecialize(rt), vars::Tuple, line::Int)
+function _declare_base(@nospecialize(f), @nospecialize(argtypes::Tuple), @nospecialize(rt), vars::Tuple, line::Int, @nospecialize(kw = nothing))
     # (a type called as a constructor, `IteratorSize(T)`: its callee type is `Type{f}`, its entries on its own TypeName)
     sig = Tuple{f isa Type ? Type{f} : typeof(f), argtypes...}
     for v in reverse(vars)
         sig = UnionAll(v::TypeVar, sig)
     end
-    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(sig, rt, nothing, Base, Symbol(@__FILE__), line))
+    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(sig, rt, kw, Base, Symbol(@__FILE__), line))
     nothing
 end
 
@@ -153,7 +153,9 @@ _declare_base(println,   (IO, Vararg{Any}),    Nothing, (), @__LINE__)
 # any value is thrown, and a `catch` holds it typed `Any`: the declaration takes every value, an `Exception` or not
 _declare_base(showerror, (IO, Any),            Nothing, (), @__LINE__)
 _declare_base(repr,      (Any,),               String,  (), @__LINE__)
-_declare_base(sprint,    (Any, Vararg{Any}),   String,  (), @__LINE__)
+_declare_base(sprint,    (Any, Vararg{Any}),   String,  (), @__LINE__, NamedTuple{(:context, :sizehint), Tuple{Any, Integer}})
+_declare_base(join,      (IO, Any, Vararg{Any}), Nothing, (), @__LINE__)
+_declare_base(IOContext, (IO, Vararg{Pair}),   IOContext, (), @__LINE__)
 
 # Tier 2, comparing and hashing: what `Dict`, `Set`, `in`, `unique` and `sort!` call on an element. `==` has two
 # declared signatures (the design's rule 22): `Bool` at two `Equatable`s, the short name, which code that branches
@@ -187,6 +189,14 @@ _declare_base(|,         (BoolLike, BoolLike), BoolLike, (), @__LINE__)
 # `HasTLength{L}`'s operation, its result the member's length type (BaseTraits).
 _declare_base(ndims,       (Any,),             Int,     (), @__LINE__)
 _declare_base(eltype,      (Any,),             Type,    (), @__LINE__)
+_declare_base(nonmissingtype, (Type,),         Type,    (), @__LINE__)
+_declare_base(isbitstype,  (Any,),             Bool,    (), @__LINE__)
+_declare_base(sizeof,      (Type,),            Int,     (), @__LINE__)
+_declare_base(allunique,   (Any,),             Bool,    (), @__LINE__)
+_declare_base(allequal,    (Any,),             Bool,    (), @__LINE__)
+let T = TypeVar(:T), D = TypeVar(:D)
+    _declare_base(ifelse,  (Bool, T, D),       Union{T, D}, (T, D), @__LINE__)
+end
 _declare_base(displaysize, (IO,),              Tuple{Int, Int}, (), @__LINE__)
 _declare_base(displaysize, (),                 Tuple{Int, Int}, (), @__LINE__)
 
@@ -225,6 +235,16 @@ end
 # Text: `string(x)` of any value is a string, its own type where it is one (`string(s::SubString)` is `s`), and `String(s)` of a string a
 # `String`. A string's length, in characters or code units, is an `Int`.
 _declare_base(string,       (Any,),                    AbstractString,    (), @__LINE__)
+_declare_base(string,       (Union{Type, Number, AbstractChar, Symbol, Nothing, Missing, Tuple, AbstractArray, AbstractDict, AbstractSet},), String, (), @__LINE__)
+_declare_base(string,       (Any, Any, Vararg{Any}),   String,            (), @__LINE__)
+# (the items may be annotated strings, whose joined text is one: no `String` is stated)
+_declare_base(join,         (Union{Tuple, AbstractArray, AbstractDict, AbstractSet, Generator, KeySet, ValueIterator, AbstractString, Iterators.Reverse}, Vararg{Any}),
+              AbstractString, (), @__LINE__)
+# A number, or another value of a stated type, from text: `parse` raises where the text is none, `tryparse` returns `nothing`.
+let T = TypeVar(:T)
+    _declare_base(parse,    (Type{T}, AbstractString), T,                 (T,), @__LINE__)
+    _declare_base(tryparse, (Type{T}, AbstractString), Union{Nothing, T}, (T,), @__LINE__)
+end
 _declare_base(String,       (AbstractString,),         String,            (), @__LINE__)
 _declare_base(length,       (AbstractString,),         Int,               (), @__LINE__)
 _declare_base(ncodeunits,   (AbstractString,),         Int,               (), @__LINE__)
@@ -246,7 +266,7 @@ end
 # arguments count; only a tuple of one's own types makes none one's own.
 for (mask, fs) in ((0x01, (setproperty!, setindex!, getproperty, propertynames, push!, append!, pushfirst!, insert!, iterate,
                            indexed_iterate, length, isempty, first, last, firstindex, lastindex, size, axes, haskey,
-                           popfirst!, deleteat!, empty!, resize!, fill!)),
+                           popfirst!, delete!, deleteat!, empty!, resize!, fill!)),
                    (0x03, (get, get!, pop!)), (0xff, (getindex,)))
     for f in fs
         local tn = typeof(f).name
@@ -259,6 +279,7 @@ end
 # does not count (above) and its place is the container's own variable, the function converts it (`push!(v, x)` stores
 # `convert(T, x)`), so a value that `convert` is stated to take to `T` stands there too; the check asks that.
 let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = TypeVar(:D), Index = Union{Integer, CartesianIndex},
+    A = TypeVar(:A, AbstractDict), VectorPairs = UnionAll(T, Pairs{Int, T, LinearIndices{1, Tuple{OneTo{Int}}}, Vector{T}}),
     Some = Union{UnitRange{Int}, OneTo{Int}, StepRange{Int,Int}, Vector{Int}, Vector{Bool}, BitVector, Colon}
     _declare_base(push!,           (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
     _declare_base(pushfirst!,      (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
@@ -295,10 +316,27 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(lastindex,       (Array,),                            Int,            (),     @__LINE__)
     _declare_base(eachindex,       (Array,),                            OneTo{Int},     (),     @__LINE__)
     _declare_base(similar,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
+    _declare_base(LinearIndices,   (Array{T,N},),                       LinearIndices{N, NTuple{N, OneTo{Int}}}, (T, N), @__LINE__)
+    _declare_base(eachindex,       (Array, Array, Vararg{Array}),       OneTo{Int},     (),     @__LINE__)
+    _declare_base(firstindex,      (Array,),                            Int,            (),     @__LINE__)
+    _declare_base(isassigned,      (Array, Vararg{Integer}),            Bool,           (),     @__LINE__)
+    _declare_base(checkbounds,     (AbstractArray, Vararg{Any}),        Nothing,        (),     @__LINE__)
+    _declare_base(checkbounds,     (Type{Bool}, AbstractArray, Vararg{Any}), Bool,      (),     @__LINE__)
+    _declare_base(only,            (Array{T,N},),                       T,              (T, N), @__LINE__)
+    _declare_base(repeat,          (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
+    _declare_base(unique,          (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(collect,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
+    _declare_base(collect,         (Type{T}, Array{T,N}),               Array{T,N},     (T, N), @__LINE__)
+    _declare_base(pairs,           (Vector{T},),                        VectorPairs{T}, (T,),   @__LINE__)
     # what a comprehension is stored in: its element type, the iterator's shape
     _declare_base(_array_for,      (Type{T}, Array{V,N}, HasShape{N}),  Array{T,N},     (T, V, N), @__LINE__)
     _declare_base(_array_for,      (Type{T}, Union{OneTo{Int}, UnitRange{Int}, StepRange{Int,Int}}, HasShape{1}), Vector{T}, (T,), @__LINE__)
     _declare_base(_array_for,      (Type{T}, Any, HasLength),           Vector{T},      (T,),   @__LINE__)
+    # any dictionary: an item it holds, or the default given
+    _declare_base(getindex,        (AbstractDict{K,V}, Any),            V,              (K, V), @__LINE__)
+    _declare_base(get,             (AbstractDict{K,V}, Any, D),         Union{V, D},    (K, V, D), @__LINE__)
+    _declare_base(haskey,          (AbstractDict, Any),                 Bool,           (),     @__LINE__)
+    _declare_base(delete!,         (A, Any),                            A,              (A,),   @__LINE__)
     # a dictionary: a key is compared by `isequal` and `hash`, which every value has, and converted where it is stored
     _declare_base(getindex,        (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
     _declare_base(setindex!,       (Dict{K,V}, V, K),                   Dict{K,V},      (K, V), @__LINE__)
@@ -313,7 +351,24 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(pop!,            (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
     _declare_base(iterate,         (Dict{K,V},),                        Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
     _declare_base(iterate,         (Dict{K,V}, Int),                    Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
+    _declare_base(copy,            (Dict{K,V},),                        Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(merge,           (Dict{K,V}, Vararg{Dict{K,V}}),      Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(Dict,            (Pair{K,V}, Vararg{Pair{K,V}}),      Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(Dict,            (Pairs{K,V},),                       Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(collect,         (Dict{K,V},),                        Vector{Pair{K,V}}, (K, V), @__LINE__)
+    _declare_base(keys,            (Dict{K,V},),                        KeySet{K, Dict{K,V}}, (K, V), @__LINE__)
+    _declare_base(values,          (Dict{K,V},),                        ValueIterator{Dict{K,V}}, (K, V), @__LINE__)
+    _declare_base(collect,         (KeySet{K, Dict{K,V}},),             Vector{K},      (K, V), @__LINE__)
+    _declare_base(collect,         (ValueIterator{Dict{K,V}},),         Vector{V},      (K, V), @__LINE__)
+    for state in ((), (Int,))
+        _declare_base(iterate,     (KeySet{K, Dict{K,V}}, state...),    Union{Nothing, Tuple{K, Int}}, (K, V), @__LINE__)
+        _declare_base(iterate,     (ValueIterator{Dict{K,V}}, state...), Union{Nothing, Tuple{V, Int}}, (K, V), @__LINE__)
+        _declare_base(iterate,     (VectorPairs{V}, state...),          Union{Nothing, Tuple{Pair{Int,V}, Int}}, (V,), @__LINE__)
+    end
     _declare_base(push!,           (Set{T}, T),                         Set{T},         (T,),   @__LINE__)
+    _declare_base(Set,             (Array{T,N},),                       Set{T},         (T, N), @__LINE__)
+    _declare_base(copy,            (Set{T},),                           Set{T},         (T,),   @__LINE__)
+    _declare_base(collect,         (Set{T},),                           Vector{T},      (T,),   @__LINE__)
     _declare_base(iterate,         (Set{T},),                           Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
     _declare_base(iterate,         (Set{T}, Int),                       Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
 end

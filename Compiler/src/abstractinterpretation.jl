@@ -1985,6 +1985,10 @@ end
 trusted_effects(interp::AbstractInterpreter, bits::UInt8, effects::Effects = Effects()) =
     closed_build(interp) ? effects : Effects(effects; trusted = bits)
 
+# the variable around each member of a union, so that a test of one member narrows to the others (`iterate`'s `nothing`)
+each_of_union(v::TypeVar, @nospecialize(rt)) =
+    rt isa Union ? Union{each_of_union(v, rt.a), each_of_union(v, rt.b)} : has_typevar(rt, v) ? UnionAll(v, rt) : rt
+
 # a declared result at the call's types: the declared signature's variables instantiated where the
 # call fixes them, else bounded by what the call says of them (`identity(x::T)::T` at an abstract type is of that type);
 # at arguments of union types, each of the call's few splits by itself
@@ -2011,7 +2015,7 @@ function declared_result_at(@nospecialize(sig), @nospecialize(rt), @nospecialize
     rt = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), rt, sig, vals)
     for i = length(vals):-1:1
         v = vals[i]
-        v isa TypeVar && (rt = UnionAll(v, rt))
+        v isa TypeVar && (rt = each_of_union(v, rt))
     end
     return has_free_typevars(rt) ? rewrap_unionall(rt, sig) : rt
 end
