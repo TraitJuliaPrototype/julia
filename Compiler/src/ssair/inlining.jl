@@ -2262,7 +2262,9 @@ callable_kind(sig::Signature) =
 function handle_callable_call!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, stmt::Expr, info::CallableCallInfo,
                                sig::Signature, state::InliningState)
     inst = ir[SSAValue(idx)]
-    if info.A === nothing && !info.open && !closed_build(state.interp) && CALLABLE_CALL[] !== nothing
+    # (at `Nothing` the table drops the result: only where every signature states `Nothing`, as below)
+    if info.A === nothing && !info.open && !closed_build(state.interp) && CALLABLE_CALL[] !== nothing &&
+       (info.rt !== Nothing || called_for_effect(widenconst(sig.ft), sig.argtypes))
         C = Core.apply_type(CALLABLE_CALL[], info.rt)::DataType
         if isdefined(C, :instance)
             c = C.instance
