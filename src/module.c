@@ -1703,7 +1703,7 @@ JL_DLLEXPORT void jl_set_owner_arguments(jl_module_t *m, jl_sym_t *var, uint8_t 
 {
     jl_binding_t *b = jl_get_module_binding(m, var, 1);
     jl_atomic_store_relaxed(&b->owner_args, mask);
-    jl_atomic_fetch_or_release(&b->flags, BINDING_FLAG_OWNER_ONLY);
+    jl_atomic_fetch_or(&b->flags, BINDING_FLAG_OWNER_ONLY);
 }
 JL_DLLEXPORT void jl_set_owner_only(jl_module_t *m, jl_sym_t *var)
 {
