@@ -2287,6 +2287,8 @@ JL_DLLEXPORT int jl_subtype_via_membership(jl_value_t *S, jl_value_t *X)
         return 1;
     if (jl_is_type_type(su) && ((jl_datatype_t*)xu)->name->open_set)
         return 1; // the induced Type{S} rule is always entry-answered
+    if (jl_is_type_type(su) && jl_is_kind(xu))
+        return 0; // a type value's kind is its own
     if (((jl_datatype_t*)su)->name == ((jl_datatype_t*)xu)->name && jl_nparams(su) != jl_nparams(xu))
         return 1; // two tuples of different lengths (a Vararg tail): the positions do not pair
     if (((jl_datatype_t*)su)->name == ((jl_datatype_t*)xu)->name && jl_nparams(su) == jl_nparams(xu)) {
