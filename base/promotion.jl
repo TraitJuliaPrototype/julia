@@ -201,6 +201,11 @@ _promote_typesubtract(@nospecialize(a)) = (@_nospecializeinfer_meta;
     Missing <: a ? invoke(typesplit, Tuple{Any, Any}, a, Missing) :
     a)
 
+# What the type of a collection made by joining the types of its elements is asserted to hold, where each element is of type `T`. The kinds
+# join to `Type`; the members of a trait join to a declared supertype they share, which may be `Any` and not the trait.
+elements_typejoin(@nospecialize(T::Type)) = (@_total_meta; @_nospecializeinfer_meta;
+    T <: Type ? Type : isconcretetype(T) || ccall(:jl_has_open_set, Cint, (Any,), T) == 0 ? T : Any)
+
 function promote_typejoin_union(::Type{T}) where T
     if T === Union{}
         return Union{}

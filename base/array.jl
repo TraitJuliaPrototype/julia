@@ -833,7 +833,7 @@ function collect(itr::Generator)
         dest = _array_for_inner(typeof(v1), isz, shp)
         # The typeassert gives inference a helping hand on the element type and dimensionality
         # (work-around for #28382)
-        et′ = et <: Type ? Type : et
+        et′ = elements_typejoin(et)
         RT = dest isa AbstractArray ? AbstractArray{<:et′, ndims(dest)} : Any
         collect_to_with_first!(dest, v1, itr, st)::RT
     end
@@ -853,7 +853,7 @@ function _collect(c, itr, ::EltypeUnknown, isz::Union{HasLength,HasShape})
     dest = _similar_for(c, typeof(v1), itr, isz, shp)
     # The typeassert gives inference a helping hand on the element type and dimensionality
     # (work-around for #28382)
-    et′ = et <: Type ? Type : et
+    et′ = elements_typejoin(et)
     RT = dest isa AbstractArray ? AbstractArray{<:et′, ndims(dest)} : Any
     collect_to_with_first!(dest, v1, itr, st)::RT
 end
