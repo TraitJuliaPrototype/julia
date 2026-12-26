@@ -4464,8 +4464,11 @@ static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *
                 jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)backedgetyp);
         }
         else {
-            if (env->kept != NULL && !once)
-                kept_edge(env->kept, backedgetyp, (jl_code_instance_t*)d[i]);
+            if (env->kept != NULL && !once) {
+                jl_code_instance_t *left = (jl_code_instance_t*)d[i];
+                JL_GC_PROMISE_ROOTED(left); // (the list `d` holds it)
+                kept_edge(env->kept, backedgetyp, left);
+            }
             d[ins++] = d[i - 1];
             d[ins++] = d[i - 0];
         }
@@ -9177,7 +9180,7 @@ static NOINLINE int sig_match_site(jl_value_t *F, jl_value_t *FT, jl_value_t **a
 }
 
 // whether the types of the arguments after F are those of the signature
-STATIC_INLINE int args_match_fast(jl_value_t **args, jl_value_t **sig, size_t n)
+STATIC_INLINE int args_match_fast(jl_value_t **args, jl_value_t **sig, size_t n) JL_NOTSAFEPOINT
 {
     // NOTE: This function is a huge performance hot spot!!
     size_t i;
@@ -11535,7 +11538,8 @@ static jl_method_instance_t *lookup_generic_miss(jl_value_t *F, jl_value_t **arg
         // TODO: use the thread's `cong` instead as a source of randomness
         int which = jl_atomic_load_relaxed(&pick_which[SITE_IDX(callsite, 0)]) + 1;
         jl_atomic_store_relaxed(&pick_which[SITE_IDX(callsite, 0)], which);
-        jl_atomic_store_release(&call_cache[SITE_IDX(callsite, which & 3)], entry);
+        uint32_t cache_idx = SITE_IDX(callsite, which & 3);
+        jl_atomic_store_release(&call_cache[cache_idx], entry);
     }
     if (entry) {
         // mfunc was found in slow path, so log --trace-dispatch
@@ -11623,6 +11627,7 @@ JL_FORCE_INLINE jl_value_t *apply_generic(jl_value_t *F, jl_value_t **args, uint
         if (__likely(invoke != NULL))
             return verify_type(invoke(F, args, nargs, codeinst));
     }
+    JL_GC_PROMISE_ROOTED(entry); // (in the cache of the site: `call_cache` is globally rooted)
     return apply_generic_rare(F, args, nargs, ip, reach, entry);
 }
 
