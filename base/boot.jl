@@ -452,7 +452,7 @@ _implements_body(@nospecialize(X), @nospecialize(S)) = nothing
 
 # The kept forms (compiler §6.9; traits §7.4): ordinary structs with no rule of subtyping. The library
 # declares their memberships (each set's `Dynamic{Z} where Z<:X` and `Compiled{Z} where Z<:X`) and defines
-# their other methods; Core defines them so that a forwarder made where a method is defined names them.
+# their other methods.
 # The box: a member of the set `X`, held so that code for it is compiled once per set instance. Its
 # membership test is the field test of `new` with no conversion (`_new_dynamic`, below): `TypeError` for
 # a value that is not a member, decided by the compiler where it knows the member (§4.8).

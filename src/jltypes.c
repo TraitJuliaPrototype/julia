@@ -4625,12 +4625,11 @@ static jl_value_t *core(const char *name)
 void post_boot_hooks(void)
 {
     jl_all_type = (jl_unionall_t*)core("All");
-    // Callable{A, S} (compiler §7.4): an open set from Core's build that erases by default (§6.3)
+    // Callable{A, S} (compiler §7.4): an open set from Core's build
     jl_callable_type = (jl_unionall_t*)core("Callable");
     {
         jl_datatype_t *cb = (jl_datatype_t*)jl_unwrap_unionall((jl_value_t*)jl_callable_type);
         cb->name->open_set = 1;
-        cb->name->erases = 1;
         cb->has_open_set = 1;
         // both parameters are inputs (§4.6): a function is a member of every instance, by one entry
         // whose instance leaves them free (Base declares `Function`'s, base/Base.jl)

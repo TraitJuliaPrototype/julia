@@ -96,25 +96,22 @@ Core.@latestworld
 # every value, have one method per form for both sets. `==` is a `Bool` at two `Equatable`s and a `BoolLike` elsewhere:
 # its forwarders are each set's, asserting a `Bool` at `Equatable`'s, and at their intersection (`IntegerLike`, `FloatLike`
 # refine both), whose members are `Equatable`, one joint method per form, where the two sets' own would be ambiguous.
-# Marked so that Julia makes no forwarder for them and the library reads them as the contract's own.
+# Marked so that the library reads them as the contract's own.
 const _EqFamily = Union{Equatable, Comparable}
 for (f, E, assert) in ((isequal, _EqFamily, true), (isless, _EqFamily, true), (==, Equatable, true),
                        (==, Comparable, false), (==, Core.All{Tuple{Equatable, Comparable}}, true)),
     K in (Core.Dynamic, Core.Compiled)
     ret(call) = assert ? :($call::Bool) : call
     @eval function (::typeof($f))(a::$K{<:$E}, b::$E)
-        $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         $(ret(:($f(getfield(a, :object), b))))
     end
     @eval function (::typeof($f))(a::$E, b::$K{<:$E})
-        $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         $(ret(:($f(a, getfield(b, :object)))))
     end
     for K2 in (Core.Dynamic, Core.Compiled)
         @eval function (::typeof($f))(a::$K{<:$E}, b::$K2{<:$E})
-            $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
             $(ret(:($f(getfield(a, :object), getfield(b, :object)))))
         end
@@ -124,12 +121,10 @@ end
 # as a fully typed caller does, rule 22; `hash` of one argument too, which a type may define apart)
 for K in (Core.Dynamic, Core.Compiled)
     @eval function hash(a::$K{<:_EqFamily}, h::UInt)
-        $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         hash(getfield(a, :object), h)::UInt
     end
     @eval function hash(a::$K{<:_EqFamily})
-        $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         hash(getfield(a, :object))::UInt
     end
@@ -446,7 +441,7 @@ function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
     ccall(:jl_set_contract_operations, Cvoid, (Any, Any), X, Core.svec(entries...))
     ccall(:jl_set_contract, Cvoid, (Any, Any), X,
           Core.svec(:trait_contract, Base, Core.svec(), Core.svec(), Core.svec(), Core.svec(Any[nameof(S) for S in supers]...),
-                    Core.svec(cops...), Core.svec(), Core.svec(), :none, Core.svec()))
+                    Core.svec(cops...), Core.svec(), Core.svec(), Core.svec()))
     Z = TypeVar(:Z, X)
     for K in (Core.Dynamic, Core.Compiled)
         ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any), UnionAll(Z, K{Z}), X, Base, :object, :field)
@@ -467,7 +462,6 @@ function _base_trait!(X::Type, supers::Tuple, ops::Tuple)
         end
         fhead = f isa Type ? :(::Type{$f}) : :(::typeof($f))
         @eval function ($fhead)($(fargs...))
-            $(Expr(:meta, :no_forwarder))
             $(Expr(:meta, :kept_forwarding))
             $f($(cargs...))
         end
@@ -563,14 +557,13 @@ Core.@latestworld
 # `typemax` at a kept form of `Bounded` or `FloatLike`, one method for both (as `isequal` for `Equatable` and `Comparable`)
 for K in (Core.Dynamic, Core.Compiled)
     @eval function typemax(a::$K{<:Union{Bounded, FloatLike}})
-        $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         typemax(getfield(a, :object))
     end
 end
 
 # `HasTLength`'s operation for the compiler (compiler §4.1), and its contract as data for the library's checks
-# (traits §5.10): `svec(:trait_contract, mod, params, bounds, inputs, supers, ops, fields, equations, attribute,
+# (traits §5.10): `svec(:trait_contract, mod, params, bounds, inputs, supers, ops, fields, equations,
 # concrete)`, each operation `svec(name, f, args, vararg, receiver, result, wherevars, hasdefault)`
 let L = TypeVar(:L)
     ccall(:jl_set_contract_operations, Cvoid, (Any, Any), HasTLength,
@@ -579,7 +572,7 @@ end
 let op = Core.svec(:length, length, Core.svec(Core.svec(:c, :HasTLength)), false, 1, :L, Core.svec(), false)
     ccall(:jl_set_contract, Cvoid, (Any, Any), HasTLength,
           Core.svec(:trait_contract, Base, Core.svec(:L), Core.svec(nothing), Core.svec(), Core.svec(),
-                    Core.svec(op), Core.svec(), Core.svec(Core.svec(:L, :(lengthtype(Self)))), :none, Core.svec()))
+                    Core.svec(op), Core.svec(), Core.svec(Core.svec(:L, :(lengthtype(Self)))), Core.svec()))
 end
 
 # the kept forms' memberships (lowering §2): `Dynamic{Z}` and `Compiled{Z}` where `Z <: HasTLength{L}`, forwarding by
@@ -594,7 +587,6 @@ end
 Core.@latestworld
 for K in (Core.Dynamic, Core.Compiled)
     @eval function length(c::$K{<:HasTLength})
-        $(Expr(:meta, :no_forwarder))
         $(Expr(:meta, :kept_forwarding))
         length(getfield(c, :object))
     end
@@ -603,12 +595,10 @@ end
 # The kept forms' methods of the equation's function (lowering §2): at a box's type, the parameter's value at its
 # trait instance, else `lengthtype`'s own answer; at a wrapper's, the object's own answer; at the values the same
 @eval function _equation_value(f::F, ::Type{HasTLength{L}}) where {F, L}
-    $(Expr(:meta, :no_forwarder))
     f === lengthtype && return L
     return NoEquation()
 end
 @eval function lengthtype(T::Type{Core.Dynamic{Z}}) where {Z}
-    $(Expr(:meta, :no_forwarder))
     v = _equation_value(lengthtype, Z)
     return v isa NoEquation ? invoke(lengthtype, Tuple{Type}, T) : v
 end
@@ -695,7 +685,7 @@ let op = Core.svec(:convert, convert, Core.svec(Core.svec(:t, :(Type{T})), Core.
                    Core.svec(), false)
     ccall(:jl_set_contract, Cvoid, (Any, Any), ConvertsTo,
           Core.svec(:trait_contract, Base, Core.svec(:T), Core.svec(nothing), Core.svec(:T), Core.svec(),
-                    Core.svec(op), Core.svec(), Core.svec(), :none, Core.svec()))
+                    Core.svec(op), Core.svec(), Core.svec(), Core.svec()))
 end
 # (no kept forms: `convert` is a function every value reaches, and Base's methods of it at the kept forms made Julia's
 # method lookup report an ambiguity with the identity's methods at every value known by a set, so every `convert` there
