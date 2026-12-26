@@ -4357,20 +4357,41 @@ struct _typename_invalidate_backedge {
     int laid_over;     // a method of another table than Julia's: code of Julia's own (its owner is `nothing`) looks nothing up there
 };
 
-// whether the pair a cell names and a membership's signature are of two members that are different types by name (`Type{S}`
-// against `Type{H}`): of the pairs that code rests on, a membership meets next to none
+// The type that the member's side of a signature of `implements` names, `Type{V}` or `Type{S} where S<:V` (*below: any type
+// under V), where names decide what it meets: no set, no union, no type of types. Else NULL.
+static jl_datatype_t *member_side(jl_value_t *sig, int *below) JL_NOTSAFEPOINT
+{
+    jl_value_t *v = jl_unwrap_unionall(sig);
+    if (!jl_is_datatype(v) || jl_nparams(v) != 3 || !jl_is_type_type(jl_tparam(v, 2)))
+        return NULL;
+    v = jl_tparam0(jl_tparam(v, 2));
+    *below = jl_is_typevar(v);
+    if (*below)
+        v = jl_unwrap_unionall(((jl_tvar_t*)v)->ub);
+    if (!jl_is_datatype(v) || (*below && (sig_has_open_set(v) || jl_is_type_type(v) || jl_is_kind(v))))
+        return NULL;
+    return (jl_datatype_t*)v;
+}
+
+static int named_above(jl_datatype_t *t, jl_datatype_t *above) JL_NOTSAFEPOINT
+{
+    for (; t->name != above->name; t = t->super)
+        if (t == jl_any_type || t->super == NULL)
+            return 0;
+    return 1;
+}
+
+// whether the pair a cell names and a membership's signature are of two members that no type is both of, by their names
+// (`Type{S}` against `Type{H}`): of the pairs that code rests on, a membership meets next to none
 static int pair_of_another(jl_value_t *cell, jl_value_t *type) JL_NOTSAFEPOINT
 {
-    jl_value_t *c = jl_unwrap_unionall(cell), *t = jl_unwrap_unionall(type);
-    if (!jl_is_datatype(c) || !jl_is_datatype(t) || jl_nparams(c) != 3 || jl_nparams(t) != 3)
+    int cbelow = 0, tbelow = 0;
+    jl_datatype_t *c = member_side(cell, &cbelow), *t = member_side(type, &tbelow);
+    if (c == NULL || t == NULL || c->name == t->name)
         return 0;
-    c = jl_tparam(c, 2);
-    t = jl_tparam(t, 2);
-    if (!jl_is_type_type(c) || !jl_is_type_type(t))
+    if ((cbelow && (jl_is_type_type((jl_value_t*)t) || named_above(t, c))) || (tbelow && (jl_is_type_type((jl_value_t*)c) || named_above(c, t))))
         return 0;
-    c = jl_tparam0(c);
-    t = jl_tparam0(t);
-    return jl_is_datatype(c) && jl_is_datatype(t) && ((jl_datatype_t*)c)->name != ((jl_datatype_t*)t)->name;
+    return 1;
 }
 
 static void _typename_invalidate_backedges(jl_typename_t *tn, int explct, void *env0)
