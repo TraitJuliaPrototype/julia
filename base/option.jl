@@ -17,7 +17,7 @@ convert(::Type{Option{T}}, x) where {T} =
     Option{T}(convert(T, x isa Option ? x.held : x)::T)
 
 getindex(x::Option{T}) where {T} = (v = x.held; v === missing ? _nothing_there(T) : v)
-coalesce(x::Option{T}, d::T) where {T} = (v = x.held; v === missing ? d : v)
+coalesce(x::Option{T}, d::T) where {T} = (v = x.held; v === missing ? d : v)::T
 coalesce(x::Option{T}, d::Option{T}) where {T} = x.held === missing ? d : x
 coalesce(x::Option, ::Missing) = x.held
 coalesce(x::Option{T}, d) where {T} = (v = x.held; v === missing ? convert(T, d)::T : v)
@@ -72,7 +72,7 @@ struct _PlainCells{T,N,A<:AbstractArray{Option{T},N}} <: AbstractArray{Union{Mis
 end
 size(u::_PlainCells) = size(u.cells)
 axes(u::_PlainCells) = axes(u.cells)
-IndexStyle(::Type{_PlainCells{T,N,A}}) where {T,N,A} = IndexStyle(A)
+IndexStyle(::Type{_PlainCells{T,N,A}}) where {T,N,A} = IndexStyle(A)::IndexStyle
 @propagate_inbounds getindex(u::_PlainCells, i::Int...) = u.cells[i...].held
 skipmissing(v::AbstractArray{Option{T},N}) where {T,N} = SkipMissing(_PlainCells{T,N,typeof(v)}(v))
 
