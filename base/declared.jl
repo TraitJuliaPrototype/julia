@@ -241,11 +241,13 @@ end
 # method of `setindex!` for a value's type, `setindex!(A, v::Mine, i)`, is a pirate's, and so is one for a tuple of one's
 # own types. The value's owner writes how it is stored: a method of `convert`. So a call is settled where the container is
 # known, whatever value or state stands beside it (Lemma O). Chosen by a census of packages: each owns every method it has
-# of these by that argument. `getindex` has methods owned by an index (`getindex(::Vector, ::MyIndex)`), so all its
+# of these by that argument. A function given first (`get!(f, d, k)`) moves the container to the second place, so at three
+# of them the first two count. `getindex` has methods owned by an index (`getindex(::Vector, ::MyIndex)`), so all its
 # arguments count; only a tuple of one's own types makes none one's own.
 for (mask, fs) in ((0x01, (setproperty!, setindex!, getproperty, propertynames, push!, append!, pushfirst!, insert!, iterate,
-                           indexed_iterate, length, isempty, first, last, firstindex, lastindex, size, axes, haskey)),
-                   (0xff, (getindex,)))
+                           indexed_iterate, length, isempty, first, last, firstindex, lastindex, size, axes, haskey,
+                           popfirst!, delete!, deleteat!, empty!, resize!, fill!)),
+                   (0x03, (get, get!, pop!)), (0xff, (getindex,)))
     for f in fs
         local tn = typeof(f).name
         ccall(:jl_set_owner_arguments, Cvoid, (Any, Any, UInt8), tn.module, tn.singletonname, mask)
@@ -265,6 +267,19 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(append!,         (Vector{T}, Vector{T}),              Vector{T},      (T,),   @__LINE__)
     _declare_base(pop!,            (Vector{T},),                        T,              (T,),   @__LINE__)
     _declare_base(popfirst!,       (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(deleteat!,       (Vector{T}, Any),                    Vector{T},      (T,),   @__LINE__)
+    _declare_base(empty!,          (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(resize!,         (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
+    _declare_base(fill!,           (Array{T,N}, T),                     Array{T,N},     (T, N), @__LINE__)
+    _declare_base(copyto!,         (Array{T,N}, Array{T}),              Array{T,N},     (T, N), @__LINE__)
+    _declare_base(copyto!,         (Array{T,N}, Integer, Array{T}, Integer, Integer), Array{T,N}, (T, N), @__LINE__)
+    _declare_base(vcat,            (Vector{T}, Vararg{Vector{T}}),      Vector{T},      (T,),   @__LINE__)
+    _declare_base(reverse,         (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(identity,        (T,),                                T,              (T,),   @__LINE__)
+    for f in (zeros, ones)
+        _declare_base(f,           (Type{T}, Integer),                  Vector{T},      (T,),   @__LINE__)
+        _declare_base(f,           (Type{T}, Integer, Integer),         Matrix{T},      (T,),   @__LINE__)
+    end
     _declare_base(getindex,        (Array{T,N}, Vararg{Index}),         T,              (T, N), @__LINE__)
     _declare_base(getindex,        (Vector{T}, Some),                   Vector{T},      (T,),   @__LINE__)
     _declare_base(getindex,        (Type{T}, Vararg{T}),                Vector{T},      (T,),   @__LINE__)
@@ -293,6 +308,11 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(push!,           (Dict{K,V}, Pair{K,V}),              Dict{K,V},      (K, V), @__LINE__)
     _declare_base(haskey,          (Dict, Any),                         Bool,           (),     @__LINE__)
     _declare_base(get,             (Dict{K,V}, Any, D),                 Union{V, D},    (K, V, D), @__LINE__)
+    _declare_base(get,             (Core.Callable{Tuple{}, D}, Dict{K,V}, Any), Union{V, D}, (K, V, D), @__LINE__)
+    _declare_base(get!,            (Dict{K,V}, K, V),                   V,              (K, V), @__LINE__)
+    _declare_base(get!,            (Core.Callable{Tuple{}, V}, Dict{K,V}, K), V,        (K, V), @__LINE__)
+    _declare_base(delete!,         (Dict{K,V}, Any),                    Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(empty!,          (Dict{K,V},),                        Dict{K,V},      (K, V), @__LINE__)
     _declare_base(pop!,            (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
     _declare_base(iterate,         (Dict{K,V},),                        Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
     _declare_base(iterate,         (Dict{K,V}, Int),                    Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
@@ -314,6 +334,8 @@ let A = TypeVar(:A, Equatable), B = TypeVar(:B, Equatable), T = TypeVar(:T), N =
 end
 # A sum of floats is one; an integer's may be wider than its items (`Int8` sums to an `Int`), so none is stated.
 let T = TypeVar(:T, FloatLike), N = TypeVar(:N)
+    _declare_base(sort,  (Vector{T},),                                  Vector{T},      (T,),   @__LINE__)
+    _declare_base(sort!, (Vector{T},),                                  Vector{T},      (T,),   @__LINE__)
     _declare_base(sum, (Array{T,N},),                                   T,              (T, N), @__LINE__)
 end
 
