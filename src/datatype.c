@@ -646,19 +646,24 @@ JL_DLLEXPORT jl_value_t *jl_membership_final_cell(jl_value_t *member, jl_value_t
     return membership_absence(member, set);
 }
 
-// Whether a type on `S`'s chain holds a pattern's entry whose variable is bounded by a type in which an open set
-// occurs (`Compiled{Z} where Z <: X`, the library's entries for the kept forms): `S` is in that pattern's set where
-// its parameter is under the bound, which a membership of the parameter changes (compiler §4.8, §6.9).
-int jl_chain_has_set_bounded_pattern(jl_datatype_t *S)
+// Whether a type on `S`'s chain holds a pattern's entry in the set `X`, or in a set within it, whose variable is bounded by
+// a type in which an open set occurs (`Compiled{Z} where Z <: X`, the library's entries for the kept forms; `Option{S} where
+// S <: Equatable`): `S` is in that pattern's set where its parameter is under the bound, which a membership of the
+// parameter changes (compiler §4.8, §6.9). What a pattern says of another set changes nothing about `X`.
+int jl_chain_has_set_bounded_pattern(jl_datatype_t *S, jl_typename_t *xn)
 {
     for (jl_datatype_t *d = S; d != NULL && d != jl_any_type; d = d->super) {
         jl_svec_t *list = jl_typename_memberships(d->name);
         for (size_t i = 0; i < jl_svec_len(list); i++) {
-            jl_value_t *p = ((jl_membership_t*)jl_svecref(list, i))->member;
+            jl_membership_t *en = (jl_membership_t*)jl_svecref(list, i);
+            jl_value_t *p = en->member;
             for (; jl_is_unionall(p); p = ((jl_unionall_t*)p)->body) {
                 jl_tvar_t *v = ((jl_unionall_t*)p)->var;
-                if (jl_has_open_set_in(v->ub) || jl_has_open_set_in(v->lb))
-                    return 1;
+                if (jl_has_open_set_in(v->ub) || jl_has_open_set_in(v->lb)) {
+                    if (en->set == xn || jl_subtype(en->set->wrapper, xn->wrapper))
+                        return 1;
+                    break;
+                }
             }
         }
     }
@@ -688,7 +693,7 @@ JL_DLLEXPORT int jl_membership_final(jl_value_t *S, jl_value_t *X)
         return 0;
     // a pattern of S's bounded by a set: whether S is in it rests on its parameter's memberships, whose pair is
     // not this one (`Compiled{S} <: X` once `S` joins `X`): not final
-    if (jl_chain_has_set_bounded_pattern((jl_datatype_t*)S))
+    if (jl_chain_has_set_bounded_pattern((jl_datatype_t*)S, xn))
         return 0;
     // a non-membership is relied on wherever it holds, while a declarer loads and for a type or set of
     // Main too (W-140, stage 2): the code records the pair's cell, and a membership declared later

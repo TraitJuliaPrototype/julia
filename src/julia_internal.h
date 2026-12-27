@@ -1071,7 +1071,7 @@ JL_DLLEXPORT void jl_invalidate_code_instances_new_world(jl_svec_t *cis);
 JL_DLLEXPORT int jl_subtype_via_membership(jl_value_t *S, jl_value_t *X);
 // x <: y at an explicit world
 int jl_membership_holds_at(jl_value_t *x, jl_value_t *y, size_t world);
-int jl_chain_has_set_bounded_pattern(jl_datatype_t *S); // datatype.c: a type in a pattern bounded by a set
+int jl_chain_has_set_bounded_pattern(jl_datatype_t *S, jl_typename_t *xn); // datatype.c: a type in a pattern bounded by a set
 // whether the TypeName `from` reaches `to` along declared supertypes and the entries
 // live in `world` (0: every entry)
 int jl_typename_reaches(jl_typename_t *from, jl_typename_t *to, size_t world) JL_NOTSAFEPOINT;
