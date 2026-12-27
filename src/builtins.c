@@ -2478,7 +2478,7 @@ static int equiv_field_types(jl_value_t *old, jl_value_t *ft)
                 return 0;
         }
         else if (jl_has_free_typevars(tb) || jl_typetagof(ta) != jl_typetagof(tb) ||
-                 !jl_types_equal(ta, tb)) {
+                 !jl_types_equal_declared(ta, tb)) {
             return 0;
         }
     }

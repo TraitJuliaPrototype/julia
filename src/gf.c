@@ -156,7 +156,7 @@ static int speccache_eq(size_t idx, const void *ty, jl_value_t *data, uint_t hv)
     uint_t h2 = ((jl_datatype_t*)(jl_is_unionall(sig) ? jl_unwrap_unionall(sig) : sig))->hash;
     if (h2 != hv)
         return 0;
-    return jl_types_equal(sig, (jl_value_t*)ty);
+    return jl_types_equal_declared(sig, (jl_value_t*)ty);
 }
 
 // get or create the MethodInstance for a specialization
@@ -183,7 +183,7 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
             continue;
         if (!jl_is_svec(specializations)) {
             jl_method_instance_t *mi = (jl_method_instance_t*)specializations;
-            if (jl_types_equal(mi->specTypes, type)) {
+            if (jl_types_equal_declared(mi->specTypes, type)) {
                 if (locked)
                     JL_UNLOCK(&m->writelock);
                 return mi;
@@ -208,7 +208,7 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
                 jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[i]);
                 if ((jl_value_t*)mi == jl_nothing)
                     break;
-                if (jl_types_equal(mi->specTypes, type)) {
+                if (jl_types_equal_declared(mi->specTypes, type)) {
                     if (locked)
                         JL_UNLOCK(&m->writelock);
                     JL_GC_POP();
@@ -246,7 +246,7 @@ static jl_method_instance_t *jl_specializations_get_linfo_(jl_method_t *m JL_PRO
                 jl_method_instance_t *mi = jl_atomic_load_relaxed(&data[i]);
                 if ((jl_value_t*)mi == jl_nothing)
                     break;
-                assert(!jl_types_equal(mi->specTypes, type));
+                assert(!jl_types_equal_declared(mi->specTypes, type));
             }
             // i points at the place to insert
         }
@@ -4274,7 +4274,7 @@ static void _typename_add_backedge(jl_typename_t *tn, int explct, void *env0)
     // TODO: use as_global_root and de-dup edges array too
     for (i = 1; i < l; i += 2) {
         if (jl_array_ptr_ref(backedges, i) == env->caller) {
-            if (jl_types_equal(jl_array_ptr_ref(backedges, i - 1), env->typ)) {
+            if (jl_types_equal_declared(jl_array_ptr_ref(backedges, i - 1), env->typ)) {
                 env->typ = jl_array_ptr_ref(backedges, i - 1);
                 return; // this edge already recorded
             }
@@ -4282,7 +4282,7 @@ static void _typename_add_backedge(jl_typename_t *tn, int explct, void *env0)
     }
     for (i = 1; i < l; i += 2) {
         if (jl_array_ptr_ref(backedges, i) != env->caller) {
-            if (jl_types_equal(jl_array_ptr_ref(backedges, i - 1), env->typ)) {
+            if (jl_types_equal_declared(jl_array_ptr_ref(backedges, i - 1), env->typ)) {
                 env->typ = jl_array_ptr_ref(backedges, i - 1);
                 break;
             }
