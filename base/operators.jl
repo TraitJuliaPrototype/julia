@@ -175,7 +175,7 @@ julia> isequal(missing, missing)
 true
 ```
 """
-isequal(x, y) = (x == y)::Bool # all `missing` cases are handled in missing.jl
+isequal(x, y) = x isa Option || y isa Option ? _option_isequal(x, y) : (x == y)::Bool # all `missing` cases are handled in missing.jl
 
 signequal(x, y) = signbit(x)::Bool == signbit(y)::Bool
 signless(x, y) = signbit(x)::Bool & !signbit(y)::Bool
@@ -396,7 +396,7 @@ julia> 5 < 3
 false
 ```
 """
-<(x, y) = isless(x, y)
+<(x, y) = x isa Option || y isa Option ? _option_order(<, x, y) : isless(x, y)
 
 """
     >(x, y)
@@ -446,7 +446,7 @@ julia> 5 <= 3
 false
 ```
 """
-<=(x, y) = (x < y) | (x == y)
+<=(x, y) = x isa Option || y isa Option ? _option_order(<=, x, y) : (x < y) | (x == y)
 const ≤ = <=
 
 """

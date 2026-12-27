@@ -1188,6 +1188,51 @@ See also: [`skipmissing`](@ref), [`isnothing`](@ref), [`isnan`](@ref).
 """
 ismissing(x) = x === missing
 
+"""
+    Option{T}
+
+A value of type `T` that may be missing. The cells of a table's column with gaps are of this type.
+
+    x = Option{Float64}(1.5)        # a value that is there
+    m = Option{Float64}(missing)    # none
+    x == 1.5                        # true
+    m != 1.5                        # true: a missing value differs from every value that is there
+    x > 1                           # an Option{Bool}: missing where `x` is
+    x[]                             # 1.5; an error for `m`
+    ismissing(m)                    # true
+    coalesce(m, 0.0)                # 0.0: the value, or this where there is none
+
+- **Into an `Option`:** `convert`, so a plain value or `missing` can be stored: `v[i] = 2.0`, `v[i] = missing`,
+  `convert(Vector{Option{Float64}}, [0.5, missing])`.
+- **Out of it:** `x[]`, `coalesce(x, d)`, `skipmissing(v)`; `coalesce.(v, missing)` is the column as plain code writes
+  it, a `Vector{Union{Missing, T}}`.
+- **Equality** is a `Bool`: two missing values are equal, and `!=` is the negation.
+- **The order** (`<`, `<=`, `>`, `>=`) gives an `Option{Bool}`, so a condition says what a missing one counts as:
+  `coalesce(x > 1, false)`. Sorting puts missing values last.
+- **No arithmetic, no `min` or `max`:** `map(f, x)` applies `f` to the value where there is one.
+
+`T` is the type of a value that is there, so it may not hold `missing` itself.
+"""
+struct Option{T}
+    held::Union{Missing,T}      # not for users: `x[]`, `coalesce` and `ismissing` read it
+    Option{T}(x::T) where {T} = Missing <: T ? _no_option(T) : new{T}(x)
+    Option{T}(::Missing) where {T} = Missing <: T ? _no_option(T) : new{T}(missing)
+end
+public Option
+_no_option(@nospecialize T) = (@noinline;
+    throw(ArgumentError(LazyString("Option{", T, "}: `T` is the type of a value that is there, so it may not hold `missing` itself"))))
+ismissing(x::Option) = x.held === missing
+
+# An `Option` compared with any other value, asked by the fallbacks of `==`, `isequal`, `<` and `<=`: as methods of those functions
+# (`==(::Option, ::Any)`) they would match every call at an `Any`, and Julia would know less of plain code's.
+_option_equal(x, y) =
+    (x isa Option ? (a = x.held; y isa Option ? (b = y.held; a === missing ? b === missing : b !== missing && a == b) : a !== missing && a == y) :
+                    (b = (y::Option).held; b !== missing && x == b))::Bool
+_option_isequal(x, y) = isequal(x isa Option ? x.held : x, y isa Option ? y.held : y)::Bool
+_option_order(f, x, y) =
+    (x isa Option ? (a = x.held; a === missing ? Option{Bool}(missing) : Option{Bool}(f(a, y))) :
+                    (b = (y::Option).held; b === missing ? Option{Bool}(missing) : Option{Bool}(f(x, b))))::Option{Bool}
+
 function popfirst! end
 
 """

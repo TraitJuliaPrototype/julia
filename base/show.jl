@@ -530,7 +530,9 @@ function _show_default(io::IO, @nospecialize(x))
                 if !isdefined(x, f)
                     print(io, undef_ref_str)
                 else
-                    show(recur_io, getfield(x, i))
+                    v = getfield(x, i)
+                    # (an `Option` in a field of its type is printed as its value: `Visit("low", missing)`)
+                    show(v isa Option && fieldtype(t, i) === typeof(v) ? IOContext(recur_io, :typeinfo => typeof(v)) : recur_io, v)
                 end
                 if i < nf
                     print(io, ", ")
