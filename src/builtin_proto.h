@@ -64,6 +64,7 @@ extern "C" {
     XX(replacefield,"replacefield!") \
     XX(replaceglobal,"replaceglobal!") \
     XX(declare_const,"declare_const") \
+    XX(_declared_result,"_declared_result") \
     XX(setfield,"setfield!") \
     XX(setfieldonce,"setfieldonce!") \
     XX(setglobal,"setglobal!") \

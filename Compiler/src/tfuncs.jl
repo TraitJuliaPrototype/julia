@@ -863,6 +863,8 @@ add_tfunc(typeof, 1, 1, typeof_tfunc, 1)
     return relied_meet(𝕃, v, t, sv, closed)
 end
 add_tfunc(typeassert, 2, 2, typeassert_tfunc, 4)
+# `Core._declared_result(r, T, f, args...)` (compiler §6.8, §7.1): `typeassert(r, T)`, its error naming the call `f(args...)`
+add_tfunc(Core._declared_result, 3, INT_INF, @nospecs((𝕃::AbstractLattice, v, t, f, args...)->typeassert_tfunc(𝕃, v, t)), 4)
 
 @nospecs function typeassert_nothrow(𝕃::AbstractLattice, v, t)
     ⊑ = partialorder(𝕃)
@@ -2452,6 +2454,9 @@ function _builtin_nothrow(𝕃::AbstractLattice, @nospecialize(f::Builtin), argt
     elseif f === typeassert
         na == 2 || return false
         return typeassert_nothrow(𝕃, argtypes[1], argtypes[2])
+    elseif f === Core._declared_result
+        na >= 3 || return false
+        return typeassert_nothrow(𝕃, argtypes[1], argtypes[2])
     elseif f === Core.get_binding_type
         na == 2 || return false
         return get_binding_type_nothrow(𝕃, argtypes[1], argtypes[2])
@@ -2498,6 +2503,7 @@ const _CONSISTENT_BUILTINS = Any[
     Core.ifelse,
     (<:),
     typeassert,
+    Core._declared_result,
     throw,
     Core.throw_methoderror,
     setfield!,
@@ -2527,6 +2533,7 @@ const _EFFECT_FREE_BUILTINS = [
     Core._typevar,
     (<:),
     typeassert,
+    Core._declared_result,
     throw,
     Core.throw_methoderror,
     getglobal,
@@ -2550,6 +2557,7 @@ const _INACCESSIBLEMEM_BUILTINS = Any[
     Core.throw_methoderror,
     tuple,
     typeassert,
+    Core._declared_result,
     typeof,
     compilerbarrier,
     Core._typevar,
@@ -2857,8 +2865,8 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         nothrow = builtin_nothrow(𝕃, f, argtypes, rt)
         # an answer about a set that inference did not fold changes with the world, and nothing records it: it is
         # not consistent, so no concrete evaluation runs it at compile time (compiler §4.8)
-        if consistent !== ALWAYS_FALSE && (f === isa || f === (<:) || f === typeassert) &&
-           (f === typeassert ? !nothrow : !isa(rt, Const)) && names_open_set(argtypes, 1)
+        if consistent !== ALWAYS_FALSE && (f === isa || f === (<:) || f === typeassert || f === Core._declared_result) &&
+           (f === typeassert || f === Core._declared_result ? !nothrow : !isa(rt, Const)) && names_open_set(argtypes, 1)
             consistent = ALWAYS_FALSE
         end
         # so is an application whose bounds can ask one: whether it throws changes with the world
@@ -3059,7 +3067,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
         # a positive answer through a membership entry folds with the frame's record (compiler §4.8)
         return (f === isa ? isa_tfunc : subtype_tfunc)(𝕃ᵢ, argtypes[1], argtypes[2], sv)
     end
-    if f === typeassert && length(argtypes) == 2
+    if f === typeassert && length(argtypes) == 2 || f === Core._declared_result
         # what the assertion leaves out of a value's type is recorded as `isa`'s negatives are (compiler §4.8)
         return typeassert_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], sv, closed_program(interp))
     end

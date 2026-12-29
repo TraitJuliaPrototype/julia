@@ -492,17 +492,8 @@ _callable_result(@nospecialize(r), @nospecialize(T)) =
     isa(r, T) ? r : throw(TypeError(:Callable, "", T, r))
 # a call of a declared function whose result fully typed code took from a declared signature (compiler §6.8, §7.1):
 # its result is of the declared type `T`, or the call raises `TypeError`, its context naming the call, the method
-# and the declaration (Base's method of `_declared_context`); the compiler emits it after the dynamic call
+# and the declaration (Base's method of `_declared_context`): the builtin `_declared_result(r, T, f, args...)`
 function _declared_context end
-function _declared_result(@nospecialize(r), @nospecialize(T), @nospecialize(f), @nospecialize(args...))
-    isa(r, T) && return r
-    ctx = try
-        _declared_context(f, args, T)
-    catch
-        ""
-    end
-    throw(TypeError(:declared, ctx, T, r))
-end
 # a closed build's branch at a member by use whose method's result is disjoint from the operation's declared result
 # (compiler §7.6): the build's verifier refuses it, naming `call` (the branch's call types) and the declaration; where the
 # build only reports, the branch raises the `TypeError` the assertion would. It makes no call, so a trimmed program keeps it

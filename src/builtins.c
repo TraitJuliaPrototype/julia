@@ -602,6 +602,38 @@ JL_CALLABLE(jl_f_typeassert)
     return args[0];
 }
 
+// `Core._declared_result(r, T, f, args...)` (compiler §6.8, §7.1): the result `r` of the call `f(args...)`, which is of its
+// declared type `T`, or a `TypeError` whose context names the call, the method and the declaration. Base writes the
+// context (`Core._declared_context`), when the error is raised; without it (a trimmed program) the error is the types'
+JL_CALLABLE(jl_f__declared_result)
+{
+    JL_NARGSV(_declared_result, 3);
+    JL_TYPECHK(_declared_result, type, args[1]);
+    if (jl_isa(args[0], args[1]))
+        return args[0];
+    jl_value_t *ctx = NULL;
+    jl_value_t **argv;
+    JL_GC_PUSHARGS(argv, 5);
+    jl_task_t *ct = jl_current_task;
+    size_t last_age = ct->world_age;
+    ct->world_age = jl_atomic_load_acquire(&jl_world_counter);
+    JL_TRY {
+        argv[0] = jl_get_global_value(jl_core_module, jl_symbol("_declared_context"), ct->world_age);
+        argv[1] = args[2];
+        argv[2] = jl_f_tuple(NULL, &args[3], nargs - 3);
+        argv[3] = args[1];
+        if (argv[0] != NULL)
+            argv[4] = jl_apply(argv, 4);
+    }
+    JL_CATCH {
+        argv[4] = NULL;
+    }
+    ct->world_age = last_age;
+    ctx = argv[4] != NULL ? argv[4] : jl_cstr_to_string("");
+    argv[0] = jl_new_struct(jl_typeerror_type, jl_symbol("declared"), ctx, args[1], args[0]);
+    jl_throw(argv[0]);
+}
+
 JL_CALLABLE(jl_f_throw)
 {
     JL_NARGS(throw, 1, 1);

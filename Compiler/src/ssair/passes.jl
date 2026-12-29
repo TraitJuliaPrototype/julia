@@ -1402,7 +1402,7 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
             end
             continue
         else # TODO: This isn't the best place to put these
-            if is_known_call(stmt, typeassert, compact)
+            if is_known_call(stmt, typeassert, compact) || is_known_call(stmt, Core._declared_result, compact)
                 canonicalize_typeassert!(compact, idx, stmt)
             elseif is_known_call(stmt, Core._svec_ref, compact)
                 lift_svec_ref!(compact, idx, stmt)
@@ -2023,7 +2023,7 @@ We should probably have a version of `typeassert` that's defined not to return i
 make life easier for the backend.
 """
 function canonicalize_typeassert!(compact::IncrementalCompact, idx::Int, stmt::Expr)
-    length(stmt.args) == 3 || return
+    length(stmt.args) >= 3 || return
     pi = insert_node_here!(compact,
         NewInstruction(
             PiNode(stmt.args[2], compact.result[idx][:type]),
@@ -2141,7 +2141,7 @@ function adce_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
                 end
             end
         else
-            if is_known_call(stmt, typeassert, compact) && length(stmt.args) == 3
+            if (is_known_call(stmt, typeassert, compact) && length(stmt.args) == 3) || is_known_call(stmt, Core._declared_result, compact)
                 # nullify safe `typeassert` calls
                 ty, isexact = instanceof_tfunc(argextype(stmt.args[3], compact), true)
                 if isexact && ⊑(𝕃ₒ, argextype(stmt.args[2], compact), ty)

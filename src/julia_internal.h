@@ -489,6 +489,7 @@ void jl_run_library_initializer(jl_module_t *m);
 extern jl_array_t *jl_declared_memberships JL_GLOBALLY_ROOTED; // this session's, for images (datatype.c)
 extern jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED; // the sets' candidates (datatype.c)
 extern jl_genericmemory_t *jl_set_entries JL_GLOBALLY_ROOTED; // the entries at each set (datatype.c)
+extern jl_genericmemory_t *jl_operation_sets JL_GLOBALLY_ROOTED; // the sets of each operation (datatype.c)
 extern _Atomic(jl_svec_t*) jl_activated_entries JL_GLOBALLY_ROOTED; // the entries images activated (datatype.c)
 extern jl_genericmemory_t *jl_absence_sigs JL_GLOBALLY_ROOTED; // each set's absence signatures (datatype.c)
 extern jl_genericmemory_t *jl_func_set_methods JL_GLOBALLY_ROOTED; // each function's methods at sets (gf.c)

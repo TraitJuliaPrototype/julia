@@ -18,7 +18,7 @@ for n in 0:Compiler.MAX_SPLIT_TABLE_ARGS
     local as = Any[_SPLIT_TARGET_ARGS[k] for k in 1:n]
     local typed = Any[:($(as[k])::fieldtype(A, $k)) for k in 1:n]
     @eval (::_SplitTarget{F,T,R,A})(@nospecialize(f), @nospecialize(x), $(as...)) where {F,T,R,A} =
-        ((f::F)(x::T, $(typed...)))::R
+        Core._declared_result((f::F)(x::T, $(typed...)), R, f, x, $(as...))
 end
 
 """

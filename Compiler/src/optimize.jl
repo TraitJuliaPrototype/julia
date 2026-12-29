@@ -1123,6 +1123,7 @@ function run_passes_ipo_safe(
     @pass "CC: COMPACT_1" ir = compact!(ir)
     # (before the first pass that uses a set's count)
     forgets === nothing || read_forgotten!(ir, forgets)
+    ir = keep_results!(ir, sv.inlining)
     @pass "CC: INLINING"  ir = ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds)
     # @zone "CC: VERIFY 2" verify_ir(ir)
     @pass "CC: COMPACT_2" ir = compact!(ir)
@@ -1476,7 +1477,7 @@ function statement_cost(ex::Expr, line::Int, src::Union{CodeInfo, IRCode}, sptyp
             elseif f === Core.memoryrefset! && length(ex.args) >= 3
                 atyp = argextype(ex.args[2], src, sptypes)
                 return isknowntype(atyp) ? 5 : params.inline_nonleaf_penalty
-            elseif f === typeassert && isconstType(widenconst(argextype(ex.args[3], src, sptypes)))
+            elseif (f === typeassert || f === Core._declared_result) && isconstType(widenconst(argextype(ex.args[3], src, sptypes)))
                 return 1
             end
             fidx = find_tfunc(f)

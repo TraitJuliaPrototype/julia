@@ -107,12 +107,16 @@ function showerror(io::IO, ex::TypeError)
 end
 
 # The context of the `TypeError` a declared result raises (compiler §6.8, §7.1): the call, the method that ran, and
-# the declared signatures it falls under. Built when the error is raised, from the call's values.
+# the declared signatures it falls under: the function's own, and the operations of the traits the values are members of.
+# Built when the error is raised, from the call's values (a box's is the object it holds, a splat's its elements).
 function Core._declared_context(@nospecialize(f), @nospecialize(args::Tuple), @nospecialize(T))
     kws = nothing
     if f === Core.kwcall && length(args) >= 2
         kws = args[1]; f = args[2]; args = args[3:end]
+    elseif f === Core._apply_iterate && length(args) >= 2
+        f = args[2]; args = Tuple(Any[x for a in args[3:end] for x in a])
     end
+    args = Any[a isa Core.Dynamic ? getfield(a, :object) : a for a in args]
     tt = Tuple{Core.Typeof(f), Any[Core.Typeof(a) for a in args]...}
     name = f isa Function ? nameof(f) : Symbol(string(Core.Typeof(f)))
     call = sprint(show_tuple_as_call, name, tt)
@@ -130,6 +134,14 @@ function Core._declared_context(@nospecialize(f), @nospecialize(args::Tuple), @n
                                e[4], ", ", basename(string(e[5])), ":", e[6], ")"))
         end
         isempty(decl) || print(io, "; declared ", join(decl, ", "))
+    end
+    for X in ccall(:jl_operation_sets_of, Any, (Any,), Core.Typeof(f))::Core.SimpleVector, e in (X::Core.TypeName).operations::Core.SimpleVector
+        e = e::Core.SimpleVector
+        (e[1] === f && Compiler.operation_entry_result(e, tt) !== nothing) || continue
+        ps = unwrap_unionall(e[2])::DataType
+        i = findfirst(p -> (q = unwrap_unionall(p isa TypeVar ? p.ub : Compiler.marked_self(p))) isa DataType && q.name === X, ps.parameters)
+        print(io, "; ", i === nothing ? string("the trait `", X.name, "`") : string("`", Compiler.marked_self(tt.parameters[i]), "` is a member of `", X.name, "`, which"),
+              " declares `", sprint(show_declared_signature, name, e[2], e[3]), "`")
     end
     return String(take!(io))
 end

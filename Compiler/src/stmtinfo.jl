@@ -101,6 +101,24 @@ getsplit_impl(info::SplitCallInfo, idx::Int) = getsplit(info.info, idx)
 getresult_impl(info::SplitCallInfo, idx::Int) = getresult(info.info, idx)
 
 """
+    info::KeptResultInfo <: CallInfo
+
+A call of an operation in trait code at known types whose result inference does not prove within the operation's
+declared result `rt` (compiler §7.1): `info` is the call as inferred, `inferred` its result there, `atype` its types. Its
+result is tested: before inlining, `keep_results!` makes the call one statement and the test the next.
+"""
+struct KeptResultInfo <: CallInfo
+    info::CallInfo
+    inferred::Any
+    rt::Any
+    atype::Any
+end
+add_edges_impl(edges::Vector{Any}, info::KeptResultInfo) = add_edges!(edges, info.info)
+nsplit_impl(info::KeptResultInfo) = nsplit(info.info)
+getsplit_impl(info::KeptResultInfo, idx::Int) = getsplit(info.info, idx)
+getresult_impl(info::KeptResultInfo, idx::Int) = getresult(info.info, idx)
+
+"""
     info::MethodMatchInfo <: CallInfo
 
 Captures the essential arguments and result of a `:jl_matching_methods` lookup

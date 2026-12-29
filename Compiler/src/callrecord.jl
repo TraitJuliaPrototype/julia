@@ -1069,6 +1069,8 @@ function write_call_record!(interp::AbstractInterpreter, sv::InferenceState)
             # (open issue 287) a branch's result the build asserts, or refuses as disjoint from the declared result
             (closed && info isa SplitCallInfo && !(c.known && f isa Builtin) && !callable_split(c)) &&
                 (flags |= split_result_flags(info, owner, facts))
+            kept = k == 1 ? sv.stmt_info[pc] : nothing
+            closed && kept isa KeptResultInfo && (flags |= split_case_flags(kept.inferred, kept.rt))
             rt = RowTargets(cyc)
             if k == 1
                 row_targets!(rt, info, meta, owner, facts, sb, interp)

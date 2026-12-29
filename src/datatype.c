@@ -353,10 +353,51 @@ JL_DLLEXPORT jl_value_t *jl_activated_memberships(void)
     return l ? (jl_value_t*)l : (jl_value_t*)jl_emptysvec;
 }
 
+// The sets that declare an operation of each function (compiler §7.1): the function's type, or the type called, to an
+// svec of their TypeNames. Inference reads a call's declared results through it at known types, where no argument names
+// the set. Written under the world counter's lock, with the set's operations or, for a set of an image, its first entry;
+// a list is replaced, never mutated.
+jl_genericmemory_t *jl_operation_sets JL_GLOBALLY_ROOTED = NULL;
+
+static void index_operations(jl_typename_t *set)
+{
+    jl_svec_t *ops = (jl_svec_t*)jl_atomic_load_relaxed(&set->operations);
+    jl_svec_t *nw = NULL;
+    JL_GC_PUSH1(&nw);
+    for (size_t i = 0; ops != NULL && i < jl_svec_len(ops); i++) {
+        jl_value_t *f = jl_svecref(jl_svecref(ops, i), 0);
+        jl_value_t *key = jl_is_type(f) ? f : jl_typeof(f);
+        if (jl_operation_sets == NULL)
+            jl_operation_sets = jl_alloc_memory_any(16);
+        jl_svec_t *old = (jl_svec_t*)jl_eqtable_get(jl_operation_sets, key, (jl_value_t*)jl_emptysvec);
+        size_t n = jl_svec_len(old), k = 0;
+        while (k < n && jl_svecref(old, k) != (jl_value_t*)set)
+            k++;
+        if (k < n)
+            continue;
+        nw = jl_alloc_svec(n + 1);
+        for (k = 0; k < n; k++)
+            jl_svecset(nw, k, jl_svecref(old, k));
+        jl_svecset(nw, n, (jl_value_t*)set);
+        jl_operation_sets = jl_eqtable_put(jl_operation_sets, key, (jl_value_t*)nw, NULL);
+    }
+    JL_GC_POP();
+}
+
+// The TypeNames of the sets with an operation of the function whose type is `ft`; of a type called, `ft` is `Type{X}`
+JL_DLLEXPORT jl_value_t *jl_operation_sets_of(jl_value_t *ft)
+{
+    jl_value_t *key = jl_is_type_type(ft) ? jl_tparam0(ft) : ft;
+    return jl_operation_sets == NULL ? (jl_value_t*)jl_emptysvec :
+        jl_eqtable_get(jl_operation_sets, key, (jl_value_t*)jl_emptysvec);
+}
+
 static void index_entry(jl_membership_t *en)
 {
     jl_array_t *nw = NULL;
     JL_GC_PUSH1(&nw);
+    if (jl_set_entries == NULL || jl_eqtable_get(jl_set_entries, (jl_value_t*)en->set, NULL) == NULL)
+        index_operations(en->set);
     if (jl_set_entries == NULL)
         jl_set_entries = jl_alloc_memory_any(16);
     jl_array_t *old = (jl_array_t*)jl_eqtable_get(jl_set_entries, (jl_value_t*)en->set, NULL);
@@ -1915,6 +1956,9 @@ JL_DLLEXPORT void jl_set_contract_operations(jl_value_t *T, jl_value_t *ops)
     if (!jl_atomic_cmpswap(&tn->operations, &expected, ops))
         jl_errorf("the operations of %s are written once", jl_symbol_name(tn->name));
     jl_gc_wb(tn, ops);
+    JL_LOCK(&world_counter_lock);
+    index_operations(tn);
+    JL_UNLOCK(&world_counter_lock);
 }
 
 // A function's declared signatures (compiler §6.8): add the entry svec(sig, rt, kw, module, file, line) to the

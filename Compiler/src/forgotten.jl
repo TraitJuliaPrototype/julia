@@ -100,7 +100,7 @@ const CLOSED_STORES = IdDict{Any,Tuple{Symbol,Int,Int}}(
     # (what they make holds each argument, from this one on, where its type is not kept)
     svec => (:all, 2, 0), apply_type => (:parameter, 3, 0), Core._expr => (:all, 2, 0),
     # (the value goes to the statement's own result, or is raised)
-    typeassert => (:result, 2, 0), Core.ifelse => (:result, 3, 0), Core.compilerbarrier => (:result, 3, 0), throw => (:raised, 2, 0),
+    typeassert => (:result, 2, 0), Core._declared_result => (:result, 2, 0), Core.ifelse => (:result, 3, 0), Core.compilerbarrier => (:result, 3, 0), throw => (:raised, 2, 0),
     # (the object's type is the arguments' own, or, where theirs are not known, not known: `WideField`)
     tuple => (:made, 2, 0))
 """
@@ -298,7 +298,7 @@ function taken_answers!(out::Vector{Any}, @nospecialize(info::CallInfo))
         for s in (call isa MethodMatchInfo ? MethodMatchInfo[call] : call.split)
             n = taken_matches!(out, s, info.results, n)
         end
-    elseif info isa SplitCallInfo || info isa MemberLeftInfo || info isa MethodResultPure || info isa VirtualMethodMatchInfo ||
+    elseif info isa SplitCallInfo || info isa KeptResultInfo || info isa MemberLeftInfo || info isa MethodResultPure || info isa VirtualMethodMatchInfo ||
            info isa FinalizerInfo || info isa ModifyOpInfo
         taken_answers!(out, info.info)
     elseif info isa ApplyCallInfo
@@ -594,7 +594,7 @@ function forgotten_errors!(r::ForgottenReader, idx::Int, @nospecialize(f), args:
         f === throw && return nothing
         row = get(CLOSED_STORES, f, nothing)
         got = T === Union{} ? (2:length(args)) : row !== nothing && row[1] in (:field, :element, :global) ? (row[2]:row[2]) :
-              f === typeassert ? (2:2) : (1:0)
+              f === typeassert || f === Core._declared_result ? (2:2) : (1:0)
         for k in got
             k <= length(args) && forgotten_value!(r, args[k], forgotten_site!(r, TypeError, fieldindex(TypeError, :got, false), Any))
         end

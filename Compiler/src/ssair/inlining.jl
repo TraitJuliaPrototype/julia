@@ -719,7 +719,7 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
                 # operation's member by use, by `Core._declared_wider`, which the build's verifier names (compiler §7.6)
                 mi = closed_build(interp) && trusted & IR_FLAGS_TRUSTED_CALLABLE == 0 ?
                      declared_wider_instance(get_inference_world(interp)) : nothing
-                ex = mi === nothing ? trusted_result_check(val, fallback_rt, trusted, get_inference_world(interp)) :
+                ex = mi === nothing ? trusted_result_check(val, fallback_rt, trusted, get_inference_world(interp), closed_build(interp) ? nothing : argexprs) :
                      Expr(:invoke, mi, GlobalRef(Core, :_declared_wider), val, fallback_rt, mtype)
                 val = insert_node_here!(compact, NewInstruction(ex, fallback_rt, line))
             end
@@ -749,7 +749,8 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             ssa = split_table_call!(compact, argexprs, table::SplitTable, fp, line)
             if fallback_rt !== nothing
                 ssa = insert_node_here!(compact, NewInstruction(
-                    trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp)), fallback_rt, line))
+                    trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp), closed_build(interp) ? nothing : argexprs),
+                    fallback_rt, line))
             end
             push!(pn.edges, dyn_bb - 1)
             push!(pn.values, ssa)
@@ -772,7 +773,8 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
         if fallback_rt !== nothing
             # the split's last branch: the dynamic call, its result asserted to the declared result
             ssa = insert_node_here!(compact, NewInstruction(
-                trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp)), fallback_rt, line))
+                trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp), closed_build(interp) ? nothing : argexprs),
+                    fallback_rt, line))
         end
         push!(pn.edges, bb)
         push!(pn.values, ssa)
@@ -1760,7 +1762,7 @@ function handle_call!(todo::Vector{Pair{Int,Any}},
     if fallback_rt !== nothing && isempty(cases) && !((info::SplitCallInfo).closed && handled_all_cases)
         inst = ir[SSAValue(idx)]
         call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, Any, NoCallInfo(), inst[:line], nothing))
-        inst[:stmt] = trusted_result_check(call, fallback_rt, kind, state.world)
+        inst[:stmt] = trusted_result_check(call, fallback_rt, kind, state.world, closed_build(state.interp) ? nothing : stmt.args)
         inst[:info] = NoCallInfo()
         inst[:flag] = IR_FLAG_NULL
         return nothing
@@ -2086,6 +2088,30 @@ function inline_const_if_inlineable!(inst::Instruction)
     return false
 end
 
+# The calls whose result inference left to be tested (`keep_declared_result`, compiler §7.1), before the inliner takes them:
+# the call as inferred, and after it the test. In a closed build the test is a split branch's, which the verifier names:
+# asserted, or refused where the result cannot be within the declared one (compiler §7.6)
+function keep_results!(ir::IRCode, state::InliningState)
+    some = false
+    for idx in 1:length(ir.stmts)
+        inst = ir[SSAValue(idx)]
+        info = inst[:info]
+        info isa KeptResultInfo || continue
+        inst[:info] = info.info
+        stmt = inst[:stmt]
+        isexpr(stmt, :call) || continue
+        some = true
+        call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, info.inferred, info.info, inst[:line], inst[:flag]))
+        mi = !closed_build(state.interp) ? nothing : declared_disjoint(info.inferred, info.rt) ?
+             declared_disjoint_instance(state.world) : declared_wider_instance(state.world)
+        inst[:stmt] = mi === nothing ? Expr(:call, GlobalRef(Core, :_declared_result), call, info.rt, stmt.args...) :
+            Expr(:invoke, mi, GlobalRef(Core, (mi.def::Method).name), call, info.rt, info.atype)
+        inst[:info] = NoCallInfo()
+        inst[:flag] = mi === nothing ? IR_FLAG_NULL : IR_FLAG_NOINLINE
+    end
+    return some ? compact!(ir) : ir
+end
+
 function assemble_inline_todo!(ir::IRCode, state::InliningState)
     todo = Pair{Int, Any}[]
 
@@ -2191,9 +2217,10 @@ function check_trusted_result!(todo::Vector{Pair{Int,Any}}, ntodo::Int, ir::IRCo
 end
 
 # The check of a result `val` against `T`: for a `Callable{A, S}`'s, the box's `TypeError` (traits §9),
-# by an invoke of `Core._callable_result`; for an operation's, `typeassert`'s, as the operation's own
-# call asserts (traits §7.9)
-function trusted_result_check(@nospecialize(val), @nospecialize(T), trusted::UInt32, world::UInt)
+# by an invoke of `Core._callable_result`; for an operation's own call `args`, the error that names it (traits §7.9); for
+# a call whose type only rests on an operation's, `typeassert`'s
+function trusted_result_check(@nospecialize(val), @nospecialize(T), trusted::UInt32, world::UInt,
+                              args::Union{Nothing,Vector{Any}} = nothing)
     # (called for its effect: what the function returned is dropped, as a declared result `Nothing`'s, §6.8)
     trusted == IR_FLAG_TRUSTED_FOR_EFFECT && T === Nothing && return nothing
     if trusted & IR_FLAGS_TRUSTED_CALLABLE != 0
@@ -2201,6 +2228,7 @@ function trusted_result_check(@nospecialize(val), @nospecialize(T), trusted::UIn
         mi === nothing || return Expr(:invoke, mi, GlobalRef(Core, :_callable_result), val, T)
         return Expr(:call, GlobalRef(Core, :_callable_result), val, T)
     end
+    args === nothing || return Expr(:call, GlobalRef(Core, :_declared_result), val, T, args...)
     return Expr(:call, GlobalRef(Core, :typeassert), val, T)
 end
 
@@ -2231,18 +2259,15 @@ end
 # An operation's call at a receiver typed by its set (compiler §7.1), or a `Callable`'s (§7.4): the
 # dynamic call, its result asserted to the declared result (traits §7.9), which inference took as the
 # call's type.
-# A declared function's call (§6.8) is checked by `Core._declared_result`, which names the call; a declared result
-# `Nothing` is not used: the call is made for its effect, and its value is `nothing`.
+# A declared function's result `Nothing` (§6.8) is not used: the call is made for its effect, and its value is `nothing`.
 function handle_declared_result!(ir::IRCode, idx::Int, stmt::Expr, info::DeclaredResultInfo)
     inst = ir[SSAValue(idx)]
     call = insert_node!(ir, SSAValue(idx), NewInstruction(stmt, Any, NoCallInfo(), inst[:line], nothing))
     info.open && add_flag!(ir[call], IR_FLAG_OPEN_SET)
     if info.declared && info.rt === Nothing
         inst[:stmt] = nothing
-    elseif info.declared
-        inst[:stmt] = Expr(:call, GlobalRef(Core, :_declared_result), call, info.rt, stmt.args...)
     else
-        inst[:stmt] = Expr(:call, GlobalRef(Core, :typeassert), call, info.rt)
+        inst[:stmt] = Expr(:call, GlobalRef(Core, :_declared_result), call, info.rt, stmt.args...)
     end
     inst[:info] = NoCallInfo()
     # (in a package's check the check of the result is part of the declared call, which a program's build resolves at

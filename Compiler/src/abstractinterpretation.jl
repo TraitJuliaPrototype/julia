@@ -264,6 +264,58 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     return rt
 end
 
+# Trait code: a method of a trait module or in the facts scope, or one with a trait in its signature.
+function trait_code(sv::InferenceState)
+    def = sv.linfo.def
+    return def isa Method && (method_policy_facts(def) || ccall(:jl_has_open_set, Cint, (Any,), def.sig) != 0)
+end
+
+# A declared result is kept at the call (compiler §7.1): trait code that calls an operation at known types gets a value
+# within the declared result, or the error that names the call. Where inference proves it nothing is added. Where it does
+# not, the call's type is the meet of the two, and its result is tested (`KeptResultInfo`). A call whose value nothing
+# reads takes no value, and is not tested. (A receiver known by its trait: `declared_operation_result`.)
+function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, arginfo::ArgInfo, sv::InferenceState)
+    info = call.info
+    (call.rt === Bottom || info isa DeclaredResultInfo || info isa SplitCallInfo) && return call
+    atype = kept_call_type(arginfo.argtypes, info)
+    atype isa DataType || return call
+    ft = atype.parameters[1]
+    sets = ccall(:jl_operation_sets_of, Any, (Any,), ft)::SimpleVector
+    isempty(sets) && return call
+    rt = widenconditional(ignorelimited(call.rt))
+    T = widenconst(rt)
+    closed = closed_program(interp)
+    R = nothing
+    for X in sets, e in (X::Core.TypeName).operations::SimpleVector
+        e = e::SimpleVector
+        e[1] isa ft || continue
+        r = operation_entry_result(e, atype)
+        if r === nothing
+            # no member's call in this world: code whose result would need the test rests on that (compiler §4.8)
+            closed || !isdispatchtuple(atype) || T <: rewrap_unionall(e[3], e[2]) || meet_relied(atype, e[2], sv)
+            continue
+        end
+        (r === Any || T <: r && !positive_fold_blocked(T, r, sv)) && continue
+        positive_fold_blocked(atype, e[2], sv)          # (the member's entries are recorded)
+        R = declared_meet(R, r, sv, closed)
+    end
+    R === nothing && return call
+    effects = Effects(call.effects; nothrow = false)
+    ccall(:jl_has_open_set, Cint, (Any,), R) == 0 || (effects = Effects(effects; consistent = ALWAYS_FALSE))
+    return CallMeta(relied_meet(typeinf_lattice(interp), rt, R, sv, closed), tmerge(ipo_lattice(interp), call.exct, TypeError),
+                    effects, KeptResultInfo(info, T, R, atype), call.refinements)
+end
+# the types of the call a statement makes, its function's first: of a splat, the call inference resolved it to
+function kept_call_type(argtypes::Vector{Any}, @nospecialize(info))
+    if info isa ApplyCallInfo
+        info = info.call
+        info isa ConstCallInfo && (info = info.call)
+        return info isa MethodMatchInfo ? info.atype : nothing
+    end
+    (singleton_type(argtypes[1]) isa Builtin || any(isvarargtype, argtypes)) && return nothing
+    return argtypes_to_type(argtypes)
+end
+
 # The set a stand-in of the library's check is declared under (traits §14.1, T-199): `p` a concrete type whose TypeName
 # carries the stand-in bit and whose supertype chain meets a set, the nearest such set instance; else `nothing`. The
 # check makes such a stand-in for a variable bounded by a trait with a same-type operation, so that two values of the
@@ -5808,6 +5860,11 @@ function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::St
     end
     si = StmtInfo(!unused, sstate.saw_latestworld)
     call = abstract_call(interp, arginfo, si, sv)::Future
+    if !unused && trait_code(sv)
+        call = Future{CallMeta}(call, interp, sv) do call, interp, sv
+            keep_declared_result(interp, call, arginfo, sv)
+        end
+    end
     Future{Any}(call, interp, sv) do call, _, sv
         # this only is needed for the side-effect, sequenced before any task tries to consume the return value,
         # which this will do even without returning this Future
