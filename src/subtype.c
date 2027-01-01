@@ -5423,7 +5423,6 @@ JL_DLLEXPORT jl_value_t *jl_supertrait_instances(jl_value_t *x)
     return (jl_value_t*)out;
 }
 
-// x ∩ y for an open set y (R: y is the left side) where the chains missed. As
 // Whether the entry brings a part of the tuple type `x` under `y`, where `x` itself does not match the entry's pattern. Tuple
 // types are covariant, so `Tuple{Any}` holds the member `Tuple{Int}`. The pattern's variables have no one value there: the
 // instance keeps them, and the caller takes back what the walk bound.
@@ -5437,12 +5436,13 @@ static int entry_holds_part(jl_value_t *x, jl_membership_t *en, jl_value_t *y, j
     return ii != jl_bottom_type;
 }
 
+// x ∩ y for an open set y (R: y is the left side) where the chains missed. As
 // intersect_sub_datatype does with a supertype, intersect the instance of each
 // live entry of x and of the types on its chain with y: x meets y when one of
 // them does. With variables in x the match cannot be decided here, and x is the
 // answer when an entry of x's could lead to y (intersection may over-approximate).
-static jl_value_t *intersect_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, int R, int param)
 // So it is where x is a tuple type and the member a part of it.
+static jl_value_t *intersect_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, int R, int param)
 {
     // inside an invariant parameter two types meet only where they are equal by their declared
     // structure (compiler §4.5, §4.9)
