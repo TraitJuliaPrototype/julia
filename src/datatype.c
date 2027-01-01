@@ -459,7 +459,24 @@ jl_svec_t *jl_package_uses_kept(int all)
     return here;
 }
 
-// Whether the type `t` names the trait `set`, or a trait declared below it, at any depth: as the traits are declared, by no membership
+// Whether the trait `tn` is `set` or declared below it. `@trait X <: Y` is a membership of `X` that its own package declares. Another
+// package's `@implement Y X` joins later and is no declaration of `X`. No world is asked: what the source says does not change
+static int declared_below(jl_typename_t *tn, jl_typename_t *set, int depth) JL_NOTSAFEPOINT
+{
+    if (tn == set)
+        return 1;
+    jl_svec_t *ms = jl_atomic_load_acquire(&tn->memberships);
+    for (size_t i = 0; depth > 0 && i < jl_svec_len(ms); i++) {
+        jl_membership_t *en = (jl_membership_t*)jl_svecref(ms, i);
+        jl_value_t *x = jl_unwrap_unionall(en->member);     // (not an entry of the type value, `Type{X}`)
+        if (jl_is_datatype(x) && ((jl_datatype_t*)x)->name == tn && jl_is_module(en->declarer) &&
+            package_root((jl_module_t*)en->declarer) == package_root(tn->module) && declared_below(en->set, set, depth - 1))
+            return 1;
+    }
+    return 0;
+}
+
+// Whether the type `t` names the trait `set`, or a trait declared below it, at any depth
 static int names_set(jl_value_t *t, jl_typename_t *set) JL_NOTSAFEPOINT
 {
     if (!jl_has_open_set_in(t))
@@ -474,10 +491,8 @@ static int names_set(jl_value_t *t, jl_typename_t *set) JL_NOTSAFEPOINT
         return ((jl_vararg_t*)t)->T != NULL && names_set(((jl_vararg_t*)t)->T, set);
     if (!jl_is_datatype(t))                             // (a variable: read where its `where` stands)
         return 0;
-    jl_datatype_t *s = ((jl_datatype_t*)t)->name->open_set ? (jl_datatype_t*)t : NULL;
-    for (; s != NULL && s != jl_any_type; s = s->super)
-        if (s->name == set)
-            return 1;
+    if (((jl_datatype_t*)t)->name->open_set && declared_below(((jl_datatype_t*)t)->name, set, 16))
+        return 1;
     for (size_t i = 0; i < jl_nparams(t); i++)
         if (names_set(jl_tparam(t, i), set))
             return 1;
