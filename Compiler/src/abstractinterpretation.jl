@@ -322,10 +322,15 @@ function held_result(@nospecialize(r), sv::Union{Nothing,AbsIntState})
     fields = Any[held_result(p, sv) for p in (r::DataType).parameters]
     return PartialStruct(fallback_lattice, t, partialstruct_init_undefs(t, fields)::Vector, fields)
 end
-function held_type(@nospecialize(r), sv::Union{Nothing,AbsIntState}, @nospecialize(whole = r))
+# (`whole` has the `where`s that stand around `r`, at any depth and inside a union too: it names each of their variables.)
+function held_type(@nospecialize(r), sv::Union{Nothing,AbsIntState}, @nospecialize(whole = Tuple{}))
     ccall(:jl_result_has_open_place, Cint, (Any,), r) == 0 && return r
     r isa Union && return Union{held_type(r.a, sv, whole), held_type(r.b, sv, whole)}
-    r isa UnionAll && return (b = held_type(r.body, sv, whole); b === r.body ? r : UnionAll(r.var, b))
+    if r isa UnionAll
+        whole = rewrap_unionall(UnionAll(r.var, Tuple{unwrap_unionall(whole), r.var}), whole)
+        b = held_type(r.body, sv, whole)
+        return b === r.body ? r : UnionAll(r.var, b)
+    end
     ps = Any[]
     for p in (r::DataType).parameters
         q = held_type(unwrapva(p), sv, whole)
