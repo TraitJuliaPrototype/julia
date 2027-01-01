@@ -333,7 +333,9 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(copyto!,         (Array{T,N}, Integer, Array{T}, Integer, Integer), Array{T,N}, (T, N), @__LINE__)
     _declare_base(vcat,            (Vector{T}, Vararg{Vector{T}}),      Vector{T},      (T,),   @__LINE__)
     _declare_base(vcat,            (Matrix{T}, Vararg{Matrix{T}}),      Matrix{T},      (T,),   @__LINE__)
-    _declare_base(hcat,            (VecOrMat{T}, Vararg{VecOrMat{T}}),  Matrix{T},      (T,),   @__LINE__)
+    # (vectors alone are joined by a comprehension, whose item type is the items' own)
+    _declare_base(hcat,            (Matrix{T}, Vararg{VecOrMat{T}}),    Matrix{T},      (T,),   @__LINE__)
+    _declare_base(hcat,            (Vector{T}, Matrix{T}, Vararg{VecOrMat{T}}), Matrix{T}, (T,), @__LINE__)
     _declare_base(permutedims,     (VecOrMat{T},),                      Matrix{T},      (T,),   @__LINE__)
     _declare_base(vec,             (Array{T},),                         Vector{T},      (T,),   @__LINE__)
     _declare_base(reverse,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__, NamedTuple{(:dims,), Tuple{Union{Colon, Integer, Tuple{Vararg{Integer}}}}})
@@ -459,7 +461,7 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
         _declare_base(f,           (C, Vararg{Union{Vector{T}, Set{T}}}), C,            (T,),   @__LINE__)
     end
     # (whether the items of one are in the other: compared by `in`, each answer a `Bool`)
-    for f in (issubset, ⊇, ⊈, ⊉, ⊊, ⊋, issetequal, isdisjoint)
+    for f in (issubset, ⊇, ⊈, ⊉, ⊊, ⊋, issetequal)
         _declare_base(f,           (Union{Array, Set, KeySet}, Union{Array, Set, KeySet}), Bool, (), @__LINE__)
     end
     for (C, vs) in ((Vector{T}, (T,)), (Set{T}, (T,)), (Dict{K,V}, (K, V)))
@@ -480,10 +482,10 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(_array_for,      (Type{T}, Array{V,N}, HasShape{N}),  Array{T,N},     (T, V, N), @__LINE__)
     _declare_base(_array_for,      (Type{T}, Union{OneTo{Int}, UnitRange{Int}, StepRange{Int,Int}}, HasShape{1}), Vector{T}, (T,), @__LINE__)
     _declare_base(_array_for,      (Type{T}, Any, HasLength),           Vector{T},      (T,),   @__LINE__)
-    # any dictionary: an item it holds, or the default given
-    _declare_base(getindex,        (AbstractDict{K,V}, Any),            V,              (K, V), @__LINE__)
+    # any dictionary, at a key of its own type: an item it holds, or the default given (`pairs(v)[[1, 2]]` is a vector's part)
+    _declare_base(getindex,        (AbstractDict{K,V}, K),              V,              (K, V), @__LINE__)
     _declare_base(get,             (AbstractDict{K,V}, Any, D),         Union{V, D},    (K, V, D), @__LINE__)
-    _declare_base(haskey,          (AbstractDict, Any),                 Bool,           (),     @__LINE__)
+    _declare_base(haskey,          (AbstractDict{K}, K),                Bool,           (K,),   @__LINE__)
     _declare_base(delete!,         (AbstractDict{K,V}, Any),            AbstractDict{K,V}, (K, V), @__LINE__)
     # a dictionary: a key is compared by `isequal` and `hash`, which every value has, and converted where it is stored
     _declare_base(getindex,        (Dict{K,V}, Any),                    V,              (K, V), @__LINE__)
@@ -510,7 +512,6 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
         _declare_base(f,           (Dict{K,V},),                        Dict{K,V},      (K, V), @__LINE__)
     end
     _declare_base(copy!,           (Dict{K,V}, Dict{K,V}),              Dict{K,V},      (K, V), @__LINE__)
-    _declare_base(pop!,            (Dict{K,V},),                        Pair{K,V},      (K, V), @__LINE__)
     _declare_base(pop!,            (Dict{K,V}, Any, D),                 Union{V, D},    (K, V, D), @__LINE__)
     _declare_base(Dict,            (Pair{K,V}, Vararg{Pair{K,V}}),      Dict{K,V},      (K, V), @__LINE__)
     _declare_base(Dict,            (Pairs{K,V},),                       Dict{K,V},      (K, V), @__LINE__)
@@ -544,6 +545,10 @@ let A = TypeVar(:A, Equatable), B = TypeVar(:B, Equatable), T = TypeVar(:T), N =
     _declare_base(in,  (Any, Any),                                      BoolLike,       (),     @__LINE__)
     _declare_base(in,  (A, Array{B,N}),                                 Bool,           (A, B, N), @__LINE__)
     _declare_base(in,  (Any, Union{Set, KeySet}),                       Bool,           (),     @__LINE__)
+    # (whether two have no item in common: two arrays by their items' `==`, as `in` does, which may be `missing`; a set by its hashes)
+    _declare_base(isdisjoint, (Array{A}, Array{B}),                     Bool,           (A, B), @__LINE__)
+    _declare_base(isdisjoint, (Union{Set, KeySet}, Union{Array, Set, KeySet}), Bool,    (),     @__LINE__)
+    _declare_base(isdisjoint, (Array, Union{Set, KeySet}),              Bool,           (),     @__LINE__)
     for f in (any, all)
         _declare_base(f, (Any,),                                        BoolLike,       (),     @__LINE__)
         _declare_base(f, (Any, Any),                                    BoolLike,       (),     @__LINE__)
