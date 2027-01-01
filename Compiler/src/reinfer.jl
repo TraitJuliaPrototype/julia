@@ -4,7 +4,7 @@ using ..Compiler.Base
 using ..Compiler: _findsup, store_backedges, JLOptions, get_world_counter,
     _methods_by_ftype, get_methodtable, get_ci_mi, should_instrument,
     morespecific, RefValue, get_require_world, Vector, IdDict, is_absence_sig, absence_lookup, _findall, add_absence_edge!,
-    BuildMethodTable, findall, findsup
+    BuildMethodTable, findall, findsup, same_type
 using .Core: CodeInstance, MethodInstance, MethodTable
 
 const CI_FLAGS_NATIVE_CACHE_VALID = 0b1000
@@ -510,7 +510,7 @@ function late_absences(late::Union{Nothing,Vector{Any}}, cells::Core.SimpleVecto
         sig = c isa Core.SimpleVector ? c[1] : c
         recorded = false
         for i in 2:length(callees)
-            recorded |= callees[i] === Core.methodtable && callees[i-1] == sig
+            recorded |= callees[i] === Core.methodtable && same_type(callees[i-1], sig)
         end
         recorded && continue
         late === nothing && (late = Any[])
@@ -707,7 +707,7 @@ function verify_absence(@nospecialize(sig), expecteds::Core.SimpleVector, i::Int
         # (a membership declared again, by the package itself or a later one, is the same membership)
         any(1:n) do k::Int
             e = expecteds[i+k-1]
-            e === meth || (e::Method).sig == meth.sig
+            e === meth || same_type((e::Method).sig, meth.sig)
         end || push!(matches, meth)
     end
     return worlds.min_world, isempty(matches) ? worlds.max_world : UInt(0)

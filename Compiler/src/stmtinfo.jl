@@ -121,10 +121,21 @@ struct MethodMatchInfo <: CallInfo
     end
 end
 add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo) = _add_edges_impl(edges, info)
+# Whether two codes rest on the same edges. An edge's signature is the same type or another one, whatever the memberships in force
+# say of the two: code that holds both by one record misses what is added to the other (compiler §4.5).
+function same_edges(@nospecialize(a), @nospecialize(b))
+    a isa SimpleVector || return a === b      # (two tests: inference loses what `a` is after `x && y || return`, and a call at a value of no known
+    b isa SimpleVector || return false        # type lets a package's method end this code, and with it the compiler's: gate n337)
+    length(a) == length(b) || return false
+    for i in 1:length(a)
+        same_type(a[i], b[i]) || return false
+    end
+    return true
+end
 # the call `atype` is looked up again where a method is added that meets it, and was not there
 function add_missing_edge!(edges::Vector{Any}, @nospecialize(atype))
     for i in 2:length(edges)
-        edges[i] === Core.methodtable && edges[i-1] == atype && return nothing
+        edges[i] === Core.methodtable && same_type(edges[i-1], atype) && return nothing
     end
     push!(edges, atype)
     push!(edges, Core.methodtable)
@@ -171,7 +182,7 @@ function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Boo
             for sig in sigs
                 known = false       # (no closure: it would be compiled for each type it captures)
                 for i in 1:length(edges)-1
-                    edges[i] === 1 && edges[i+1] == sig && (known = true; break)
+                    edges[i] === 1 && same_type(edges[i+1], sig) && (known = true; break)
                 end
                 known || push!(edges, 1, sig, edge)
             end
@@ -182,7 +193,7 @@ function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Boo
     # encode nmatches as negative if fully_covers is false
     encoded_nmatches = fully_covering(info) ? nmatches : -nmatches
     for i in 1:length(edges)
-        if edges[i] === encoded_nmatches && edges[i+1] == info.atype
+        if edges[i] === encoded_nmatches && same_type(edges[i+1], info.atype)
             # TODO: must also verify the CodeInstance match too
             return nothing
         end
@@ -237,7 +248,7 @@ function add_one_edge!(edges::Vector{Any}, edge::CodeInstance)
                    # existing edge has more restrictions (narrower worlds and same edges)
                    (edgeᵢ_orig.min_world >= edge.min_world &&
                     edgeᵢ_orig.max_world <= edge.max_world &&
-                    edgeᵢ_orig.edges == edge.edges)
+                    same_edges(edgeᵢ_orig.edges, edge.edges))
                 # existing CodeInstance is identical
                 return
             end
@@ -428,7 +439,7 @@ function add_invoke_edge!(edges::Vector{Any}, @nospecialize(atype), edge::Union{
         edgeᵢ isa MethodInstance || edgeᵢ isa Method || continue
         if edgeᵢ === edge
             edge_minus_1 = edges[i-1]
-            if edge_minus_1 isa Type && edge_minus_1 == atype
+            if edge_minus_1 isa Type && same_type(edge_minus_1, atype)
                 return # found existing covered edge
             end
         end
@@ -444,7 +455,7 @@ function add_invoke_edge!(edges::Vector{Any}, @nospecialize(atype), edge::CodeIn
         if ((edgeᵢ isa MethodInstance && edgeᵢ === edge.def) ||
             (edgeᵢ isa Method && edgeᵢ === edge.def.def))
             edge_minus_1 = edges[i-1]
-            if edge_minus_1 isa Type && edge_minus_1 == atype
+            if edge_minus_1 isa Type && same_type(edge_minus_1, atype)
                 if edgeᵢ_orig isa MethodInstance || edgeᵢ_orig isa Method
                     # found edge we can upgrade
                     edges[i] = edge
