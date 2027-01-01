@@ -406,7 +406,7 @@ static int package_uses(jl_svec_t *uses, jl_module_t *user, jl_module_t *used) J
 }
 
 // The module of a module's package: its outermost, and Base and Core their own (Base's parent is `Main`)
-static jl_module_t *package_root(jl_module_t *m) JL_NOTSAFEPOINT
+static jl_module_t *package_root(jl_module_t *m JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
 {
     while (m != jl_base_module && m != jl_core_module && m->parent != NULL && m->parent != m)
         m = m->parent;
