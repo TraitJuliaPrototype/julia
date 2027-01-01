@@ -283,7 +283,7 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
     (call.rt === Bottom || info isa DeclaredResultInfo || info isa SplitCallInfo) && return call
     atype = kept_call_type(arginfo.argtypes, info)
     atype isa DataType || return call
-    T = widenconst(ignorelimited(call.rt))
+    T = places_type(ignorelimited(call.rt))
     closed = closed_program(interp)
     R = nothing
     for X in operation_sets(atype.parameters[1]), e in (X::Core.TypeName).operations::SimpleVector
@@ -295,13 +295,14 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
             closed || (!has_free_typevars(e[3]) && within_declared(T, e[3], sv)) || meet_relied(atype, each_position(e[2]), sv)
             continue
         end
-        r = held_result(r, sv)
         within_declared(T, r, sv) && continue
         positive_fold_blocked(atype, e[2], sv)          # (the member's entries are recorded)
         R = declared_meet(R, r, sv, closed)
     end
     R === nothing && return call
-    rt = relied_meet(typeinf_lattice(interp), widenconditional(collect_limitations!(call.rt, sv)), R, sv, closed)
+    held = held_result(R, sv)
+    rt = relied_meet(typeinf_lattice(interp), widenconditional(collect_limitations!(call.rt, sv)), widenconst(held), sv, closed)
+    rt === widenconst(held) && (rt = held)
     effects = Effects(call.effects; nothrow = false)
     names_open_set(R) && (effects = Effects(effects; consistent = ALWAYS_FALSE))
     return CallMeta(rt, tmerge(ipo_lattice(interp), call.exct, TypeError), effects,
@@ -309,19 +310,34 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
 end
 # Whether inference proves a result of type `T` to be within `r`: by the types as they are declared, or by entries the frame records
 within_declared(@nospecialize(T), @nospecialize(r), sv::InferenceState) = subtype_declared(T, r) || (T <: r && !positive_fold_blocked(T, r, sv))
-# A declared result as a value can have it. A tuple that holds a type is a `Tuple{DataType}`, of no `Tuple{Type{Int}}`, nor of a
-# `Tuple{X}` at a set with a type for a member: such a position takes every type, as `tuple_tfunc` types it.
-function held_result(@nospecialize(r), sv::InferenceState, @nospecialize(whole = r))
-    r isa Union && return Union{held_result(r.a, sv, whole), held_result(r.b, sv, whole)}
-    r isa UnionAll && return (b = held_result(r.body, sv, whole); b === r.body ? r : UnionAll(r.var, b))
-    (r isa DataType && r.name === Tuple.name) || return r
+# The type of a value within the declared result `r`, which the test asks place by place (`jl_result_within`). A tuple that holds
+# a type is a `Tuple{DataType}`, of no `Tuple{Type{Int}}`, nor of a `Tuple{X}` at a set with a type for a member: its own type takes
+# every type there, as `tuple_tfunc` types it, and its places keep their declared types.
+function held_result(@nospecialize(r), sv::Union{Nothing,AbsIntState})
+    t = held_type(r, sv)
+    (t === r || !(t isa DataType) || any(isvarargtype, t.parameters)) && return t
+    fields = Any[held_result(p, sv) for p in (r::DataType).parameters]
+    return PartialStruct(fallback_lattice, t, partialstruct_init_undefs(t, fields)::Vector, fields)
+end
+function held_type(@nospecialize(r), sv::Union{Nothing,AbsIntState}, @nospecialize(whole = r))
+    ccall(:jl_result_has_open_place, Cint, (Any,), r) == 0 && return r
+    r isa Union && return Union{held_type(r.a, sv, whole), held_type(r.b, sv, whole)}
+    r isa UnionAll && return (b = held_type(r.body, sv, whole); b === r.body ? r : UnionAll(r.var, b))
     ps = Any[]
-    for p in r.parameters
-        q = held_result(unwrapva(p), sv, whole)
+    for p in (r::DataType).parameters
+        q = held_type(unwrapva(p), sv, whole)
         hasintersect(rewrap_unionall(q, whole), Type, sv) && (q = Union{q, Type})
         push!(ps, !isvarargtype(p) ? q : isdefined(p, :N) ? Vararg{q, p.N} : Vararg{q})
     end
     return all(i -> ps[i] === r.parameters[i], 1:length(ps)) ? r : Tuple{ps...}
+end
+# The type of an inferred result as the test reads a value: of a tuple, its elements' types where they are known
+function places_type(@nospecialize(rt))
+    rt isa Const && rt.val isa Tuple && return Tuple{Any[places_type(Const(x)) for x in rt.val]...}
+    t = widenconst(rt)
+    (rt isa PartialStruct && t isa DataType && t.name === Tuple.name && length(t.parameters) == length(rt.fields) &&
+     !any(isvarargtype, t.parameters)) || return t
+    return Tuple{Any[places_type(x) for x in rt.fields]...}
 end
 # Whether code of module `m` knows module `of`: of its own package, or of one its image was built with; a session's code knows all
 module_knows(m::Module, of::Module) = ccall(:jl_module_knows, Cint, (Any, Any), m, of) != 0
@@ -2114,6 +2130,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # with a set in it, and is the split already)
     drt = operation ? declared_operation_result(interp, argtypes, atype, sv) : nothing
     if drt !== nothing
+        held = held_result(drt, sv)     # (the call's type; `drt` is what its value is tested for)
         closed_process(interp) && note_closed_operation!(sv)
         # (trusted, compiler §7.1, §7.4: a member's own instance is not checked against the declared result
         # in every world it runs in, a member of a pattern before its first use among them; nothing is
@@ -2123,7 +2140,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
         split = operation_split_type(atype, closed_build(interp), package, sv)
         # (a package's check: a call it does not split is one a program's build branches over the members it has, as a
         # call at a set with no member yet, below: its dynamic call resolved there, traits §14.3)
-        split === nothing && return Future(CallMeta(drt, Any, opeffects, DeclaredResultInfo(drt, false, package)))
+        split === nothing && return Future(CallMeta(held, Any, opeffects, DeclaredResultInfo(drt, false, package)))
         # asserted, as the compiler's own results are: inferred while the compiler bootstraps itself,
         # an untyped index made `newargs[i]` a dynamic call whose edges any new integer constructor
         # invalidated, and the compiler with it
@@ -2133,13 +2150,13 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             # (no member but a box, in the rounds before "no member" is a fact: the call as it is)
             if U === Union{} && !closed_tables().no_member
                 closed_meets_no_member!(sv)
-                return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt, false, package)))
+                return Future(CallMeta(held, Any, Effects(), DeclaredResultInfo(drt, false, package)))
             end
         end
         if U === Union{}
             # a package's check (§2.7): the call at its declared result, which a program's build branches over the
             # members it has (traits §14: a set with no member yet passes no code vacuously)
-            package && return Future(CallMeta(drt, Any, Effects(), DeclaredResultInfo(drt, false, true)))
+            package && return Future(CallMeta(held, Any, Effects(), DeclaredResultInfo(drt, false, true)))
             # a closed build's operation on a set with no member: the call raises `MethodError` (§7.6)
             return Future(closed_no_member(drt))
         end
@@ -2155,9 +2172,9 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
                                         operation = false)::Future
         # (the declared result in a box: a closure over a type is a closure type of its own per type,
         # compiled in each session for each declared result)
-        drtbox = RefValue{Any}(drt)
+        drtbox, heldbox = RefValue{Any}(drt), RefValue{Any}(held)
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
-            CallMeta(drtbox[], Any, opeffects, SplitCallInfo(call.info, drtbox[], closed))
+            CallMeta(heldbox[], Any, opeffects, SplitCallInfo(call.info, drtbox[], closed))
         end
     end
     # a declared function's call at a value whose type does not settle it, in fully typed code (compiler §6.8): its
@@ -2172,7 +2189,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             dct = widenconst(dcrt)
             dct === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true, pk)))
             dceffects = dct === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
-            return Future(CallMeta(dcrt, Any, dceffects, DeclaredResultInfo(dct, true, pk)))
+            return Future(CallMeta(dcrt isa Type ? held_result(dct, sv) : dcrt, Any, dceffects, DeclaredResultInfo(dct, true, pk)))
         end
     end
     # (a closed build lists the methods a call at a value known only by its trait takes, up to the

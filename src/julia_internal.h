@@ -1048,6 +1048,8 @@ STATIC_INLINE int jl_has_open_set_in(jl_value_t *v) JL_NOTSAFEPOINT
     return jl_open_set_witness(v);
 }
 JL_DLLEXPORT int jl_has_open_set(jl_value_t *v);
+JL_DLLEXPORT uint8_t jl_result_within(jl_value_t *r, jl_value_t *T); // a declared result's test (builtins.c, compiler §7.1)
+JL_DLLEXPORT int jl_result_has_open_place(jl_value_t *T);
 // applications whose bounds ask an open set (jltypes.c; compiler §4.8)
 JL_DLLEXPORT int jl_applies_bounds(jl_value_t *t, int given) JL_NOTSAFEPOINT;
 void jl_add_declared_bounds(jl_datatype_t *dt);

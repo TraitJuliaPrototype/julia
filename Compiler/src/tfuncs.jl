@@ -864,7 +864,10 @@ add_tfunc(typeof, 1, 1, typeof_tfunc, 1)
 end
 add_tfunc(typeassert, 2, 2, typeassert_tfunc, 4)
 # `Core._declared_result(r, T, f, args...)` (compiler §6.8, §7.1): `typeassert(r, T)`, its error naming the call `f(args...)`
-add_tfunc(Core._declared_result, 3, INT_INF, @nospecs((𝕃::AbstractLattice, v, t, f, args...)->typeassert_tfunc(𝕃, v, t)), 4)
+# a tuple's elements are asked, its own type is `held_type`'s
+@nospecs declared_result_tfunc(𝕃::AbstractLattice, v, t, sv::Union{Nothing,AbsIntState}, closed::Bool) =
+    relied_meet(𝕃, v, held_type(instanceof_tfunc(t, true)[1], sv), sv, closed)
+add_tfunc(Core._declared_result, 3, INT_INF, @nospecs((𝕃::AbstractLattice, v, t, f, args...)->declared_result_tfunc(𝕃, v, t, nothing, false)), 4)
 
 @nospecs function typeassert_nothrow(𝕃::AbstractLattice, v, t)
     ⊑ = partialorder(𝕃)
@@ -3069,7 +3072,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
     end
     if (f === typeassert && length(argtypes) == 2) || (f === Core._declared_result && length(argtypes) >= 3)
         # what the assertion leaves out of a value's type is recorded as `isa`'s negatives are (compiler §4.8)
-        return typeassert_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], sv, closed_program(interp))
+        return (f === typeassert ? typeassert_tfunc : declared_result_tfunc)(𝕃ᵢ, argtypes[1], argtypes[2], sv, closed_program(interp))
     end
     return tf[3](𝕃ᵢ, argtypes...)
 end

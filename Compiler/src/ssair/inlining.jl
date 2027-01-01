@@ -623,6 +623,8 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
     (; handled_all_cases, fully_covered, atype, cases, bbs, fallback_rt, table, counted, trusted) = union_split
     stmt, typ, line = compact.result[idx][:stmt], compact.result[idx][:type], compact.result[idx][:line]
     named = closed_build(interp) ? nothing : argexprs     # (a session's test of a declared result names the call)
+    # (the type of a tested result: where a tuple's place may hold a type, the call's, `held_result`)
+    tested = fallback_rt === nothing || ccall(:jl_result_has_open_place, Cint, (Any,), fallback_rt) == 0 ? fallback_rt : typ
     join_bb = bbs[end]
     pn = PhiNode()
     local bb = compact.active_result_bb
@@ -722,7 +724,7 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
                      declared_wider_instance(get_inference_world(interp)) : nothing
                 ex = mi === nothing ? trusted_result_check(val, fallback_rt, trusted, get_inference_world(interp), named) :
                      Expr(:invoke, mi, GlobalRef(Core, :_declared_wider), val, fallback_rt, mtype)
-                val = insert_node_here!(compact, NewInstruction(ex, fallback_rt, line))
+                val = insert_node_here!(compact, NewInstruction(ex, tested, line))
             end
             push!(pn.edges, bb)
             push!(pn.values, val)
@@ -750,7 +752,7 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
             ssa = split_table_call!(compact, argexprs, table::SplitTable, fp, line)
             if fallback_rt !== nothing
                 ssa = insert_node_here!(compact, NewInstruction(
-                    trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp), named), fallback_rt, line))
+                    trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp), named), tested, line))
             end
             push!(pn.edges, dyn_bb - 1)
             push!(pn.values, ssa)
@@ -773,7 +775,7 @@ function ir_inline_unionsplit!(compact::IncrementalCompact, idx::Int, argexprs::
         if fallback_rt !== nothing
             # the split's last branch: the dynamic call, its result asserted to the declared result
             ssa = insert_node_here!(compact, NewInstruction(
-                trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp), named), fallback_rt, line))
+                trusted_result_check(ssa, fallback_rt, trusted, get_inference_world(interp), named), tested, line))
         end
         push!(pn.edges, bb)
         push!(pn.values, ssa)

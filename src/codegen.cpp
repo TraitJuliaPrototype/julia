@@ -4311,11 +4311,13 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
     }
 
     else if (f == BUILTIN(_declared_result) && nargs >= 3) {
-        // a `typeassert` whose failing branch alone passes the call on, which names it
+        // a `typeassert` whose failing branch alone passes the call on, which names it. Where a tuple's place may hold a type,
+        // that branch asks the value's elements, and returns where they are within
         const jl_cgval_t &arg = argv[1];
         const jl_cgval_t &ty = argv[2];
         if (jl_is_type_type(ty.typ) && !jl_has_free_typevars(ty.typ)) {
             jl_value_t *tp0 = jl_tparam0(ty.typ);
+            bool places = jl_result_has_open_place(tp0);
             Value *istype = emit_isa(ctx, arg, tp0, Twine(), rt).first;
             BasicBlock *failBB = BasicBlock::Create(ctx.builder.getContext(), "declared_fail", ctx.f);
             BasicBlock *passBB = BasicBlock::Create(ctx.builder.getContext(), "declared_pass");
@@ -4323,10 +4325,13 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
             ctx.builder.SetInsertPoint(failBB);
             emit_jlcall(ctx, builtin_func_for(ctx, f, builtin_func_map().at(f)), Constant::getNullValue(ctx.types().T_prjlvalue),
                         argv.drop_front(), nargs, julia_call);
-            ctx.builder.CreateUnreachable();
+            if (places)
+                ctx.builder.CreateBr(passBB);
+            else
+                ctx.builder.CreateUnreachable();
             passBB->insertInto(ctx.f);
             ctx.builder.SetInsertPoint(passBB);
-            *ret = update_julia_type(ctx, arg, tp0);
+            *ret = places ? arg : update_julia_type(ctx, arg, tp0);
             return true;
         }
     }

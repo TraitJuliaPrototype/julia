@@ -602,6 +602,62 @@ JL_CALLABLE(jl_f_typeassert)
     return args[0];
 }
 
+// The type of `v` as dispatch reads an argument: of a type `Type{v}`, and of a tuple its elements' types
+static jl_value_t *argument_type(jl_value_t *v)
+{
+    if (!jl_is_tuple(v))
+        return jl_is_type(v) ? (jl_value_t*)jl_wrap_Type(v) : (jl_value_t*)jl_typeof(v);
+    size_t n = jl_nfields(v);
+    jl_value_t *x = NULL;
+    jl_svec_t *ps = jl_alloc_svec(n);
+    JL_GC_PUSH2(&ps, &x);
+    for (size_t i = 0; i < n; i++) {
+        x = jl_get_nth_field_checked(v, i);
+        x = argument_type(x);
+        jl_svecset(ps, i, x);
+    }
+    x = (jl_value_t*)jl_apply_tuple_type(ps, 1);
+    JL_GC_POP();
+    return x;
+}
+
+// Whether the value `r` is within the declared result `T` (compiler §7.1). A tuple that holds a type is a `Tuple{DataType}`, and of no
+// `Tuple{X}` at a set with that type for a member: where its own type is outside `T`, its elements are asked, as a call's arguments
+JL_DLLEXPORT uint8_t jl_result_within(jl_value_t *r, jl_value_t *T)
+{
+    if (jl_isa(r, T))
+        return 1;
+    if (!jl_is_tuple(r) || !jl_result_has_open_place(T))
+        return 0;
+    jl_value_t *t = argument_type(r);
+    JL_GC_PUSH1(&t);
+    int ok = jl_subtype(t, T);
+    JL_GC_POP();
+    return ok;
+}
+
+// Whether a tuple in `T` has a place that may hold a type whose own type is outside it, in this world or a later one
+JL_DLLEXPORT int jl_result_has_open_place(jl_value_t *T)
+{
+    T = jl_unwrap_unionall(T);
+    if (jl_is_uniontype(T))
+        return jl_result_has_open_place(((jl_uniontype_t*)T)->a) || jl_result_has_open_place(((jl_uniontype_t*)T)->b);
+    if (!jl_is_tuple_type(T))
+        return 0;
+    for (size_t i = 0; i < jl_nparams(T); i++) {
+        jl_value_t *p = jl_tparam(T, i);
+        if (jl_is_vararg(p))
+            p = jl_unwrap_vararg(p);
+        if (jl_is_typevar(p))
+            p = ((jl_tvar_t*)p)->ub;
+        if (p == (jl_value_t*)jl_any_type || jl_is_kind(p))
+            continue;
+        if (jl_has_open_set(p) || jl_result_has_open_place(p) || jl_has_free_typevars(p) || !jl_has_empty_intersection(p, (jl_value_t*)jl_type_type))
+            return 1;
+    }
+    return 0;
+}
+
 // `Core._declared_result(r, T, f, args...)` (compiler §6.8, §7.1): the result `r` of the call `f(args...)`, which is of its
 // declared type `T`, or a `TypeError` whose context names the call, the method and the declaration. Base writes the
 // context (`Core._declared_context`), when the error is raised; without it (a trimmed program) the error is the types'
@@ -609,7 +665,7 @@ JL_CALLABLE(jl_f__declared_result)
 {
     JL_NARGSV(_declared_result, 3);
     JL_TYPECHK(_declared_result, type, args[1]);
-    if (jl_isa(args[0], args[1]))
+    if (jl_result_within(args[0], args[1]))
         return args[0];
     jl_value_t **argv;
     JL_GC_PUSHARGS(argv, 5);
