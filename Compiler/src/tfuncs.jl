@@ -3067,7 +3067,7 @@ function builtin_tfunction(interp::AbstractInterpreter, @nospecialize(f), argtyp
         # a positive answer through a membership entry folds with the frame's record (compiler §4.8)
         return (f === isa ? isa_tfunc : subtype_tfunc)(𝕃ᵢ, argtypes[1], argtypes[2], sv)
     end
-    if f === typeassert && length(argtypes) == 2 || f === Core._declared_result
+    if (f === typeassert && length(argtypes) == 2) || (f === Core._declared_result && length(argtypes) >= 3)
         # what the assertion leaves out of a value's type is recorded as `isa`'s negatives are (compiler §4.8)
         return typeassert_tfunc(𝕃ᵢ, argtypes[1], argtypes[2], sv, closed_program(interp))
     end

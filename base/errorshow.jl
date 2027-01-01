@@ -114,7 +114,10 @@ function Core._declared_context(@nospecialize(f), @nospecialize(args::Tuple), @n
     if f === Core.kwcall && length(args) >= 2
         kws = args[1]; f = args[2]; args = args[3:end]
     elseif f === Core._apply_iterate && length(args) >= 2
-        f = args[2]; args = Tuple(Any[x for a in args[3:end] for x in a])
+        f = args[2]
+        # (read again only where reading has no effect)
+        all(a -> a isa Union{Tuple,NamedTuple,Core.SimpleVector,Array}, args[3:end]) || return string("a call of `", f, "`")
+        args = Tuple(Any[x for a in args[3:end] for x in a])
     end
     args = Any[a isa Core.Dynamic ? getfield(a, :object) : a for a in args]
     tt = Tuple{Core.Typeof(f), Any[Core.Typeof(a) for a in args]...}

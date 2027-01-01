@@ -270,51 +270,56 @@ function trait_code(sv::InferenceState)
     return def isa Method && (method_policy_facts(def) || ccall(:jl_has_open_set, Cint, (Any,), def.sig) != 0)
 end
 
+# The TypeNames of the sets that declare an operation of the function of type `ft`
+operation_sets(@nospecialize(ft)) = ccall(:jl_operation_sets_of, Any, (Any,), ft)::SimpleVector
+
 # A declared result is kept at the call (compiler §7.1): trait code that calls an operation at known types gets a value
 # within the declared result, or the error that names the call. Where inference proves it nothing is added. Where it does
 # not, the call's type is the meet of the two, and its result is tested (`KeptResultInfo`). A call whose value nothing
-# reads takes no value, and is not tested. (A receiver known by its trait: `declared_operation_result`.)
+# reads takes no value, and is not tested. (A receiver known by its trait: `declared_operation_result`.) The caller is held to
+# the traits its module knows: what another package says of a type breaks no code of a package that does not know it.
 function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, arginfo::ArgInfo, sv::InferenceState)
     info = call.info
     (call.rt === Bottom || info isa DeclaredResultInfo || info isa SplitCallInfo) && return call
     atype = kept_call_type(arginfo.argtypes, info)
     atype isa DataType || return call
-    ft = atype.parameters[1]
-    sets = ccall(:jl_operation_sets_of, Any, (Any,), ft)::SimpleVector
-    isempty(sets) && return call
-    rt = widenconditional(ignorelimited(call.rt))
-    T = widenconst(rt)
+    T = widenconst(ignorelimited(call.rt))
     closed = closed_program(interp)
     R = nothing
-    for X in sets, e in (X::Core.TypeName).operations::SimpleVector
+    for X in operation_sets(atype.parameters[1]), e in (X::Core.TypeName).operations::SimpleVector
         e = e::SimpleVector
-        e[1] isa ft || continue
+        e[1] isa atype.parameters[1] && module_knows((sv.linfo.def::Method).module, (X::Core.TypeName).module) || continue
         r = operation_entry_result(e, atype)
         if r === nothing
-            # no member's call in this world: code whose result would need the test rests on that (compiler §4.8)
-            closed || !isdispatchtuple(atype) || T <: rewrap_unionall(e[3], e[2]) || meet_relied(atype, e[2], sv)
+            # no member's call in this world: code that a membership would give the test records the pairs (compiler §4.8)
+            closed || (!has_free_typevars(e[3]) && T <: e[3]) || meet_relied(atype, each_position(e[2]), sv)
             continue
         end
-        (r === Any || T <: r && !positive_fold_blocked(T, r, sv)) && continue
+        (r === Any || (T <: r && !positive_fold_blocked(T, r, sv))) && continue
         positive_fold_blocked(atype, e[2], sv)          # (the member's entries are recorded)
         R = declared_meet(R, r, sv, closed)
     end
     R === nothing && return call
+    rt = relied_meet(typeinf_lattice(interp), widenconditional(collect_limitations!(call.rt, sv)), R, sv, closed)
     effects = Effects(call.effects; nothrow = false)
-    ccall(:jl_has_open_set, Cint, (Any,), R) == 0 || (effects = Effects(effects; consistent = ALWAYS_FALSE))
-    return CallMeta(relied_meet(typeinf_lattice(interp), rt, R, sv, closed), tmerge(ipo_lattice(interp), call.exct, TypeError),
-                    effects, KeptResultInfo(info, T, R, atype), call.refinements)
+    names_open_set(R) && (effects = Effects(effects; consistent = ALWAYS_FALSE))
+    return CallMeta(rt, tmerge(ipo_lattice(interp), call.exct, TypeError), effects,
+                    may_optimize(interp) ? KeptResultInfo(info, T, R, atype) : info, call.refinements)
 end
-# the types of the call a statement makes, its function's first: of a splat, the call inference resolved it to
+# Whether code of module `m` knows module `of`: of its own package, or of one its image was built with; a session's code knows all
+module_knows(m::Module, of::Module) = ccall(:jl_module_knows, Cint, (Any, Any), m, of) != 0
+# the types of the call a statement makes, its function's first, where a set declares it: of a splat, the call inference resolved it to
 function kept_call_type(argtypes::Vector{Any}, @nospecialize(info))
     if info isa ApplyCallInfo
         info = info.call
         info isa ConstCallInfo && (info = info.call)
         return info isa MethodMatchInfo ? info.atype : nothing
     end
-    (singleton_type(argtypes[1]) isa Builtin || any(isvarargtype, argtypes)) && return nothing
+    (isempty(operation_sets(widenconst(argtypes[1]))) || any(isvarargtype, argtypes)) && return nothing
     return argtypes_to_type(argtypes)
 end
+# a declared signature with each position's variables its own: what a call's types are asked position by position
+each_position(@nospecialize(sig)) = Tuple{Any[rewrap_unionall(p, sig) for p in (unwrap_unionall(sig)::DataType).parameters]...}
 
 # The set a stand-in of the library's check is declared under (traits §14.1, T-199): `p` a concrete type whose TypeName
 # carries the stand-in bit and whose supertype chain meets a set, the nearest such set instance; else `nothing`. The

@@ -2023,7 +2023,7 @@ We should probably have a version of `typeassert` that's defined not to return i
 make life easier for the backend.
 """
 function canonicalize_typeassert!(compact::IncrementalCompact, idx::Int, stmt::Expr)
-    length(stmt.args) >= 3 || return
+    length(stmt.args) == 3 || is_known_call(stmt, Core._declared_result, compact) || return
     pi = insert_node_here!(compact,
         NewInstruction(
             PiNode(stmt.args[2], compact.result[idx][:type]),

@@ -490,6 +490,9 @@ extern jl_array_t *jl_declared_memberships JL_GLOBALLY_ROOTED; // this session's
 extern jl_genericmemory_t *jl_set_candidates JL_GLOBALLY_ROOTED; // the sets' candidates (datatype.c)
 extern jl_genericmemory_t *jl_set_entries JL_GLOBALLY_ROOTED; // the entries at each set (datatype.c)
 extern jl_genericmemory_t *jl_operation_sets JL_GLOBALLY_ROOTED; // the sets of each operation (datatype.c)
+extern jl_genericmemory_t *jl_image_deps JL_GLOBALLY_ROOTED; // the modules each image was built with (datatype.c)
+void jl_note_image_deps(jl_array_t *mods, jl_array_t *deps);
+jl_module_t *jl_module_root(jl_module_t *m) JL_NOTSAFEPOINT;
 extern _Atomic(jl_svec_t*) jl_activated_entries JL_GLOBALLY_ROOTED; // the entries images activated (datatype.c)
 extern jl_genericmemory_t *jl_absence_sigs JL_GLOBALLY_ROOTED; // each set's absence signatures (datatype.c)
 extern jl_genericmemory_t *jl_func_set_methods JL_GLOBALLY_ROOTED; // each function's methods at sets (gf.c)

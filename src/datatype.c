@@ -392,6 +392,36 @@ JL_DLLEXPORT jl_value_t *jl_operation_sets_of(jl_value_t *ft)
         jl_eqtable_get(jl_operation_sets, key, (jl_value_t*)jl_emptysvec);
 }
 
+// The modules each image was built with, by the image's root module (compiler §7.1): what its code knows, whatever a session
+// loads beside it. Written at the image's load, under the world counter's lock; no image keeps it.
+jl_genericmemory_t *jl_image_deps JL_GLOBALLY_ROOTED = NULL;
+
+void jl_note_image_deps(jl_array_t *mods, jl_array_t *deps)
+{
+    if (jl_image_deps == NULL)
+        jl_image_deps = jl_alloc_memory_any(16);
+    for (size_t i = 0; i < jl_array_nrows(mods); i++)
+        jl_image_deps = jl_eqtable_put(jl_image_deps, jl_array_ptr_ref(mods, i), (jl_value_t*)deps, NULL);
+}
+
+// Whether the code of module `m` knows the module `of`: of its own package, or of one its image was built with (the system
+// image: of its own modules). Code of this session knows all that is loaded.
+JL_DLLEXPORT int jl_module_knows(jl_module_t *m, jl_module_t *of)
+{
+    m = jl_module_root(m);
+    of = jl_module_root(of);
+    if (m == of || !jl_object_in_image((jl_value_t*)m))
+        return 1;
+    jl_array_t *deps = jl_image_deps == NULL ? NULL : (jl_array_t*)jl_eqtable_get(jl_image_deps, (jl_value_t*)m, NULL);
+    if (deps == NULL)
+        return jl_object_in_image((jl_value_t*)of) &&
+            (jl_image_deps == NULL || jl_eqtable_get(jl_image_deps, (jl_value_t*)of, NULL) == NULL);
+    for (size_t i = 0; i < jl_array_nrows(deps); i++)
+        if (jl_array_ptr_ref(deps, i) == (jl_value_t*)of)
+            return 1;
+    return 0;
+}
+
 static void index_entry(jl_membership_t *en)
 {
     jl_array_t *nw = NULL;

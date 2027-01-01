@@ -564,6 +564,7 @@ JL_DLLEXPORT void jl_gc_scan_vm_specific_roots(RootsWorkClosure* closure)
     add_node_to_roots_buffer(closure, &buf, &len, jl_set_candidates); // the sets' candidates (datatype.c)
     add_node_to_roots_buffer(closure, &buf, &len, jl_set_entries); // the entries at each set (datatype.c)
     add_node_to_roots_buffer(closure, &buf, &len, jl_operation_sets); // the sets of each operation (datatype.c)
+    add_node_to_roots_buffer(closure, &buf, &len, jl_image_deps); // the modules each image was built with (datatype.c)
     add_node_to_roots_buffer(closure, &buf, &len, jl_atomic_load_relaxed(&jl_activated_entries)); // the entries images activated
     add_node_to_roots_buffer(closure, &buf, &len, jl_absence_sigs); // each set's absence signatures (datatype.c)
     add_node_to_roots_buffer(closure, &buf, &len, jl_func_set_methods); // each function's methods at sets (gf.c)

@@ -4711,6 +4711,7 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             size_t world = jl_atomic_load_relaxed(&jl_world_counter);
             if (new_methods || new_memberships)
                 world += 1;
+            jl_note_image_deps((jl_array_t*)restored, depmods);
             // the methods' insertion asks its questions about memberships in their world: the loading code runs
             // in an older one (`_require_world_age`), where the entries of the session and of the images loaded
             // since are not in force (compiler §4.11, §9)
