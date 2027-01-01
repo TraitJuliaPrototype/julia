@@ -281,6 +281,14 @@ shuffle(a::Union{NTuple, AbstractArray}) = shuffle(default_rng(), a)
 
 shuffle(r::AbstractRNG, a::Base.OneTo) = randperm(r, last(a))
 
+# what they return, for a check at an open item type (`base/declared.jl`)
+let T = TypeVar(:T)
+    for f in (shuffle, shuffle!)
+        Base._declare_base(f, (Vector{T},), Vector{T}, (T,), @__LINE__)
+        Base._declare_base(f, (AbstractRNG, Vector{T}), Vector{T}, (T,), @__LINE__)
+    end
+end
+
 ## randperm & randperm!
 
 """
