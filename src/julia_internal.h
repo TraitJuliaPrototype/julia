@@ -829,6 +829,8 @@ JL_DLLEXPORT jl_code_instance_t *jl_compile_method_internal(jl_method_instance_t
 #define JL_REACH_FACTS 1
 #define JL_REACH_RUNTIME 2
 JL_DLLEXPORT int jl_method_policy(jl_method_t *m) JL_NOTSAFEPOINT;
+int jl_method_run_policy(jl_method_t *m) JL_NOTSAFEPOINT;
+int jl_infers_trimmed_output(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_method_fully_typed(jl_method_t *m) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_method_asks_at_run(jl_method_t *m) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_compile_by_facts_all(void) JL_NOTSAFEPOINT;

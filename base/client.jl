@@ -578,7 +578,9 @@ function _start()
         if invokelatest(should_use_main_entrypoint) && !is_interactive
             main = invokelatest(getglobal, Main, :main)
             if Base.generating_output()
-                precompile(main, (typeof(ARGS),))
+                # (a trimmed build's script names its output's entries, and the output's code is inferred apart from the
+                # code of this process, compiler §7.6: nothing would read this)
+                JLOptions().trim == 0 && precompile(main, (typeof(ARGS),))
             else
                 ret = invokelatest(main, ARGS)
             end

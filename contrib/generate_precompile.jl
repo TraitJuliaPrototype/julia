@@ -45,6 +45,8 @@ precompile(Base.:(!=), (UInt16, Int))
 precompile(Base.:(!=), (UInt8, Int))
 precompile(Base.getproperty, (Base.Compiler.IRShow.LineInfoNode, Symbol))
 precompile(Tuple{Type{Pair{Base.Compiler.WorldRange, Core.Const}}, Any, Any})
+# the verifier of a trimmed build, whose process writes its report to a file
+precompile(Base.Compiler.verify_typeinf_trim, (IOStream, Vector{Any}, Bool))
 precompile(Base.Compiler.gethandler, (Base.Compiler.HandlerInfo{Base.Compiler.TryCatchFrame}, Int))
 precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:keep, :beside), Tuple{Base.Compiler.ClosedCheck, Vector{Any}}}, typeof(Base.Compiler.closed_check), Vector{Any}, UInt})
 precompile(Base.delete!, (Base.IdSet{Any}, Any))
@@ -68,6 +70,11 @@ precompile(Tuple{typeof(Base.getindex), Type{Pair{Base.PkgId, UInt128}}, Pair{Ba
 precompile(Tuple{typeof(Base.Compiler.ir_to_codeinf!), Base.Compiler.OptimizationState{Base.Compiler.NativeInterpreter}, Core.SimpleVector})
 # `Base.infer_return_type`'s inference, compiled: the trait library's member checks call it at a session's first member (E-301)
 precompile(Tuple{typeof(Base.Compiler.typeinf_type), Base.Compiler.NativeInterpreter, Core.MethodMatch})
+# what the checks at each package's load call
+precompile(Base._methods_by_ftype, (Any, Nothing, Int, UInt, Bool, Base.RefValue{UInt}, Base.RefValue{UInt}, Ptr{Int32}))
+precompile(Base.length, (Vector{Pair{Symbol, Any}},))
+precompile(Base.indexed_iterate, (Pair{Any, Bool}, Int))
+precompile(Base.indexed_iterate, (Pair{Any, Bool}, Int, Int))
 
 # LazyArtifacts (but more generally helpful)
 precompile(Tuple{Type{Base.Val{x} where x}, Module})
@@ -205,6 +212,8 @@ any(t->t[1].line > 1, [(LineNumberNode(2,:none), :(1+1))])
 
 # Code loading uses this
 sortperm(mtime.(readdir(".")), rev=true)
+# the ambiguities at a package's load
+Base.isambiguous(which(iseven, (Integer,)), which(iseven, (Real,)))
 # JLLWrappers uses these
 Dict{Base.UUID,Set{String}}()[Base.UUID("692b3bcd-3c85-4b1f-b108-f13ce0eb3210")] = Set{String}()
 get!(Set{String}, Dict{Base.UUID,Set{String}}(), Base.UUID("692b3bcd-3c85-4b1f-b108-f13ce0eb3210"))

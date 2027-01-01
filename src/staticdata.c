@@ -644,6 +644,8 @@ static jl_code_instance_t *trimmed_kept_code(jl_method_instance_t *mi, jl_code_i
             continue; // a check's (compiler §7.6), which no program reads
         if (ci->owner != jl_nothing || (jl_ci_policy(ci) & JL_CODE_OUTPUT))
             return ci;
+        if (jl_ci_policy(ci) & JL_CODE_FACTS)
+            continue; // the process's own: an output has no facts policy (compiler §2.6)
         jl_code_instance_t *out = jl_atomic_load_relaxed(&mi->cache);
         while (out != NULL && (out->owner != jl_nothing || jl_ci_policy(out) != (jl_ci_policy(ci) | JL_CODE_OUTPUT)))
             out = jl_atomic_load_relaxed(&out->next);
