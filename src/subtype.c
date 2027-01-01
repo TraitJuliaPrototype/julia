@@ -3984,8 +3984,8 @@ int jl_has_intersect_type_not_kind(jl_value_t *t)
     if (jl_is_datatype(t)) {
         if (((jl_datatype_t*)t)->name == jl_type_typename)
             return 1;
-        // a type value is a member of a set by an entry for Type{S}
-        if (((jl_datatype_t*)t)->name->open_set)
+        // a type value is a member of a set by an entry for Type{S}, and so of an intersection that names a set
+        if (((jl_datatype_t*)t)->name->open_set || jl_is_all_type(t))
             return 1;
     }
     return 0;
@@ -4040,10 +4040,10 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
                         }
                     }
                 }
-                else if (!((jl_datatype_t*)t2)->name->open_set) {
+                else if (!((jl_datatype_t*)t2)->name->open_set && !jl_is_all_type(t2)) {
                     return 0;
                 }
-                // a set: a type value is a member by an entry for Type{S}, below
+                // a set, or an intersection of sets: a type value is a member by an entry for Type{S}, below
             }
             if (jl_subtype(jl_typeof(x), t))
                 return 1;
