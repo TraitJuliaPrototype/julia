@@ -403,6 +403,15 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(partialsort,     (Vector{T}, Integer),                T,              (T,),   @__LINE__)
     _declare_base(repeat,          (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
     _declare_base(repeat,          (VecOrMat{T}, Integer, Integer),     Matrix{T},      (T,),   @__LINE__)
+    _declare_base(repeat,          (Matrix{T}, Integer),                Matrix{T},      (T,),   @__LINE__)
+    for f in (rotl90, rotr90, rot180)
+        _declare_base(f,           (Matrix{T},),                        Matrix{T},      (T,),   @__LINE__)
+    end
+    # (an item drawn, of the generator given first or the task's: `Random`'s methods)
+    _declare_base(rand,            (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(rand,            (Any, Vector{T}),                    T,              (T,),   @__LINE__)
+    _declare_base(rand,            (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
+    _declare_base(rand,            (Any, Vector{T}, Integer),           Vector{T},      (T,),   @__LINE__)
     _declare_base(reduce,          (typeof(vcat), Vector{Vector{T}}),   Vector{T},      (T,),   @__LINE__)
     _declare_base(reduce,          (typeof(hcat), Vector{Vector{T}}),   Matrix{T},      (T,),   @__LINE__)
     _declare_base(circshift,       (Array{T,N}, Any),                   Array{T,N},     (T, N), @__LINE__)
@@ -457,6 +466,7 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     for f in (unique, unique!)
         _declare_base(f,           (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
     end
+    _declare_base(unique,          (Set{T},),                           Vector{T},      (T,),   @__LINE__)
     for (fs, C) in (((union, intersect, setdiff, symdiff), Vector{T}), ((union, intersect, setdiff, symdiff), Set{T}), ((union!, intersect!, setdiff!, symdiff!), Vector{T}), ((union!, intersect!, setdiff!, symdiff!), Set{T})), f in fs
         _declare_base(f,           (C, Vararg{Union{Vector{T}, Set{T}}}), C,            (T,),   @__LINE__)
     end
