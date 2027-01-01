@@ -88,6 +88,7 @@ typedef struct jl_varbinding_t {
     // moved outside ours.
     jl_array_t *innervars;
     struct jl_varbinding_t *prev;
+    int8_t given; // its value met the bounds because a type made with it exists (meets_by_making); asked at any other place
 } jl_varbinding_t;
 
 typedef struct jl_ivarbinding_t {
@@ -127,6 +128,10 @@ typedef struct jl_stenv_t {
     // set only where the entry's instance meets it parameter by parameter, so two instances of one set
     // that differ in an input do not meet there as two sets do (compiler §4.9)
     int entryinst;
+    // while a variable is compared with a parameter of a type whose making asked an open set: that type, and the
+    // parameter's place (made_bound)
+    jl_datatype_t *made;
+    size_t made_at;
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -878,6 +883,98 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
 
 static int reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e);
 
+// A type is under its own wrapper, whatever met the wrapper's bounds -----------------------------
+// `W{Int,M}`, of `struct W{P, X<:Marked}`, exists because M met the bound when the type was made. So the bound is met for it
+// in every world, by the declared types too, also after M has left the set: what is under the wrapper's own bound is given,
+// and no membership is asked. A bound that is tighter than the wrapper's own is asked as any other.
+
+// The bound that the wrapper of `t` puts on its parameter `i` (the upper or the lower), at the parameters of `t`; NULL where
+// it asks no open set, and where making `t` did not ask it: a free variable in the parameter or in the bound.
+static jl_value_t *made_bound(jl_datatype_t *t, size_t i, int upper)
+{
+    jl_value_t *w = t->name->wrapper, *p = jl_tparam(t, i);
+    for (size_t j = 0; j < i; j++)
+        w = ((jl_unionall_t*)w)->body;
+    jl_value_t *b = upper ? ((jl_unionall_t*)w)->var->ub : ((jl_unionall_t*)w)->var->lb;
+    if (b == (upper ? (jl_value_t*)jl_any_type : jl_bottom_type) || !jl_is_type(p) || jl_has_free_typevars(p))
+        return NULL;
+    JL_GC_PUSH1(&b);
+    w = t->name->wrapper;
+    for (size_t j = 0; j < i && b != NULL; j++) { // a bound that names the parameters before it
+        jl_tvar_t *v = ((jl_unionall_t*)w)->var;
+        if (jl_has_typevar(b, v))
+            b = jl_substitute_var_nothrow(b, v, jl_tparam(t, j), 1);
+        w = ((jl_unionall_t*)w)->body;
+    }
+    JL_GC_POP();
+    return b != NULL && !jl_has_free_typevars(b) && (jl_has_open_set_in(b) || jl_has_open_set_in(p)) ? b : NULL;
+}
+
+// Questions by the declared types: no membership entry is in force in world 1, since each is declared in a later one. The
+// could-join mode is off for them: it asks what could join, they what holds without a membership.
+typedef struct { size_t world; int could; } jl_declared_t;
+static jl_declared_t declared_begin(void) JL_NOTSAFEPOINT
+{
+    int could = jl_set_membership_could(0);
+    jl_declared_t last = {jl_set_membership_query_world(1), could};
+    return last;
+}
+static void declared_end(jl_declared_t last) JL_NOTSAFEPOINT
+{
+    jl_set_membership_query_world(last.world);
+    if (last.could)
+        jl_set_membership_could(1);
+}
+
+static int subtype_ccheck_declared(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_varbinding_t *vb)
+{
+    if (x == y)
+        return 1;
+    jl_declared_t last = declared_begin();
+    int sub = subtype_ccheck(x, y, e, vb);
+    declared_end(last);
+    return sub;
+}
+
+// The variable of `vb` is compared with `x`, the parameter `i` of `t`: whether its bounds hold, each given by `t` or asked,
+// one of them given. Then the variable is `x`.
+static int meets_by_making(jl_varbinding_t *vb, jl_value_t *x, jl_datatype_t *t, size_t i, jl_stenv_t *e)
+{
+    if (vb->ub == (jl_value_t*)jl_any_type && vb->lb == jl_bottom_type)
+        return 0; // (no bound is asked)
+    jl_value_t *ub = NULL, *lb = NULL;
+    JL_GC_PUSH2(&ub, &lb);
+    ub = made_bound(t, i, 1);
+    lb = made_bound(t, i, 0);
+    int ans = 0;
+    if (ub == vb->ub && vb->lb == jl_bottom_type) { // (the wrapper's own variable)
+        ans = 1;
+    }
+    else if (ub != NULL || lb != NULL) {
+        jl_savedenv_t se; // (a question at a bound that names other variables binds them)
+        save_env(e, &se, 1);
+        int gu = ub != NULL && subtype_ccheck_declared(ub, vb->ub, e, vb);
+        int gl = lb != NULL && vb->lb != jl_bottom_type && subtype_ccheck_declared(vb->lb, lb, e, vb);
+        ans = (gu || gl) && (gu || subtype_ccheck(x, vb->ub, e, vb)) && (gl || subtype_ccheck(vb->lb, x, e, vb));
+        if (!ans)
+            restore_env(e, &se, 1);
+        free_env(&se);
+    }
+    if (ans) {
+        vb->lb = vb->ub = x;
+        vb->given = !e->intersection;
+    }
+    JL_GC_POP();
+    return ans;
+}
+
+// A value of the variable, or a parameter of a type that asks less, says nothing of the variable's own bounds
+// (`Tuple{W{Int,X}, X} where X<:Marked`): they are asked there, whichever place the walk meets first.
+static int given_holds(jl_varbinding_t *vb, jl_stenv_t *e)
+{
+    return !vb->given || (subtype_ccheck(vb->ub, vb->var->ub, e, vb) && subtype_ccheck(vb->var->lb, vb->lb, e, vb));
+}
+
 // check that type var `b` is <: `a`, and update b's upper bound.
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int param)
 {
@@ -932,6 +1029,8 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int param)
         return 0;
     if (!bb->existential)  // check ∀b . b>:a
         return subtype_left_var(a, bb->lb, e, param);
+    if (!given_holds(bb, e))
+        return 0;
     if (bb->lb == a)
         return 1;
     if (!((bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(a, bb->ub, e, bb)))
@@ -2159,18 +2258,14 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
 }
 
 // Subtyping by declared supertypes and parameters alone, for normal forms (compiler §4.9) and for what must hold
-// whatever joins or leaves a set (compiler §5.5): no membership entry is live in world 1, since each is declared in a
-// later one. The could-join mode is off for the question: it asks what could join, this what holds without a membership.
+// whatever joins or leaves a set (compiler §5.5).
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 {
     if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
         return jl_subtype(a, b);
-    int could = jl_set_membership_could(0);
-    size_t last = jl_set_membership_query_world(1);
+    jl_declared_t last = declared_begin();
     int r = jl_subtype(a, b);
-    jl_set_membership_query_world(last);
-    if (could)
-        jl_set_membership_could(1);
+    declared_end(last);
     return r;
 }
 
@@ -2267,6 +2362,8 @@ JL_DLLEXPORT int jl_could_join(jl_value_t *S, jl_value_t *X)
 JL_DLLEXPORT int jl_subtype_via_membership(jl_value_t *S, jl_value_t *X)
 {
     if (S == jl_bottom_type || X == (jl_value_t*)jl_any_type)
+        return 0;
+    if (jl_subtype_declared(S, X))
         return 0;
     jl_value_t *su = jl_unwrap_unionall(S);
     jl_value_t *xu = jl_unwrap_unionall(X);
@@ -2863,14 +2960,17 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int param)
         if (xd->name == jl_tuple_typename)
             return subtype_tuple(xd, yd, e, param);
         size_t i, np = jl_nparams(xd);
-        int ans = 1;
+        int ans = 1, made = xd->applies_open_bounds;
         e->invdepth++;
         for (i=0; i < np; i++) {
             jl_value_t *xi = jl_tparam(xd, i), *yi = jl_tparam(yd, i);
+            e->made = made && jl_is_typevar(yi) ? xd : NULL;
+            e->made_at = i;
             if (!(xi == yi || forall_exists_equal(xi, yi, e))) {
                 ans = 0; break;
             }
         }
+        e->made = NULL;
         e->invdepth--;
         return ans;
     }
@@ -3021,6 +3121,8 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     jl_varbinding_t *vb = lookup(e, v);
     if (e->intersection && vb != NULL && vb->lb == vb->ub && jl_is_typevar(vb->lb))
         return equal_var((jl_tvar_t *)vb->lb, x, e);
+    jl_datatype_t *made = e->made; // (for this variable: a question on the way is about another)
+    e->made = NULL;
     // an invariant position met before gave the variable its one value: another one asks for the same declared type
     int fixed = vb != NULL && vb->existential && !e->intersection && vb->occurs_inv && obviously_egal(vb->lb, vb->ub);
     record_var_occurrence(vb, e, 2);
@@ -3031,10 +3133,14 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
     if (!vb->existential)
         return local_forall_exists_subtype(x, vb->lb, e, 2, !jl_has_free_typevars(x)) &&
                local_forall_exists_subtype(vb->ub, x, e, 0, 0);
+    if (made == NULL && !given_holds(vb, e))
+        return 0;
     if (vb->lb == x)
         return var_lt(v, x, e, 0);
     if (fixed && (jl_has_open_set_in(x) || jl_has_open_set_in(vb->ub)) && !jl_has_free_typevars(x) && !jl_has_free_typevars(vb->ub))
         return jl_types_equal(vb->ub, x);
+    if (made != NULL && !fixed && meets_by_making(vb, x, made, e->made_at, e))
+        return 1;
     if (!subtype_ccheck(x, vb->ub, e, vb))
         return 0;
     jl_value_t *lb = simple_join(vb->lb, x);
@@ -3110,6 +3216,7 @@ static int forall_exists_equal_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
         // Avoid duplicated `<:` check between adjacent `var_gt` and `var_lt`
         return equal_var((jl_tvar_t *)y, x, e);
     }
+    e->made = NULL;
 
     jl_saved_unionstate_t oldLunions; push_unionstate(&oldLunions, &e->Lunions);
 
@@ -3189,6 +3296,8 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->noentry = 0;
     e->noentry_depth = 0;
     e->entryinst = 0;
+    e->made = NULL;
+    e->made_at = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -3487,7 +3596,8 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
                 jl_value_t *b = jl_tparam(y, i);
                 if (iscov || jl_is_typevar(b)) {
                     if (obvious_subtype(a, b, y0, subtype)) {
-                        if (!*subtype)
+                        // (a bound of `b` at an open set may be given by `x`: the walk asks it)
+                        if (!*subtype && (iscov || !((jl_datatype_t*)x)->applies_open_bounds || made_bound((jl_datatype_t*)x, i, 1) == NULL))
                             return 1;
                         if (jl_has_free_typevars(b)) // b is actually more constrained that this
                             uncertain = 1;
@@ -4181,6 +4291,23 @@ static int check_unsat_bound(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTS
 
 static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_value_t *ylb, jl_value_t *yub, jl_stenv_t *e, int flip);
 
+// `a` is the parameter `i` of `t`: whether the bounds of the variable it meets are given by `t` (meets_by_making)
+static int intersect_given_ccheck(jl_varbinding_t *bb, jl_value_t *a, jl_datatype_t *t, size_t i, jl_stenv_t *e, int flip)
+{
+    jl_value_t *ub = NULL, *lb = NULL;
+    JL_GC_PUSH2(&ub, &lb);
+    ub = made_bound(t, i, 1);
+    lb = made_bound(t, i, 0);
+    int ans = 0;
+    if (ub != NULL || lb != NULL) {
+        jl_declared_t last = declared_begin();
+        ans = intersect_var_ccheck_in_env(bb->lb, bb->ub, ub != NULL ? ub : a, lb != NULL ? lb : a, e, flip);
+        declared_end(last);
+    }
+    JL_GC_POP();
+    return ans;
+}
+
 static jl_value_t *intersect_var_(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int8_t R, int param);
 
 // a variable meets a type: its bounds are subtype questions, so memberships count there, also
@@ -4205,6 +4332,8 @@ static jl_value_t *intersect_var_(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, in
         return a;
     if (bb->lb == bb->ub && jl_is_typevar(bb->lb))
         return R ? intersect(a, bb->lb, e, param) : intersect(bb->lb, a, e, param);
+    jl_datatype_t *made = e->made; // (for this variable: a question on the way is about another)
+    e->made = NULL;
     if (!jl_is_type(a) && !jl_is_typevar(a))
         return set_var_to_const(bb, a, e, R);
     if (param == 2) {
@@ -4213,6 +4342,8 @@ static jl_value_t *intersect_var_(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, in
         if (!jl_has_free_typevars(a)) {
             if (R) flip_offset(e);
             int ccheck = intersect_var_ccheck_in_env(bb->lb, bb->ub, a, a, e, !R);
+            if (!ccheck && made != NULL)
+                ccheck = intersect_given_ccheck(bb, a, made, e->made_at, e, !R);
             if (R) flip_offset(e);
             if (!ccheck) {
                 JL_GC_POP();
@@ -5875,7 +6006,12 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int pa
             int isx = 1, isy = 1; // try to reuse the object x or y as res whenever we can (e.g. when it is the supertype) instead of allocating a copy
             for (i = 0; i < np; i++) {
                 jl_value_t *xi = jl_tparam(xd, i), *yi = jl_tparam(yd, i);
+                // (where a variable meets a parameter of the other type)
+                jl_datatype_t *t = jl_is_typevar(yi) ? xd : jl_is_typevar(xi) ? yd : NULL;
+                e->made = t != NULL && t->applies_open_bounds ? t : NULL;
+                e->made_at = i;
                 jl_value_t *ii = intersect_invariant(xi, yi, e);
+                e->made = NULL;
                 if (ii == NULL)
                     break;
                 isx = isx && ii == xi;
@@ -5913,12 +6049,14 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int pa
                 else if (isy)
                     res = y;
                 else {
+                    int last = jl_set_making_fields(1); // (the meet rests on no membership: meet_substitute)
                     JL_TRY {
                         res = jl_apply_type(xd->name->wrapper, newparams, np);
                     }
                     JL_CATCH {
                         res = jl_bottom_type;
                     }
+                    jl_set_making_fields(last);
                 }
             }
             JL_GC_POP();
