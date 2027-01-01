@@ -611,7 +611,6 @@ JL_CALLABLE(jl_f__declared_result)
     JL_TYPECHK(_declared_result, type, args[1]);
     if (jl_isa(args[0], args[1]))
         return args[0];
-    jl_value_t *ctx = NULL;
     jl_value_t **argv;
     JL_GC_PUSHARGS(argv, 5);
     jl_task_t *ct = jl_current_task;
@@ -629,8 +628,9 @@ JL_CALLABLE(jl_f__declared_result)
         argv[4] = NULL;
     }
     ct->world_age = last_age;
-    ctx = argv[4] != NULL ? argv[4] : jl_cstr_to_string("");
-    argv[0] = jl_new_struct(jl_typeerror_type, jl_symbol("declared"), ctx, args[1], args[0]);
+    if (argv[4] == NULL)
+        argv[4] = jl_cstr_to_string("");
+    argv[0] = jl_new_struct(jl_typeerror_type, jl_symbol("declared"), argv[4], args[1], args[0]);
     jl_throw(argv[0]);
 }
 

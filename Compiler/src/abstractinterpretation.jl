@@ -292,7 +292,7 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
         r = operation_entry_result(e, atype)
         if r === nothing
             # no member's call in this world: code that a membership would give the test records the pairs (compiler §4.8)
-            closed || (!has_free_typevars(e[3]) && T <: e[3]) || meet_relied(atype, each_position(e[2]), sv)
+            closed || (!has_free_typevars(e[3]) && T <: e[3] && !positive_fold_blocked(T, e[3], sv)) || meet_relied(atype, each_position(e[2]), sv)
             continue
         end
         (r === Any || (T <: r && !positive_fold_blocked(T, r, sv))) && continue
@@ -310,8 +310,9 @@ end
 module_knows(m::Module, of::Module) = ccall(:jl_module_knows, Cint, (Any, Any), m, of) != 0
 # the types of the call a statement makes, its function's first, where a set declares it: of a splat, the call inference resolved it to
 function kept_call_type(argtypes::Vector{Any}, @nospecialize(info))
-    if info isa ApplyCallInfo
-        info = info.call
+    if info isa UnionSplitApplyCallInfo
+        length(info.infos) == 1 || return nothing
+        info = info.infos[1].call
         info isa ConstCallInfo && (info = info.call)
         return info isa MethodMatchInfo ? info.atype : nothing
     end
@@ -347,7 +348,7 @@ marked_self(@nospecialize(p)) = p isa DataType && p.name === Type.body.name && !
 #   values known only by the set may be two members (`x::IntegerLike + y::IntegerLike`), and so may a stand-in and
 #   another value of the set (`a + b` with `b` known only by it), so no same-type entry applies to them;
 # - a `Self` result at a stand-in is the stand-in (`one(a)`, `a + b` at one variable); at a set's value, the set.
-# An operation at the type (`zero(::Type{Self})`) applies at a stand-in's type or a member's, not at a set's.
+# An operation at the type (`zero(::Type{Self})`) applies at a stand-in's type or a member's, not at a set's or its box's.
 function operation_entry_result(e::SimpleVector, @nospecialize(atype))
     sig = e[2]
     atype <: sig || return nothing
@@ -366,12 +367,13 @@ function operation_entry_result(e::SimpleVector, @nospecialize(atype))
         mark & (1 << i) == 0 && continue
         p = ps[i+1]
         isvarargtype(p) && return nothing
-        istype = p isa DataType && p.name === Type.body.name
+        u = unwrap_unionall(p)
+        istype = u isa DataType && u.name === Type.body.name
         q = marked_self(p)
         nmarked += 1
         standin_set(q) !== nothing && (standin = true)
-        # (a type value at a set's own type, `zero(IntegerLike)`: no member's)
-        istype && !isconcretetype(q) && standin_set(q) === nothing && return nothing
+        # (a type value at a set's own type, `zero(IntegerLike)`, at its box's, or known by a bound only: no member's)
+        istype && standin_set(q) === nothing && (!isconcretetype(q) || (q::DataType).name === KEPT_DYNAMIC_NAME) && return nothing
         S === nothing ? (S = q) : (q === S || (one_type = false))
     end
     S === nothing && return r
