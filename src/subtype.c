@@ -1832,6 +1832,13 @@ int jl_membership_holds_at(jl_value_t *x, jl_value_t *y, size_t world)
     return ans;
 }
 
+// The next type above `d` whose TypeName may hold an entry for what is under it, or NULL. `Any` is under no set, and holds the
+// entries of its type value (`Type{Any}`): a walk meets them where it starts at `Any`, a parameter.
+static jl_datatype_t *next_with_entries(jl_datatype_t *d) JL_NOTSAFEPOINT
+{
+    return d == jl_any_type || d->super == jl_any_type ? NULL : d->super;
+}
+
 // The world range over which the memberships that a question about t can read
 // are what they are in `world`: each entry on a TypeName reachable from t, through
 // parameters, supertypes and entries' instances, narrows [*lo, *hi] to the worlds
@@ -1862,7 +1869,7 @@ static int membership_range_visit(jl_value_t *t, size_t world, size_t *lo, size_
     int found = 0;
     for (size_t i = 0; i < jl_nparams(dt); i++)
         found |= membership_range_visit(jl_tparam(dt, i), world, lo, hi, seen);
-    for (jl_datatype_t *d = dt; d != NULL && d != jl_any_type; d = d->super) {
+    for (jl_datatype_t *d = dt; d != NULL; d = next_with_entries(d)) {
         size_t i;
         for (i = 0; i < seen->len; i++)
             if (seen->items[i] == d->name)
@@ -1914,7 +1921,7 @@ JL_DLLEXPORT int jl_type_has_memberships(jl_value_t *t) JL_NOTSAFEPOINT
         return jl_type_has_memberships(((jl_vararg_t*)t)->T);
     if (!jl_is_datatype(t))
         return 0;
-    for (jl_datatype_t *d = (jl_datatype_t*)t; d != NULL && d != jl_any_type; d = d->super)
+    for (jl_datatype_t *d = (jl_datatype_t*)t; d != NULL; d = next_with_entries(d))
         if (jl_svec_len(jl_typename_memberships(d->name)) != 0)
             return 1;
     for (size_t i = 0; i < jl_nparams(t); i++)
@@ -2160,7 +2167,7 @@ static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *t
     jl_datatype_t *dt = (jl_datatype_t*)t;
     for (size_t i = 0; i < jl_nparams(dt); i++)
         membership_entries_visit(jl_tparam(dt, i), world, targets, out, seen);
-    for (jl_datatype_t *d = dt; d != NULL && d != jl_any_type; d = d->super) {
+    for (jl_datatype_t *d = dt; d != NULL; d = next_with_entries(d)) {
         size_t i;
         for (i = 0; i < seen->len; i++)
             if (seen->items[i] == d->name)
@@ -2331,18 +2338,11 @@ JL_DLLEXPORT int jl_could_join(jl_value_t *S, jl_value_t *X)
     if (!jl_is_datatype(su) || !jl_is_datatype(xu))
         return 1; // unknown shapes are conservative
     jl_datatype_t *sud = (jl_datatype_t*)su, *xud = (jl_datatype_t*)xu;
-    if (jl_is_type_type(su) && xud->name->open_set) {
-        // Type{S} joins a set X exactly when S does (the induced entry, §2.8); against any other
-        // type (`Type{<:X}`) the parameters are compared below
-        jl_value_t *tp0 = jl_tparam0((jl_datatype_t*)su);
-        if (jl_is_datatype(tp0) && !jl_has_free_typevars(tp0))
-            return jl_could_join(tp0, X);
-    }
     if (xud->name->open_set && sud->name != xud->name) {
         if (sud->name == jl_datatype_type->name || sud->name == jl_type_typename ||
             sud->name == jl_unionall_type->name || sud->name == jl_uniontype_type->name)
             return 1; // type objects of every kind (`Dict` is a UnionAll): a later entry for Type{S}
-                      // answers (compiler §4.10)
+                      // answers, whether S itself could join or not (`Type{X}` in X; compiler §4.10)
         // a differently-headed S could join the family later unless it is a Core kind
         return !sud->name->never_member;
     }
