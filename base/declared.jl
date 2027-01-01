@@ -196,7 +196,10 @@ _declare_base(ndims,       (Any,),             Int,     (), @__LINE__)
 _declare_base(eltype,      (Any,),             Type,    (), @__LINE__)
 _declare_base(nonmissingtype, (Type,),         Type,    (), @__LINE__)
 _declare_base(isbitstype,  (Any,),             Bool,    (), @__LINE__)
-_declare_base(sizeof,      (Type,),            Int,     (), @__LINE__)
+_declare_base(sizeof,      (Any,),             Int,     (), @__LINE__)
+for f in (isbits, ismutable, isconcretetype, isabstracttype, isstructtype)
+    _declare_base(f,       (Any,),             Bool,    (), @__LINE__)
+end
 _declare_base(allunique,   (Any,),             Bool,    (), @__LINE__)
 _declare_base(allequal,    (Any,),             Bool,    (), @__LINE__)
 _declare_base(objectid,    (Any,),             UInt,    (), @__LINE__)
@@ -312,7 +315,14 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(push!,           (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
     _declare_base(pushfirst!,      (Vector{T}, T, Vararg{T}),           Vector{T},      (T,),   @__LINE__)
     _declare_base(insert!,         (Vector{T}, Integer, T),             Vector{T},      (T,),   @__LINE__)
-    _declare_base(append!,         (Vector{T}, Vector{T}),              Vector{T},      (T,),   @__LINE__)
+    for f in (append!, prepend!)
+        _declare_base(f,           (Vector{T}, Vector{T}),              Vector{T},      (T,),   @__LINE__)
+    end
+    _declare_base(keepat!,         (Vector{T}, Any),                    Vector{T},      (T,),   @__LINE__)
+    _declare_base(popat!,          (Vector{T}, Integer),                T,              (T,),   @__LINE__)
+    _declare_base(copy!,           (Array{T,N}, Array{T}),              Array{T,N},     (T, N), @__LINE__)
+    _declare_base(empty,           (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(replace,         (Vector{T}, Vararg{Pair{T,T}}),      Vector{T},      (T,),   @__LINE__)
     _declare_base(pop!,            (Vector{T},),                        T,              (T,),   @__LINE__)
     _declare_base(popfirst!,       (Vector{T},),                        T,              (T,),   @__LINE__)
     _declare_base(deleteat!,       (Vector{T}, Any),                    Vector{T},      (T,),   @__LINE__)
@@ -326,15 +336,25 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(hcat,            (VecOrMat{T}, Vararg{VecOrMat{T}}),  Matrix{T},      (T,),   @__LINE__)
     _declare_base(permutedims,     (VecOrMat{T},),                      Matrix{T},      (T,),   @__LINE__)
     _declare_base(vec,             (Array{T},),                         Vector{T},      (T,),   @__LINE__)
-    _declare_base(reverse,         (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    _declare_base(reverse,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__, NamedTuple{(:dims,), Tuple{Union{Colon, Integer, Tuple{Vararg{Integer}}}}})
+    _declare_base(reverse!,        (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__, NamedTuple{(:dims,), Tuple{Union{Colon, Integer, Tuple{Vararg{Integer}}}}})
+    for f in (reverse, reverse!)
+        _declare_base(f,           (Vector{T}, Integer, Vararg{Integer}), Vector{T},    (T,),   @__LINE__)
+    end
     _declare_base(identity,        (T,),                                T,              (T,),   @__LINE__)
     _declare_base(deepcopy,        (T,),                                T,              (T,),   @__LINE__)
     for f in (zeros, ones)
         _declare_base(f,           (Type{T}, Integer),                  Vector{T},      (T,),   @__LINE__)
         _declare_base(f,           (Type{T}, Integer, Integer),         Matrix{T},      (T,),   @__LINE__)
+        _declare_base(f,           (Type{T}, NTuple{N, Integer}),       Array{T,N},     (T, N), @__LINE__)
     end
     _declare_base(getindex,        (Array{T,N}, Vararg{Index}),         T,              (T, N), @__LINE__)
-    _declare_base(getindex,        (Vector{T}, Some),                   Vector{T},      (T,),   @__LINE__)
+    # (a part: a dimension for each index that is no number)
+    for n in 1:3, k in 1:2^n-1
+        at = ntuple(j -> (k >> (j - 1)) & 1 == 1 ? Some : Integer, n)
+        _declare_base(getindex,    (Array{T}, at...),                   Array{T, count_ones(k)}, (T,), @__LINE__)
+        _declare_base(setindex!,   (Array{T,N}, Array{T}, at...),       Array{T,N},     (T, N), @__LINE__)
+    end
     _declare_base(setindex!,       (Array{T,N}, T, Vararg{Index}),      Array{T,N},     (T, N), @__LINE__)
     _declare_base(iterate,         (Array{T,N},),                       Union{Nothing, Tuple{T, Int}}, (T, N), @__LINE__)
     _declare_base(iterate,         (Array{T,N}, Int),                   Union{Nothing, Tuple{T, Int}}, (T, N), @__LINE__)
@@ -348,7 +368,22 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(last,            (AbstractArray{T,N},),               T,              (T, N), @__LINE__)
     _declare_base(lastindex,       (Array,),                            Int,            (),     @__LINE__)
     _declare_base(eachindex,       (Array,),                            OneTo{Int},     (),     @__LINE__)
+    _declare_base(axes,            (Array{T,N},),                       NTuple{N, OneTo{Int}}, (T, N), @__LINE__)
+    _declare_base(axes,            (Array, Integer),                    OneTo{Int},     (),     @__LINE__)
+    for f in (firstindex, lastindex)
+        _declare_base(f,           (Array, Integer),                    Int,            (),     @__LINE__)
+    end
+    _declare_base(keys,            (Vector,),                           LinearIndices{1, Tuple{OneTo{Int}}}, (), @__LINE__)
+    _declare_base(keys,            (Matrix,),                           CartesianIndices{2, NTuple{2, OneTo{Int}}}, (), @__LINE__)
+    _declare_base(CartesianIndices, (Array{T,N},),                      CartesianIndices{N, NTuple{N, OneTo{Int}}}, (T, N), @__LINE__)
+    for (A, R) in ((Array, Array{T,N}), (Vector, Vector{T}), (Matrix, Matrix{T}))
+        _declare_base(A,           (R,),                                R,              A === Array ? (T, N) : (T,), @__LINE__)
+    end
     _declare_base(similar,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
+    _declare_base(similar,         (Array{T,N}, Type{D}),               Array{D,N},     (T, N, D), @__LINE__)
+    for (A, R, v) in ((Array{T}, T, T), (Array, D, D)), (ds, n) in (((Integer,), 1), ((Integer, Integer), 2), ((NTuple{N, Int},), N))
+        _declare_base(similar,     (A, (R === T ? () : (Type{D},))..., ds...), Array{R,n}, n === N ? (v, N) : (v,), @__LINE__)
+    end
     _declare_base(LinearIndices,   (Array{T,N},),                       LinearIndices{N, NTuple{N, OneTo{Int}}}, (T, N), @__LINE__)
     _declare_base(eachindex,       (Array, Array, Vararg{Array}),       OneTo{Int},     (),     @__LINE__)
     _declare_base(firstindex,      (Array,),                            Int,            (),     @__LINE__)
@@ -365,6 +400,9 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(sort!,           (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
     _declare_base(partialsort,     (Vector{T}, Integer),                T,              (T,),   @__LINE__)
     _declare_base(repeat,          (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
+    _declare_base(repeat,          (VecOrMat{T}, Integer, Integer),     Matrix{T},      (T,),   @__LINE__)
+    _declare_base(reduce,          (typeof(vcat), Vector{Vector{T}}),   Vector{T},      (T,),   @__LINE__)
+    _declare_base(reduce,          (typeof(hcat), Vector{Vector{T}}),   Matrix{T},      (T,),   @__LINE__)
     _declare_base(circshift,       (Array{T,N}, Any),                   Array{T,N},     (T, N), @__LINE__)
     _declare_base(reshape,         (Array{T}, Integer),                 Vector{T},      (T,),   @__LINE__)
     _declare_base(reshape,         (Array{T}, Colon),                   Vector{T},      (T,),   @__LINE__)
@@ -377,24 +415,60 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     for f in (findmax, findmin)
         _declare_base(f,           (Vector{T},),                        Tuple{T, Int},  (T,),   @__LINE__)
     end
-    # a part of a vector, seen in place
-    let S = SubArray{T, 1, Vector{T}, Tuple{UnitRange{Int}}, true}
-        _declare_base(view,        (Vector{T}, UnitRange{Int}),         S,              (T,),   @__LINE__)
-        _declare_base(getindex,    (S, Integer),                        T,              (T,),   @__LINE__)
-        _declare_base(setindex!,   (S, T, Integer),                     S,              (T,),   @__LINE__)
-        _declare_base(length,      (S,),                                Int,            (T,),   @__LINE__)
-        _declare_base(size,        (S,),                                Tuple{Int},     (T,),   @__LINE__)
-        _declare_base(eachindex,   (S,),                                OneTo{Int},     (T,),   @__LINE__)
-        _declare_base(lastindex,   (S,),                                Int,            (T,),   @__LINE__)
-        _declare_base(iterate,     (S,),                                Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
-        _declare_base(iterate,     (S, Int),                           Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
+    # a part of an array, seen in place, its items at equal steps
+    let I = TypeVar(:I), P = TypeVar(:P, Array{T}), S = SubArray{T, N, P, I, true}, vs = (T, N, P, I), O = Slice{OneTo{Int}}, U = UnitRange{Int}
+        for (C, at, d) in ((Vector{T}, (U,), 1), (Vector{T}, (Colon,), 1), (Matrix{T}, (Colon, Int), 1), (Matrix{T}, (Int, Colon), 1), (Matrix{T}, (U, Int), 1), (Matrix{T}, (Int, U), 1), (Matrix{T}, (Colon, U), 2))
+            _declare_base(view,    (C, at...),                          SubArray{T, d, C, Tuple{Any[i === Colon ? O : i for i in at]...}, true}, (T,), @__LINE__)
+        end
+        _declare_base(getindex,    (S, Vararg{Integer}),                T,              vs,     @__LINE__)
+        _declare_base(setindex!,   (S, T, Vararg{Integer}),             S,              vs,     @__LINE__)
+        for f in (length, firstindex, lastindex)
+            _declare_base(f,       (S,),                                Int,            vs,     @__LINE__)
+        end
+        _declare_base(size,        (S,),                                NTuple{N, Int}, vs,     @__LINE__)
+        _declare_base(axes,        (S,),                                NTuple{N, OneTo{Int}}, vs, @__LINE__)
+        _declare_base(axes,        (S, Integer),                        OneTo{Int},     vs,     @__LINE__)
+        _declare_base(eachindex,   (S,),                                OneTo{Int},     vs,     @__LINE__)
+        _declare_base(copy,        (S,),                                Array{T,N},     vs,     @__LINE__)
+        _declare_base(_array_for,  (Type{D}, S, HasShape{N}),           Array{D,N},     (vs..., D), @__LINE__)
+        for state in ((), (Int,))
+            _declare_base(iterate, (S, state...),                       Union{Nothing, Tuple{T, Int}}, vs, @__LINE__)
+        end
+        # an array's columns and rows, and the parts of a vector, each seen in place
+        for (f, at, X) in ((eachcol, Tuple{O, Int}, ColumnSlices), (eachrow, Tuple{Int, O}, RowSlices))
+            C = X{Matrix{T}, Tuple{OneTo{Int}}, SubArray{T, 1, Matrix{T}, at, true}}
+            _declare_base(f,       (Matrix{T},),                        C,              (T,),   @__LINE__)
+            _declare_base(length,  (C,),                                Int,            (T,),   @__LINE__)
+            _declare_base(_array_for, (Type{D}, C, HasShape{1}),        Vector{D},      (T, D), @__LINE__)
+            for state in ((), (Tuple{OneTo{Int}, Int},))
+                _declare_base(iterate, (C, state...),                   Union{Nothing, Tuple{SubArray{T, 1, Matrix{T}, at, true}, Tuple{OneTo{Int}, Int}}}, (T,), @__LINE__)
+            end
+        end
+        let C = Iterators.PartitionIterator{Vector{T}}
+            _declare_base(Iterators.partition, (Vector{T}, Integer),    C,              (T,),   @__LINE__)
+            _declare_base(length,  (C,),                                Int,            (T,),   @__LINE__)
+            for state in ((), (Int,))
+                _declare_base(iterate, (C, state...),                   Union{Nothing, Tuple{SubArray{T, 1, Vector{T}, Tuple{U}, true}, Int}}, (T,), @__LINE__)
+            end
+        end
     end
     for f in (unique, unique!)
         _declare_base(f,           (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
     end
-    for f in (union, intersect, setdiff)
-        _declare_base(f,           (Vector{T}, Vararg{Vector{T}}),      Vector{T},      (T,),   @__LINE__)
+    for (fs, C) in (((union, intersect, setdiff, symdiff), Vector{T}), ((union, intersect, setdiff, symdiff), Set{T}), ((union!, intersect!, setdiff!, symdiff!), Vector{T}), ((union!, intersect!, setdiff!, symdiff!), Set{T})), f in fs
+        _declare_base(f,           (C, Vararg{Union{Vector{T}, Set{T}}}), C,            (T,),   @__LINE__)
     end
+    # (whether the items of one are in the other: compared by `in`, each answer a `Bool`)
+    for f in (issubset, ⊇, ⊈, ⊉, ⊊, ⊋, issetequal, isdisjoint)
+        _declare_base(f,           (Union{Array, Set, KeySet}, Union{Array, Set, KeySet}), Bool, (), @__LINE__)
+    end
+    for (C, vs) in ((Vector{T}, (T,)), (Set{T}, (T,)), (Dict{K,V}, (K, V)))
+        _declare_base(sizehint!,   (C, Integer),                        C,              vs,     @__LINE__)
+    end
+    # a pair
+    _declare_base(first,           (Pair{K,V},),                        K,              (K, V), @__LINE__)
+    _declare_base(last,            (Pair{K,V},),                        V,              (K, V), @__LINE__)
+    _declare_base(reverse,         (Pair{K,V},),                        Pair{V,K},      (K, V), @__LINE__)
     for f in (first, last)
         _declare_base(f,           (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
     end
@@ -426,7 +500,18 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(iterate,         (Dict{K,V},),                        Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
     _declare_base(iterate,         (Dict{K,V}, Int),                    Union{Nothing, Tuple{Pair{K,V}, Int}}, (K, V), @__LINE__)
     _declare_base(copy,            (Dict{K,V},),                        Dict{K,V},      (K, V), @__LINE__)
-    _declare_base(merge,           (Dict{K,V}, Vararg{Dict{K,V}}),      Dict{K,V},      (K, V), @__LINE__)
+    for f in (merge, merge!)
+        _declare_base(f,           (Dict{K,V}, Vararg{Dict{K,V}}),      Dict{K,V},      (K, V), @__LINE__)
+    end
+    for f in (mergewith, mergewith!)
+        _declare_base(f,           (Core.Callable{Tuple{V,V}, V}, Dict{K,V}, Vararg{Dict{K,V}}), Dict{K,V}, (K, V), @__LINE__)
+    end
+    for f in (empty, pairs)
+        _declare_base(f,           (Dict{K,V},),                        Dict{K,V},      (K, V), @__LINE__)
+    end
+    _declare_base(copy!,           (Dict{K,V}, Dict{K,V}),              Dict{K,V},      (K, V), @__LINE__)
+    _declare_base(pop!,            (Dict{K,V},),                        Pair{K,V},      (K, V), @__LINE__)
+    _declare_base(pop!,            (Dict{K,V}, Any, D),                 Union{V, D},    (K, V, D), @__LINE__)
     _declare_base(Dict,            (Pair{K,V}, Vararg{Pair{K,V}}),      Dict{K,V},      (K, V), @__LINE__)
     _declare_base(Dict,            (Pairs{K,V},),                       Dict{K,V},      (K, V), @__LINE__)
     _declare_base(collect,         (Dict{K,V},),                        Vector{Pair{K,V}}, (K, V), @__LINE__)
@@ -441,7 +526,14 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     end
     _declare_base(push!,           (Set{T}, T),                         Set{T},         (T,),   @__LINE__)
     _declare_base(Set,             (Array{T,N},),                       Set{T},         (T, N), @__LINE__)
-    _declare_base(copy,            (Set{T},),                           Set{T},         (T,),   @__LINE__)
+    for f in (copy, empty, empty!)
+        _declare_base(f,           (Set{T},),                           Set{T},         (T,),   @__LINE__)
+    end
+    _declare_base(copy!,           (Set{T}, Set{T}),                    Set{T},         (T,),   @__LINE__)
+    _declare_base(delete!,         (Set{T}, Any),                       Set{T},         (T,),   @__LINE__)
+    _declare_base(pop!,            (Set{T},),                           T,              (T,),   @__LINE__)
+    _declare_base(pop!,            (Set{T}, Any),                       T,              (T,),   @__LINE__)
+    _declare_base(==,              (Set, Set),                          Bool,           (),     @__LINE__)
     _declare_base(collect,         (Set{T},),                           Vector{T},      (T,),   @__LINE__)
     _declare_base(iterate,         (Set{T},),                           Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
     _declare_base(iterate,         (Set{T}, Int),                       Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
