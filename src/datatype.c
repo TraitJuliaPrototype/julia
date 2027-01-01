@@ -405,13 +405,15 @@ void jl_note_image_deps(jl_array_t *mods, jl_array_t *deps)
 }
 
 // Whether the code of module `m` knows the module `of`: of its own package, or of one its image was built with (the system
-// image: of its own modules). Code of this session knows all that is loaded.
+// image: of its own modules). Code of this session, `Main`'s too, knows all that is loaded; no image knows `Main`.
 JL_DLLEXPORT int jl_module_knows(jl_module_t *m, jl_module_t *of)
 {
     m = jl_module_root(m);
     of = jl_module_root(of);
-    if (m == of || !jl_object_in_image((jl_value_t*)m))
+    if (m == of || m == jl_main_module || !jl_object_in_image((jl_value_t*)m))
         return 1;
+    if (of == jl_main_module)
+        return 0;
     jl_array_t *deps = jl_image_deps == NULL ? NULL : (jl_array_t*)jl_eqtable_get(jl_image_deps, (jl_value_t*)m, NULL);
     if (deps == NULL)
         return jl_object_in_image((jl_value_t*)of) &&

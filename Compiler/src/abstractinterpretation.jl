@@ -264,10 +264,10 @@ function declared_operation_result(interp::AbstractInterpreter, argtypes::Vector
     return rt
 end
 
-# Trait code: a method of a trait module or in the facts scope, or one with a trait in its signature.
+# Trait code: a method of a trait module or in the facts scope, in a build too, or one with a trait in its signature.
 function trait_code(sv::InferenceState)
     def = sv.linfo.def
-    return def isa Method && (method_policy_facts(def) || ccall(:jl_has_open_set, Cint, (Any,), def.sig) != 0)
+    return def isa Method && (ccall(:jl_method_declares_facts, Cint, (Any,), def) != 0 || ccall(:jl_has_open_set, Cint, (Any,), def.sig) != 0)
 end
 
 # The TypeNames of the sets that declare an operation of the function of type `ft`

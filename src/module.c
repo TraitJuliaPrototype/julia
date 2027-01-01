@@ -807,19 +807,22 @@ JL_DLLEXPORT int jl_method_policy(jl_method_t *m) JL_NOTSAFEPOINT
 {
     if (jl_options.trim != JL_TRIM_NO)
         return JL_POLICY_PLAIN; // a trimmed build has no facts policy (compiler §2.6)
-    int8_t mf = m->module->facts;
-    if (mf == 2)
+    if (m->module->facts == 2)
         return compiler_by_facts() && !method_is_builtin(m) ? JL_POLICY_CALLER : JL_POLICY_PLAIN;
-    int flag = m->facts & 3;
-    if (flag == 2 || jl_method_fully_typed(m) != 0)
-        return JL_POLICY_FACTS; // fully typed mode is checked on the code compiled by facts (compiler §2.7)
-    if (flag == 1)
-        return JL_POLICY_CALLER;
-    if (mf == 1)
+    if (jl_method_declares_facts(m))
         return JL_POLICY_FACTS;
+    if ((m->facts & 3) == 1)
+        return JL_POLICY_CALLER;
     if (!facts_all() || method_is_builtin(m))
         return JL_POLICY_PLAIN;
     return JL_POLICY_CALLER;
+}
+// Whether a method is written as trait code, in a trait module, the facts scope or fully typed mode (which is checked on the
+// code compiled by facts, compiler §2.7): what its code means, in a trimmed build too, which compiles nothing by facts
+JL_DLLEXPORT int jl_method_declares_facts(jl_method_t *m) JL_NOTSAFEPOINT
+{
+    int flag = m->facts & 3;
+    return m->module->facts != 2 && (flag == 2 || jl_method_fully_typed(m) != 0 || (flag != 1 && m->module->facts == 1));
 }
 // whether a method's code is compiled by facts whoever reaches it
 JL_DLLEXPORT int jl_method_is_facts(jl_method_t *m) JL_NOTSAFEPOINT
