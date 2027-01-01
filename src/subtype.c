@@ -3199,7 +3199,10 @@ static jl_value_t *one_type(jl_value_t *v, jl_stenv_t *e)
     if (!jl_is_typevar(v) || e->intersection)
         return v;
     jl_tvar_t *tv = (jl_tvar_t*)v;
-    if (!jl_has_open_set_in(tv->ub) || !obviously_egal(tv->lb, tv->ub))
+    if (tv->lb == jl_bottom_type || !jl_has_open_set_in(tv->ub))
+        return v;
+    if (!obviously_egal(tv->lb, tv->ub) && // (two spellings of one type: `Vector{<:X}`)
+        (jl_has_free_typevars(tv->lb) || jl_has_free_typevars(tv->ub) || !jl_types_equal(tv->lb, tv->ub)))
         return v;
     record_var_occurrence(lookup(e, tv), e, 2);
     return tv->ub;
