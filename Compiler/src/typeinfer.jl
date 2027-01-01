@@ -960,7 +960,7 @@ function store_backedges(caller::CodeInstance, edges::SimpleVector)
         duplicate_found = false
         for (i′, (invokesig′, item′)) in enumerate(backedges)
             i == i′ && break
-            if item′ === item && invokesig′ == invokesig
+            if item′ === item && same_type(invokesig′, invokesig)
                 duplicate_found = true
                 break
             end
@@ -1216,7 +1216,7 @@ function codeinst_as_edge(interp::AbstractInterpreter, sv::InferenceState, @nosp
         # return an existing_edge, if the existing edge has more restrictions already (more edges and narrower worlds)
         if existing_edge.min_world >= min_world &&
            existing_edge.max_world <= max_world &&
-           existing_edge.edges == edges
+           same_edges(existing_edge.edges, edges)
             return existing_edge
         end
     end

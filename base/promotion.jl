@@ -24,6 +24,10 @@ typejoin(@nospecialize(t), @nospecialize(s), @nospecialize(u), ts...) = (@_folda
 # Whether `a <: b` holds by declared supertypes and parameters alone. `<:` also holds by a membership, which puts no set on a
 # chain of supertypes. The joins ask this question: the join of two types is the same whichever memberships are loaded.
 subtype_declared(@nospecialize(a), @nospecialize(b)) = (@_total_meta; @_nospecializeinfer_meta; ccall(:jl_subtype_declared, Cint, (Any, Any), a, b) != 0)
+# Whether `a` and `b` are the same value, two types by their declared types alone: `==` of types also holds by a membership, and
+# `Union{X, S} == X` ends where `S` leaves `X`. What is recorded, kept or passed over as known already asks this question.
+same_type(@nospecialize(a), @nospecialize(b)) = (@_total_meta; @_nospecializeinfer_meta;
+    a === b || (isa(a, Type) && isa(b, Type) && ccall(:jl_types_equal, Cint, (Any, Any), a, b) != 0))
 # The type joins read a type's fields with `getfield` and call each other through `invoke` at the
 # callee's own signature, as the type-introspection helpers do (`unwrap_unionall`): a property read
 # or a call at a type value (a kind) can be intercepted by a package's method for its own type. The

@@ -555,7 +555,7 @@ end
     ConditionalT = isa(lattice, ConditionalsLattice) ? Conditional : InterConditional
     if isa(a, ConditionalT) || isa(b, ConditionalT)
         # TODO: Unwrap these and recurse to is_lattice_equal
-        return ⊑(lattice, a, b) && ⊑(lattice, b, a)
+        return covers(lattice, a, b) && covers(lattice, b, a)
     end
     return is_lattice_equal(widenlattice(lattice), a, b)
 end
@@ -565,7 +565,7 @@ end
         isa(b, PartialStruct) || return false
         length(a.fields) == length(b.fields) || return false
         _getundefs(a) == _getundefs(b) || return false
-        widenconst(a) == widenconst(b) || return false
+        same_type(widenconst(a), widenconst(b)) || return false
         a.fields === b.fields && return true # fast path
         for i in 1:length(a.fields)
             is_lattice_equal(lattice, a.fields[i], b.fields[i]) || return false
@@ -575,7 +575,7 @@ end
     isa(b, PartialStruct) && return false
     if isa(a, PartialOpaque)
         isa(b, PartialOpaque) || return false
-        widenconst(a) == widenconst(b) || return false
+        same_type(widenconst(a), widenconst(b)) || return false
         a.source === b.source || return false
         a.parent === b.parent || return false
         return is_lattice_equal(lattice, a.env, b.env)

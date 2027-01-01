@@ -2284,7 +2284,7 @@ end
     ubt, ub_exact = instanceof_tfunc(ub)
 
     t = (argt_exact ? Core.OpaqueClosure{argt, T} : Core.OpaqueClosure{<:argt, T}) where T
-    t = lbt == ubt ? t{ubt} : (t{T} where lbt <: T <: ubt)
+    t = same_type(lbt, ubt) ? t{ubt} : (t{T} where lbt <: T <: ubt)
 
     (isa(source, Const) && isa(source.val, Method)) || return t
 

@@ -311,7 +311,7 @@ union_count_abstract(@nospecialize(x)) = !isdispatchelem(x)
 
 function issimpleenoughtype(@nospecialize t)
     ut = unwrap_unionall(t)
-    ut isa DataType && ut.name.wrapper == t && return true
+    ut isa DataType && same_type(ut.name.wrapper, t) && return true
     # a closed build keeps a join's union within the bound of its splits (compiler §7.6): its world is closed, and
     # a call at the union branches over its components; a session keeps Julia's small unions
     closed = closed_joins()
@@ -712,7 +712,7 @@ end
     if apo && bpo
         aty = widenconst(typea)
         bty = widenconst(typeb)
-        if aty == bty
+        if same_type(aty, bty)
             if !(typea.source === typeb.source &&
                 typea.parent === typeb.parent)
                 return widenconst(typea)

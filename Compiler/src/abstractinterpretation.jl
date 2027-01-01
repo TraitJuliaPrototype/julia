@@ -2835,7 +2835,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     for sv′ in AbsIntStackUnwind(sv)
         infmi = frame_instance(sv′)
         if method === infmi.def
-            if infmi.specTypes::Type == sig::Type
+            if same_type(infmi.specTypes, sig)
                 # avoid widening when detecting self-recursion
                 # TODO: merge call cycle and return right away
                 topmost = nothing
@@ -5799,7 +5799,7 @@ closed_check_infers(interp::AbstractInterpreter) = interp isa NativeInterpreter 
 function same_lookup(@nospecialize(a::CallInfo), @nospecialize(b::CallInfo))
     a isa ConstCallInfo && (a = a.call)
     b isa ConstCallInfo && (b = b.call)
-    return a isa MethodMatchInfo && b isa MethodMatchInfo && a.atype == b.atype
+    return a isa MethodMatchInfo && b isa MethodMatchInfo && same_type(a.atype, b.atype)
 end
 function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::StatementState, sv::InferenceState)
     unused = call_result_unused(sv, sv.currpc)

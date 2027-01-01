@@ -351,7 +351,7 @@ void jl_declare_global(jl_module_t *m, jl_value_t *arg, jl_value_t *set_type, in
 check_type: ;
             jl_value_t *old_ty = bpart->restriction;
             JL_GC_PROMISE_ROOTED(old_ty);
-            if (!jl_types_equal_declared(set_type, old_ty)) {
+            if (!jl_types_equal(set_type, old_ty)) {
                 jl_errorf("cannot set type for global %s.%s. It already has a value or is already set to a different type.",
                         jl_symbol_name(gm->name), jl_symbol_name(gs));
             }
