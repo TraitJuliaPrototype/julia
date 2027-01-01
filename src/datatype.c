@@ -405,10 +405,18 @@ static int package_uses(jl_svec_t *uses, jl_module_t *user, jl_module_t *used) J
     return 0;
 }
 
+// The module of a module's package: its outermost, and Base and Core their own (Base's parent is `Main`)
+static jl_module_t *package_root(jl_module_t *m) JL_NOTSAFEPOINT
+{
+    while (m != jl_base_module && m != jl_core_module && m->parent != NULL && m->parent != m)
+        m = m->parent;
+    return m;
+}
+
 JL_DLLEXPORT void jl_note_package_use(jl_module_t *user, jl_module_t *used)
 {
-    user = jl_module_root(user);
-    used = jl_module_root(used);
+    user = package_root(user);
+    used = package_root(used);
     jl_svec_t *nw = NULL;
     JL_GC_PUSH1(&nw);
     JL_LOCK(&world_counter_lock);
@@ -454,11 +462,11 @@ jl_svec_t *jl_package_uses_here(void)
 // calls it; of another package's function, the code of the trait's package and of a package that uses it. Every module uses Base.
 JL_DLLEXPORT int jl_declared_result_binds(jl_module_t *user, jl_typename_t *set, jl_value_t *f)
 {
-    jl_module_t *of = jl_module_root(set->module);
+    jl_module_t *of = package_root(set->module);
     jl_value_t *ft = jl_unwrap_unionall(jl_is_type(f) ? f : jl_typeof(f));
-    user = jl_module_root(user);
+    user = package_root(user);
     return user == of || of == jl_base_module || of == jl_core_module ||
-        (jl_is_datatype(ft) && jl_module_root(((jl_datatype_t*)ft)->name->module) == of) ||
+        (jl_is_datatype(ft) && package_root(((jl_datatype_t*)ft)->name->module) == of) ||
         package_uses(jl_atomic_load_acquire(&jl_package_uses), user, of);
 }
 

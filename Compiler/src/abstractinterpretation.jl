@@ -301,7 +301,7 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
         R = declared_meet(R, r, sv, closed)
     end
     R === nothing && return call
-    held = held_result(R, sv)
+    held = held_result(interp, R, sv)
     rt = relied_meet(typeinf_lattice(interp), widenconditional(collect_limitations!(call.rt, sv)), widenconst(held), sv, closed)
     rt === widenconst(held) && (rt = held)
     effects = Effects(call.effects; nothrow = false)
@@ -313,7 +313,9 @@ end
 within_declared(@nospecialize(T), @nospecialize(r), sv::InferenceState) = subtype_declared(T, r) || (T <: r && !positive_fold_blocked(T, r, sv))
 # The type of a value within the declared result `r`, which the test asks place by place (`jl_result_within`). A tuple that holds
 # a type is a `Tuple{DataType}`, of no `Tuple{Type{Int}}`, nor of a `Tuple{X}` at a set with a type for a member: its own type takes
-# every type there, as `tuple_tfunc` types it, and its places keep their declared types.
+# every type there, as `tuple_tfunc` types it, and its places keep their declared types. (In a union inference keeps no places. So
+# a check that compiles nothing, the library's, reads the result as it is declared: that says what every place holds.)
+held_result(interp::AbstractInterpreter, @nospecialize(r), sv::AbsIntState) = may_optimize(interp) ? held_result(r, sv) : r
 function held_result(@nospecialize(r), sv::Union{Nothing,AbsIntState})
     t = held_type(r, sv)
     (t === r || !(t isa DataType) || any(isvarargtype, t.parameters)) && return t
@@ -2129,7 +2131,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
     # with a set in it, and is the split already)
     drt = operation ? declared_operation_result(interp, argtypes, atype, sv) : nothing
     if drt !== nothing
-        held = held_result(drt, sv)     # (the call's type; `drt` is what its value is tested for)
+        held = held_result(interp, drt, sv)     # (the call's type; `drt` is what its value is tested for)
         closed_process(interp) && note_closed_operation!(sv)
         # (trusted, compiler §7.1, §7.4: a member's own instance is not checked against the declared result
         # in every world it runs in, a member of a pattern before its first use among them; nothing is
@@ -2188,7 +2190,7 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             dct = widenconst(dcrt)
             dct === Nothing && return Future(CallMeta(Const(nothing), Any, Effects(), DeclaredResultInfo(Nothing, true, pk)))
             dceffects = dct === Any ? Effects() : trusted_effects(interp, TRUSTED_OPERATION)
-            return Future(CallMeta(dcrt isa Type ? held_result(dct, sv) : dcrt, Any, dceffects, DeclaredResultInfo(dct, true, pk)))
+            return Future(CallMeta(dcrt isa Type ? held_result(interp, dct, sv) : dcrt, Any, dceffects, DeclaredResultInfo(dct, true, pk)))
         end
     end
     # (a closed build lists the methods a call at a value known only by its trait takes, up to the
