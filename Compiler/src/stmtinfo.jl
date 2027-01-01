@@ -124,7 +124,8 @@ add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo) = _add_edges_impl(edge
 # Whether two codes rest on the same edges. An edge's signature is the same type or another one, whatever the memberships in force
 # say of the two: code that holds both by one record misses what is added to the other (compiler §4.5).
 function same_edges(@nospecialize(a), @nospecialize(b))
-    a isa SimpleVector && b isa SimpleVector || return a === b
+    a isa SimpleVector || return a === b      # (two tests: inference loses what `a` is after `x && y || return`, and a call at a value of no known
+    b isa SimpleVector || return false        # type lets a package's method end this code, and with it the compiler's: gate n337)
     length(a) == length(b) || return false
     for i in 1:length(a)
         same_type(a[i], b[i]) || return false
