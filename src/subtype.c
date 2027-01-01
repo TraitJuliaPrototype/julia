@@ -941,6 +941,20 @@ static int subtype_ccheck_declared(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     return sub;
 }
 
+// Whether a question at the bound `b` leaves every variable as it is: each one that `b` names has its one value. An open one
+// would take the wrapper's bound, though it need only hold the parameter: `W{Int,Int}` is a `W{S,T} where {T, S<:T}` at T = Int,
+// and not at T = Marked.
+static int binds_none(jl_value_t *b, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (!jl_has_free_typevars(b))
+        return 1;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+        if ((!obviously_egal(v->lb, v->ub) || jl_has_free_typevars(v->lb)) && jl_has_typevar(b, v->var))
+            return 0;
+    }
+    return 1;
+}
+
 // The variable of `vb` is compared with `x`, the parameter `i` of `t`: whether its bounds hold, each given by `t` or asked,
 // one of them given. Then the variable is `x`.
 static int meets_by_making(jl_varbinding_t *vb, jl_value_t *x, jl_datatype_t *t, size_t i, jl_stenv_t *e)
@@ -960,8 +974,8 @@ static int meets_by_making(jl_varbinding_t *vb, jl_value_t *x, jl_datatype_t *t,
         save_env(e, &se, 1);
         jl_datatype_t *last = e->giving;
         e->giving = t;
-        int gu = ub != NULL && subtype_ccheck_declared(ub, vb->ub, e, vb);
-        int gl = lb != NULL && vb->lb != jl_bottom_type && subtype_ccheck_declared(vb->lb, lb, e, vb);
+        int gu = ub != NULL && binds_none(vb->ub, e) && subtype_ccheck_declared(ub, vb->ub, e, vb);
+        int gl = lb != NULL && vb->lb != jl_bottom_type && binds_none(vb->lb, e) && subtype_ccheck_declared(vb->lb, lb, e, vb);
         e->giving = last;
         ans = (gu || gl) && (gu || subtype_ccheck(x, vb->ub, e, vb)) && (gl || subtype_ccheck(vb->lb, x, e, vb));
         if (!ans)
