@@ -392,36 +392,74 @@ JL_DLLEXPORT jl_value_t *jl_operation_sets_of(jl_value_t *ft)
         jl_eqtable_get(jl_operation_sets, key, (jl_value_t*)jl_emptysvec);
 }
 
-// The modules each image was built with, by the image's root module (compiler §7.1): what its code knows, whatever a session
-// loads beside it. Written at the image's load, under the world counter's lock; no image keeps it.
-jl_genericmemory_t *jl_image_deps JL_GLOBALLY_ROOTED = NULL;
+// The packages whose source says `using` or `import` of another, [user, used, ...], each by its root module: a package's of any of its
+// modules, an extension's its own, `Main`'s the session's. Noted where a module asks for a package (Base's `require`), kept by the
+// image of the user, and never changed in place: whom a declared result of another package's function binds (compiler §7.1)
+_Atomic(jl_svec_t*) jl_package_uses JL_GLOBALLY_ROOTED = NULL;
 
-void jl_note_image_deps(jl_array_t *mods, jl_array_t *deps)
+static int package_uses(jl_svec_t *uses, jl_module_t *user, jl_module_t *used) JL_NOTSAFEPOINT
 {
-    if (jl_image_deps == NULL)
-        jl_image_deps = jl_alloc_memory_any(16);
-    for (size_t i = 0; i < jl_array_nrows(mods); i++)
-        jl_image_deps = jl_eqtable_put(jl_image_deps, jl_array_ptr_ref(mods, i), (jl_value_t*)deps, NULL);
-}
-
-// Whether the code of module `m` knows the module `of`: of its own package, or of one its image was built with (the system
-// image: of its own modules). Code of this session, `Main`'s too, knows all that is loaded; no image knows `Main`.
-JL_DLLEXPORT int jl_module_knows(jl_module_t *m, jl_module_t *of)
-{
-    m = jl_module_root(m);
-    of = jl_module_root(of);
-    if (m == of || m == jl_main_module || !jl_object_in_image((jl_value_t*)m))
-        return 1;
-    if (of == jl_main_module)
-        return 0;
-    jl_array_t *deps = jl_image_deps == NULL ? NULL : (jl_array_t*)jl_eqtable_get(jl_image_deps, (jl_value_t*)m, NULL);
-    if (deps == NULL)
-        return jl_object_in_image((jl_value_t*)of) &&
-            (jl_image_deps == NULL || jl_eqtable_get(jl_image_deps, (jl_value_t*)of, NULL) == NULL);
-    for (size_t i = 0; i < jl_array_nrows(deps); i++)
-        if (jl_array_ptr_ref(deps, i) == (jl_value_t*)of)
+    for (size_t i = 0; uses != NULL && i < jl_svec_len(uses); i += 2)
+        if (jl_svecref(uses, i) == (jl_value_t*)user && jl_svecref(uses, i + 1) == (jl_value_t*)used)
             return 1;
     return 0;
+}
+
+JL_DLLEXPORT void jl_note_package_use(jl_module_t *user, jl_module_t *used)
+{
+    user = jl_module_root(user);
+    used = jl_module_root(used);
+    jl_svec_t *nw = NULL;
+    JL_GC_PUSH1(&nw);
+    JL_LOCK(&world_counter_lock);
+    jl_svec_t *old = jl_atomic_load_relaxed(&jl_package_uses);
+    if (user != used && !package_uses(old, user, used)) {
+        size_t n = old == NULL ? 0 : jl_svec_len(old);
+        nw = jl_alloc_svec(n + 2);
+        for (size_t i = 0; i < n; i++)
+            jl_svecset(nw, i, jl_svecref(old, i));
+        jl_svecset(nw, n, (jl_value_t*)user);
+        jl_svecset(nw, n + 1, (jl_value_t*)used);
+        jl_atomic_store_release(&jl_package_uses, nw);
+    }
+    JL_UNLOCK(&world_counter_lock);
+    JL_GC_POP();
+}
+
+// The uses an image keeps: of the packages made in this process
+jl_svec_t *jl_package_uses_here(void)
+{
+    jl_svec_t *uses = jl_atomic_load_acquire(&jl_package_uses);
+    jl_svec_t *here = jl_emptysvec;
+    size_t n = 0;
+    JL_GC_PUSH1(&here);
+    for (int fill = 0; fill < 2; fill++) {
+        here = fill ? jl_alloc_svec(n) : here;
+        n = 0;
+        for (size_t i = 0; uses != NULL && i < jl_svec_len(uses); i += 2) {
+            if (jl_svecref(uses, i) == (jl_value_t*)jl_main_module || jl_object_in_image(jl_svecref(uses, i)))
+                continue;
+            if (fill) {
+                jl_svecset(here, n, jl_svecref(uses, i));
+                jl_svecset(here, n + 1, jl_svecref(uses, i + 1));
+            }
+            n += 2;
+        }
+    }
+    JL_GC_POP();
+    return here;
+}
+
+// Whom a declared result binds (compiler §7.1): of an operation that is a function of the trait's own package, every trait code that
+// calls it; of another package's function, the code of the trait's package and of a package that uses it. Every module uses Base.
+JL_DLLEXPORT int jl_declared_result_binds(jl_module_t *user, jl_typename_t *set, jl_value_t *f)
+{
+    jl_module_t *of = jl_module_root(set->module);
+    jl_value_t *ft = jl_unwrap_unionall(jl_is_type(f) ? f : jl_typeof(f));
+    user = jl_module_root(user);
+    return user == of || of == jl_base_module || of == jl_core_module ||
+        (jl_is_datatype(ft) && jl_module_root(((jl_datatype_t*)ft)->name->module) == of) ||
+        package_uses(jl_atomic_load_acquire(&jl_package_uses), user, of);
 }
 
 static void index_entry(jl_membership_t *en)

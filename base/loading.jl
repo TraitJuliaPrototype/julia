@@ -2572,7 +2572,10 @@ function __require(into::Module, mod::Symbol)
             path = binpack(uuidkey)
             push!(_require_dependencies, (into, path, UInt64(0), UInt32(0), 0.0))
         end
-        return _require_prelocked(uuidkey, env)
+        m = _require_prelocked(uuidkey, env)
+        # `into`'s package uses `m`'s: its trait code is held to the results `m`'s traits declare (compiler §7.1)
+        ccall(:jl_note_package_use, Cvoid, (Any, Any), into, m)
+        return m
     finally
         LOADING_CACHE[] = nothing
     end

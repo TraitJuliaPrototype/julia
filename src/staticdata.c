@@ -121,7 +121,7 @@ extern "C" {
 // TODO: put WeakRefs on the weak_refs list during deserialization
 // TODO: handle finalizers
 
-#define NUM_TAGS    14
+#define NUM_TAGS    15
 
 // An array of special references that need to be restored from the sysimg
 static void get_tags(jl_value_t **tags[NUM_TAGS])
@@ -142,6 +142,7 @@ static void get_tags(jl_value_t **tags[NUM_TAGS])
     INSERT_TAG(jl_set_candidates);
     INSERT_TAG(jl_set_entries);
     INSERT_TAG(jl_operation_sets);
+    INSERT_TAG(jl_package_uses);
     INSERT_TAG(jl_absence_sigs);
     // the split tables' miss: code compiled once reaches it before Base's __init__ runs, and while
     // an image is generated, when no __init__ runs (compiler §7.3)
@@ -3659,6 +3660,16 @@ JL_DLLEXPORT void jl_create_system_image(void **_native_data, jl_array_t *workli
                 jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)en);
             }
         }
+        // which package uses which (compiler §7.1), as a pair whose home is the type of its list, before the two that follow
+        {
+            jl_svec_t *uses = jl_package_uses_here();
+            JL_GC_PUSH1(&uses);
+            if (jl_svec_len(uses) > 0) {
+                jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)jl_simplevector_type);
+                jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)uses);
+            }
+            JL_GC_POP();
+        }
         // the member check instances made while the image was built (compiler §9), as a pair whose home is the
         // owner `:member_check`, before the pair of the passed checks
         {
@@ -4704,6 +4715,18 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
                     JL_GC_POP();
                 }
             }
+            // which package uses which (compiler §7.1): the pair before it
+            {
+                size_t nm = jl_array_nrows(ext_memberships);
+                if (nm >= 2 && jl_array_ptr_ref(ext_memberships, nm - 2) == (jl_value_t*)jl_simplevector_type) {
+                    jl_svec_t *uses = (jl_svec_t*)jl_array_ptr_ref(ext_memberships, nm - 1);
+                    JL_GC_PUSH1(&uses);
+                    jl_array_del_end(ext_memberships, 2);
+                    for (size_t i = 0; i < jl_svec_len(uses); i += 2)
+                        jl_note_package_use((jl_module_t*)jl_svecref(uses, i), (jl_module_t*)jl_svecref(uses, i + 1));
+                    JL_GC_POP();
+                }
+            }
             // the memberships the image's modules declared (compiler §9)
             int new_memberships = jl_array_nrows(ext_memberships) > 0;
             JL_LOCK(&world_counter_lock);
@@ -4711,7 +4734,6 @@ static jl_value_t *jl_restore_package_image_from_stream(ios_t *f, jl_image_t *im
             size_t world = jl_atomic_load_relaxed(&jl_world_counter);
             if (new_methods || new_memberships)
                 world += 1;
-            jl_note_image_deps((jl_array_t*)restored, depmods);
             // the methods' insertion asks its questions about memberships in their world: the loading code runs
             // in an older one (`_require_world_age`), where the entries of the session and of the images loaded
             // since are not in force (compiler §4.11, §9)

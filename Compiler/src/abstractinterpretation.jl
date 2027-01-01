@@ -277,7 +277,8 @@ operation_sets(@nospecialize(ft)) = ccall(:jl_operation_sets_of, Any, (Any,), ft
 # within the declared result, or the error that names the call. Where inference proves it nothing is added. Where it does
 # not, the call's type is the meet of the two, and its result is tested (`KeptResultInfo`). A call whose value nothing
 # reads takes no value, and is not tested. (A receiver known by its trait: `declared_operation_result`.) The caller is held to
-# the traits its module knows: what another package says of a type breaks no code of a package that does not know it.
+# a trait whose own function it calls, or whose package its own uses (`jl_declared_result_binds`): what its source says, whatever
+# is loaded beside it. So what another package says of a type breaks no code of a package that does not know it.
 function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, arginfo::ArgInfo, sv::InferenceState)
     info = call.info
     (call.rt === Bottom || info isa DeclaredResultInfo || info isa SplitCallInfo) && return call
@@ -288,7 +289,7 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
     R = nothing
     for X in operation_sets(atype.parameters[1]), e in (X::Core.TypeName).operations::SimpleVector
         e = e::SimpleVector
-        e[1] isa atype.parameters[1] && module_knows((sv.linfo.def::Method).module, (X::Core.TypeName).module) || continue
+        e[1] isa atype.parameters[1] && ccall(:jl_declared_result_binds, Cint, (Any, Any, Any), (sv.linfo.def::Method).module, X, e[1]) != 0 || continue
         r = operation_entry_result(e, atype)
         if r === nothing
             # no member's call in this world: code that a membership would give the test records the pairs (compiler §4.8)
@@ -339,8 +340,6 @@ function places_type(@nospecialize(rt))
      !any(isvarargtype, t.parameters)) || return t
     return Tuple{Any[places_type(x) for x in rt.fields]...}
 end
-# Whether code of module `m` knows module `of`: of its own package, or of one its image was built with; a session's code knows all
-module_knows(m::Module, of::Module) = ccall(:jl_module_knows, Cint, (Any, Any), m, of) != 0
 # the types of the call a statement makes, its function's first, where a set declares it: of a splat, the call inference resolved it to
 function kept_call_type(argtypes::Vector{Any}, @nospecialize(info))
     if info isa UnionSplitApplyCallInfo
