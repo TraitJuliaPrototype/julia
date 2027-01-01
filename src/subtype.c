@@ -3191,11 +3191,27 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e)
 
 static int forall_exists_equal_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e);
 
+// A variable declared between X and X stands for X alone, in an invariant position too: the types between X and X by memberships
+// (`Union{X, S}`, with S in X) are not X by their declared structure, and `Vector{T} where X<:T<:X` is `Vector{X}`. Without a
+// set in X, the declared types leave only X between X and X.
+static jl_value_t *one_type(jl_value_t *v, jl_stenv_t *e)
+{
+    if (!jl_is_typevar(v) || e->intersection)
+        return v;
+    jl_tvar_t *tv = (jl_tvar_t*)v;
+    if (!jl_has_open_set_in(tv->ub) || !obviously_egal(tv->lb, tv->ub))
+        return v;
+    record_var_occurrence(lookup(e, tv), e, 2);
+    return tv->ub;
+}
+
 // The equality of an invariant parameter (compiler §4.5): two types are equal where they are equal
 // by their declared structure, so no membership entry is consulted inside it. A variable's bound
 // asked on the way is a subtype question (subtype_ccheck).
 static int forall_exists_equal(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
 {
+    x = one_type(x, e);
+    y = one_type(y, e);
     if (obviously_egal(x, y)) return 1;
     int depth = e->noentry_depth;
     if (e->noentry++ == 0)
