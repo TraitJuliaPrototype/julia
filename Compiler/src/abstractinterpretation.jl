@@ -292,10 +292,11 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
         r = operation_entry_result(e, atype)
         if r === nothing
             # no member's call in this world: code that a membership would give the test records the pairs (compiler §4.8)
-            closed || (!has_free_typevars(e[3]) && T <: e[3] && !positive_fold_blocked(T, e[3], sv)) || meet_relied(atype, each_position(e[2]), sv)
+            closed || (!has_free_typevars(e[3]) && within_declared(T, e[3], sv)) || meet_relied(atype, each_position(e[2]), sv)
             continue
         end
-        (r === Any || (T <: r && !positive_fold_blocked(T, r, sv))) && continue
+        r = held_result(r, sv)
+        within_declared(T, r, sv) && continue
         positive_fold_blocked(atype, e[2], sv)          # (the member's entries are recorded)
         R = declared_meet(R, r, sv, closed)
     end
@@ -305,6 +306,22 @@ function keep_declared_result(interp::AbstractInterpreter, call::CallMeta, argin
     names_open_set(R) && (effects = Effects(effects; consistent = ALWAYS_FALSE))
     return CallMeta(rt, tmerge(ipo_lattice(interp), call.exct, TypeError), effects,
                     may_optimize(interp) ? KeptResultInfo(info, T, R, atype) : info, call.refinements)
+end
+# Whether inference proves a result of type `T` to be within `r`: by the types as they are declared, or by entries the frame records
+within_declared(@nospecialize(T), @nospecialize(r), sv::InferenceState) = subtype_declared(T, r) || (T <: r && !positive_fold_blocked(T, r, sv))
+# A declared result as a value can have it. A tuple that holds a type is a `Tuple{DataType}`, of no `Tuple{Type{Int}}`, nor of a
+# `Tuple{X}` at a set with a type for a member: such a position takes every type, as `tuple_tfunc` types it.
+function held_result(@nospecialize(r), sv::InferenceState, @nospecialize(whole = r))
+    r isa Union && return Union{held_result(r.a, sv, whole), held_result(r.b, sv, whole)}
+    r isa UnionAll && return (b = held_result(r.body, sv, whole); b === r.body ? r : UnionAll(r.var, b))
+    (r isa DataType && r.name === Tuple.name) || return r
+    ps = Any[]
+    for p in r.parameters
+        q = held_result(unwrapva(p), sv, whole)
+        hasintersect(rewrap_unionall(q, whole), Type, sv) && (q = Union{q, Type})
+        push!(ps, !isvarargtype(p) ? q : isdefined(p, :N) ? Vararg{q, p.N} : Vararg{q})
+    end
+    return all(i -> ps[i] === r.parameters[i], 1:length(ps)) ? r : Tuple{ps...}
 end
 # Whether code of module `m` knows module `of`: of its own package, or of one its image was built with; a session's code knows all
 module_knows(m::Module, of::Module) = ccall(:jl_module_knows, Cint, (Any, Any), m, of) != 0

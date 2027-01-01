@@ -835,7 +835,7 @@ function verify_declared_disjoint_desc(stmt::Expr, codeinfo::CodeInfo, sptypes::
     end
     wider && return Base.string("a member's result asserted: `", call === nothing ? "?" : form(call), "` returns ", rt,
                        ", which the build cannot show within ", T, ", the declared result", isempty(decl) ? " of the operation" : decl,
-                       " (where it returns outside it, the binary raises `TypeError` and a session returns the value: compiler §7.6)")
+                       " (where it returns outside it, the binary raises `TypeError`, as trait code does in a session: compiler §7.6)")
     return Base.string("a member's method returns outside the declared result: `", call === nothing ? "?" : form(call),
                        "` returns ", rt, ", outside ", T, ", the declared result", isempty(decl) ? " of the operation" : decl,
                        " (a closed build refuses it: compiler §7.6; the method breaks its declaration: traits §6.8)")
