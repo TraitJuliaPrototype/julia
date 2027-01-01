@@ -322,6 +322,10 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(copyto!,         (Array{T,N}, Array{T}),              Array{T,N},     (T, N), @__LINE__)
     _declare_base(copyto!,         (Array{T,N}, Integer, Array{T}, Integer, Integer), Array{T,N}, (T, N), @__LINE__)
     _declare_base(vcat,            (Vector{T}, Vararg{Vector{T}}),      Vector{T},      (T,),   @__LINE__)
+    _declare_base(vcat,            (Matrix{T}, Vararg{Matrix{T}}),      Matrix{T},      (T,),   @__LINE__)
+    _declare_base(hcat,            (VecOrMat{T}, Vararg{VecOrMat{T}}),  Matrix{T},      (T,),   @__LINE__)
+    _declare_base(permutedims,     (VecOrMat{T},),                      Matrix{T},      (T,),   @__LINE__)
+    _declare_base(vec,             (Array{T},),                         Vector{T},      (T,),   @__LINE__)
     _declare_base(reverse,         (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
     _declare_base(identity,        (T,),                                T,              (T,),   @__LINE__)
     _declare_base(deepcopy,        (T,),                                T,              (T,),   @__LINE__)
@@ -337,10 +341,11 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(indexed_iterate, (Array{T,N}, Int),                   Tuple{T, Int},  (T, N), @__LINE__)
     _declare_base(indexed_iterate, (Array{T,N}, Int, Int),              Tuple{T, Int},  (T, N), @__LINE__)
     _declare_base(length,          (Union{Array, Dict, Set},),          Int,            (),     @__LINE__)
+    _declare_base(length,          (Union{Iterators.Zip{<:Tuple{Vararg{Union{Array, UnitRange{Int}, OneTo{Int}}}}}, Iterators.Enumerate{<:Array}, Iterators.Reverse{<:Array}},), Int, (), @__LINE__)
     _declare_base(size,            (Array{T,N},),                       NTuple{N, Int}, (T, N), @__LINE__)
-    _declare_base(size,            (Array, Integer),                    Int,            (),     @__LINE__)
+    _declare_base(size,            (AbstractArray, Integer),            Int,            (),     @__LINE__)
     _declare_base(first,           (Vector{T},),                        T,              (T,),   @__LINE__)
-    _declare_base(last,            (Vector{T},),                        T,              (T,),   @__LINE__)
+    _declare_base(last,            (AbstractArray{T,N},),               T,              (T, N), @__LINE__)
     _declare_base(lastindex,       (Array,),                            Int,            (),     @__LINE__)
     _declare_base(eachindex,       (Array,),                            OneTo{Int},     (),     @__LINE__)
     _declare_base(similar,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
@@ -362,7 +367,10 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
     _declare_base(repeat,          (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
     _declare_base(circshift,       (Array{T,N}, Any),                   Array{T,N},     (T, N), @__LINE__)
     _declare_base(reshape,         (Array{T}, Integer),                 Vector{T},      (T,),   @__LINE__)
-    _declare_base(reshape,         (Array{T}, Integer, Integer),        Matrix{T},      (T,),   @__LINE__)
+    _declare_base(reshape,         (Array{T}, Colon),                   Vector{T},      (T,),   @__LINE__)
+    for ds in ((Integer, Integer), (Colon, Integer), (Integer, Colon))
+        _declare_base(reshape,     (Array{T}, ds...),                   Matrix{T},      (T,),   @__LINE__)
+    end
     _declare_base(splice!,         (Vector{T}, Integer),                T,              (T,),   @__LINE__)
     _declare_base(splice!,         (Vector{T}, UnitRange{Int}),         Vector{T},      (T,),   @__LINE__)
     _declare_base(extrema,         (Array{T,N},),                       Tuple{T, T},    (T, N), @__LINE__)
@@ -381,8 +389,17 @@ let T = TypeVar(:T), N = TypeVar(:N), K = TypeVar(:K), V = TypeVar(:V), D = Type
         _declare_base(iterate,     (S,),                                Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
         _declare_base(iterate,     (S, Int),                           Union{Nothing, Tuple{T, Int}}, (T,), @__LINE__)
     end
-    _declare_base(unique,          (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
-    _declare_base(collect,         (Array{T,N},),                       Array{T,N},     (T, N), @__LINE__)
+    for f in (unique, unique!)
+        _declare_base(f,           (Vector{T},),                        Vector{T},      (T,),   @__LINE__)
+    end
+    for f in (union, intersect, setdiff)
+        _declare_base(f,           (Vector{T}, Vararg{Vector{T}}),      Vector{T},      (T,),   @__LINE__)
+    end
+    for f in (first, last)
+        _declare_base(f,           (Vector{T}, Integer),                Vector{T},      (T,),   @__LINE__)
+    end
+    _declare_base(get,             (Array{T,N}, Integer, D),            Union{T, D},    (T, N, D), @__LINE__)
+    _declare_base(collect,         (AbstractArray{T,N},),               Array{T,N},     (T, N), @__LINE__)
     _declare_base(collect,         (Type{T}, Array{T,N}),               Array{T,N},     (T, N), @__LINE__)
     _declare_base(pairs,           (Vector{T},),                        VectorPairs{T}, (T,),   @__LINE__)
     # what a comprehension is stored in: its element type, the iterator's shape
@@ -444,6 +461,12 @@ end
 # A sum of floats is one; an integer's may be wider than its items (`Int8` sums to an `Int`), so none is stated.
 let T = TypeVar(:T, FloatLike), N = TypeVar(:N)
     _declare_base(sum, (Array{T,N},),                                   T,              (T, N), @__LINE__)
+end
+# A number rounded to an integer type (`round(Int, x)`): one of it, or an error
+let T = TypeVar(:T, Integer)
+    for f in (round, trunc, floor, ceil)
+        _declare_base(f, (Type{T}, FloatLike),                          T,              (T,),   @__LINE__)
+    end
 end
 
 # --- Base's traits: the numeric hierarchy, `Comparable`, `Bounded`, and `HasTLength{L}` (traits §10.1, §10.4, §10.6;
