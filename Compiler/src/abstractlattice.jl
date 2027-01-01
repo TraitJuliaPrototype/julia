@@ -191,7 +191,19 @@ but (optionally) with extra performance optimizations.
 """
 @nospecializeinfer function is_lattice_equal(𝕃::AbstractLattice, @nospecialize(a), @nospecialize(b))
     a === b && return true
-    return ⊑(𝕃, a, b) && ⊑(𝕃, b, a)
+    return covers(𝕃, a, b) && covers(𝕃, b, a)
+end
+
+# Whether the join of `a` and `b` is `a`: `b ⊑ a` by the declared types alone, asked in world 1 (`subtype_declared`). `⊑` also holds
+# by a membership, in the worlds of that membership, and what a join drops is seen by no later question, so nothing would record the
+# edge: `S ⊔ X` stays `Union{S, X}`, as in a normal form (compiler §4.9). The joins and the tests of a fixpoint ask the same question,
+# or a state would never settle.
+@nospecializeinfer function covers(𝕃::AbstractLattice, @nospecialize(a), @nospecialize(b))
+    a === b && return true
+    world = ccall(:jl_set_membership_query_world, UInt, (UInt,), 1)
+    r = ⊑(𝕃, b, a)
+    ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
+    return r
 end
 
 """

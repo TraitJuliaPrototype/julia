@@ -2887,7 +2887,7 @@ function abstract_call_method(interp::AbstractInterpreter,
     for sv′ in AbsIntStackUnwind(sv)
         infmi = frame_instance(sv′)
         if method === infmi.def
-            if infmi.specTypes::Type == sig::Type
+            if same_type(infmi.specTypes, sig)
                 # avoid widening when detecting self-recursion
                 # TODO: merge call cycle and return right away
                 topmost = nothing
@@ -4136,7 +4136,7 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
         nstatetype = getfield_tfunc(𝕃ᵢ, state.stateordonet, Const(2))
         # If there's no new information in this statetype, don't bother continuing,
         # the iterator won't be finite.
-        if ⊑(𝕃ᵢ, nstatetype, state.statetype)
+        if covers(𝕃ᵢ, state.statetype, nstatetype)
             iterateresult[] = AbstractIterationResult(Any[Bottom], AbstractIterationInfo(calls, false), EFFECTS_THROWS)
             return true
         end
@@ -4170,7 +4170,7 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
             state.valtype = Any
             break
         end
-        if nounion === Union{} || (nounion.parameters[1] <: state.valtype && nounion.parameters[2] <: state.statetype)
+        if nounion === Union{} || (subtype_declared(nounion.parameters[1], state.valtype) && subtype_declared(nounion.parameters[2], state.statetype))
             # reached a fixpoint or iterator failed/gave invalid answer
             if !hasintersect(state.stateordonet_widened, Nothing)
                 # ... but cannot terminate
@@ -5851,7 +5851,7 @@ closed_check_infers(interp::AbstractInterpreter) = interp isa NativeInterpreter 
 function same_lookup(@nospecialize(a::CallInfo), @nospecialize(b::CallInfo))
     a isa ConstCallInfo && (a = a.call)
     b isa ConstCallInfo && (b = b.call)
-    return a isa MethodMatchInfo && b isa MethodMatchInfo && a.atype == b.atype
+    return a isa MethodMatchInfo && b isa MethodMatchInfo && same_type(a.atype, b.atype)
 end
 function abstract_call(interp::AbstractInterpreter, arginfo::ArgInfo, sstate::StatementState, sv::InferenceState)
     unused = call_result_unused(sv, sv.currpc)
@@ -6915,7 +6915,7 @@ function update_bestguess!(interp::AbstractInterpreter, frame::InferenceState,
         rt = LimitedAccuracy(rt, copy(frame.limitations))
     end
     𝕃ₚ = ipo_lattice(interp)
-    if !⊑(𝕃ₚ, rt, bestguess)
+    if !covers(𝕃ₚ, bestguess, rt)
         # TODO: if bestguess isa InterConditional && !interesting(bestguess); bestguess = widenconditional(bestguess); end
         frame.bestguess = tmerge(𝕃ₚ, bestguess, rt) # new (wider) return type for frame
         return true
@@ -6928,7 +6928,7 @@ function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct),
     𝕃ₚ = ipo_lattice(interp)
     handler = gethandler(frame)
     if handler === nothing
-        if !⊑(𝕃ₚ, exct, frame.exc_bestguess)
+        if !covers(𝕃ₚ, frame.exc_bestguess, exct)
             frame.exc_bestguess = tmerge(𝕃ₚ, frame.exc_bestguess, exct)
             update_cycle_worklists!(frame) do caller::InferenceState, caller_pc::Int
                 caller_handler = gethandler(caller, caller_pc)
@@ -6938,7 +6938,7 @@ function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct),
             end
         end
     else
-        if !⊑(𝕃ₚ, exct, handler.exct)
+        if !covers(𝕃ₚ, handler.exct, exct)
             handler.exct = tmerge(𝕃ₚ, handler.exct, exct)
             enter = frame.src.code[handler.enter_idx]::EnterNode
             exceptbb = block_for_inst(frame.cfg, enter.catch_dest)
@@ -7135,7 +7135,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                         scopet = abstract_eval_value(interp, stmt.scope, StatementState(currstate, currsaw_latestworld), frame)
                         handler = gethandler(frame, currpc + 1)::TryCatchFrame
                         @assert handler.scopet !== nothing
-                        if !⊑(𝕃ᵢ, scopet, handler.scopet)
+                        if !covers(𝕃ᵢ, handler.scopet, scopet)
                             handler.scopet = tmerge(𝕃ᵢ, scopet, handler.scopet)
                             if isdefined(handler, :scope_uses)
                                 for bb in handler.scope_uses
