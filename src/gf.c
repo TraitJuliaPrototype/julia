@@ -6429,8 +6429,9 @@ static void call_names(jl_value_t *t, jl_array_t *sets, jl_typename_t *member, i
         if (member != NULL && !*memb && dt->name->abstract && dt != jl_any_type)
             for (jl_datatype_t *d = (jl_datatype_t*)jl_unwrap_unionall(member->wrapper); !*memb && d != NULL && d != jl_any_type; d = d->super)
                 *memb = d->name == dt->name;
-        for (size_t i = 0; i < jl_nparams(dt); i++)
-            call_names(jl_tparam(dt, i), sets, member, set, memb);
+        for (jl_datatype_t *d = dt; d != NULL; d = jl_super_naming_set(d))
+            for (size_t i = 0; i < jl_nparams(d); i++)
+                call_names(jl_tparam(d, i), sets, member, set, memb);
     }
 }
 
@@ -7623,9 +7624,10 @@ static int names_a_set_of(jl_value_t *v, jl_array_t *names, int depth) JL_NOTSAF
         return 0;
     if (((jl_datatype_t*)v)->name->open_set && in_list(names, (jl_value_t*)((jl_datatype_t*)v)->name))
         return 1;
-    for (size_t i = 0; i < jl_nparams(v); i++)
-        if (names_a_set_of(jl_tparam(v, i), names, depth + 1))
-            return 1;
+    for (jl_datatype_t *d = (jl_datatype_t*)v; d != NULL; d = jl_super_naming_set(d))
+        for (size_t i = 0; i < jl_nparams(d); i++)
+            if (names_a_set_of(jl_tparam(d, i), names, depth + 1))
+                return 1;
     return 0;
 }
 
@@ -11972,8 +11974,9 @@ static void drop_all_sets(jl_value_t *t, jl_array_t *drops, int depth)
             drop_push(drops, (jl_value_t*)dt->name, (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type);
             return;
         }
-        for (size_t i = 0; i < jl_nparams(dt); i++)
-            drop_all_sets(jl_tparam(dt, i), drops, depth + 1);
+        for (jl_datatype_t *d = dt; d != NULL; d = jl_super_naming_set(d))
+            for (size_t i = 0; i < jl_nparams(d); i++)
+                drop_all_sets(jl_tparam(d, i), drops, depth + 1);
     }
 }
 

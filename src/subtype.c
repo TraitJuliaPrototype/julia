@@ -2104,7 +2104,7 @@ JL_DLLEXPORT int jl_membership_world_range(jl_value_t *t, jl_value_t *sig, size_
     return found;
 }
 
-// the TypeNames of the open sets that occur in t: through parameters, unions, UnionAlls (a
+// the TypeNames of the open sets that occur in t: through parameters, its own and its supertypes', unions, UnionAlls (a
 // variable's lower and upper bound), varargs and an intersection's components
 static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
 {
@@ -2136,8 +2136,9 @@ static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
         if (i == out->len)
             arraylist_push(out, tn);
     }
-    for (size_t i = 0; i < jl_nparams(t); i++)
-        open_sets_in(jl_tparam(t, i), out);
+    for (jl_datatype_t *d = (jl_datatype_t*)t; d != NULL; d = jl_super_naming_set(d))
+        for (size_t i = 0; i < jl_nparams(d); i++)
+            open_sets_in(jl_tparam(d, i), out);
 }
 
 // the entries live in `world` on a TypeName reachable from t (through parameters, a variable's
