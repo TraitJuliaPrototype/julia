@@ -1834,7 +1834,7 @@ int jl_membership_holds_at(jl_value_t *x, jl_value_t *y, size_t world)
 
 // The next type above `d` whose TypeName may hold an entry for what is under it, or NULL. `Any` is under no set, and holds the
 // entries of its type value (`Type{Any}`): a walk meets them where it starts at `Any`, a parameter.
-static jl_datatype_t *next_with_entries(jl_datatype_t *d) JL_NOTSAFEPOINT
+static jl_datatype_t *next_with_entries(jl_datatype_t *d JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
 {
     return d == jl_any_type || d->super == jl_any_type ? NULL : d->super;
 }
@@ -3194,7 +3194,7 @@ static int forall_exists_equal_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e);
 // A variable declared between X and X stands for X alone, in an invariant position too: the types between X and X by memberships
 // (`Union{X, S}`, with S in X) are not X by their declared structure, and `Vector{T} where X<:T<:X` is `Vector{X}`. Without a
 // set in X, the declared types leave only X between X and X.
-static jl_value_t *one_type(jl_value_t *v, jl_stenv_t *e)
+static jl_value_t *one_type(jl_value_t *v JL_PROPAGATES_ROOT, jl_stenv_t *e)
 {
     if (!jl_is_typevar(v) || e->intersection)
         return v;
@@ -5445,12 +5445,12 @@ JL_DLLEXPORT jl_value_t *jl_supertrait_instances(jl_value_t *x)
 // Whether the entry brings a part of the tuple type `x` under `y`, where `x` itself does not match the entry's pattern. Tuple
 // types are covariant, so `Tuple{Any}` holds the member `Tuple{Int}`. The pattern's variables have no one value there: the
 // instance keeps them, and the caller takes back what the walk bound.
-static int entry_holds_part(jl_value_t *x, jl_membership_t *en, jl_value_t *y, jl_stenv_t *e, int R, int param)
+static int entry_holds_part(jl_value_t *x, jl_value_t *member, jl_value_t *instance, jl_value_t *y, jl_stenv_t *e, int R, int param)
 {
-    if (jl_has_empty_intersection(x, en->member))
+    if (jl_has_empty_intersection(x, member))
         return 0;
     e->entryinst++;
-    jl_value_t *ii = R ? intersect(y, en->instance, e, param) : intersect(en->instance, y, e, param);
+    jl_value_t *ii = R ? intersect(y, instance, e, param) : intersect(instance, y, e, param);
     e->entryinst--;
     return ii != jl_bottom_type;
 }
@@ -5497,8 +5497,9 @@ static jl_value_t *intersect_membership(jl_datatype_t *x, jl_value_t *y, jl_sten
             }
             inst = membership_instance((jl_value_t*)xd, en);
             if (inst == NULL) {
+                JL_GC_PROMISE_ROOTED(en); // (entries are never removed from a TypeName's list)
                 // (a tuple type holds others of its name: the member may be one of them)
-                if (!jl_is_tuple_type(xd) || !entry_holds_part((jl_value_t*)xd, en, y, e, R, param))
+                if (!jl_is_tuple_type(xd) || !entry_holds_part((jl_value_t*)xd, en->member, en->instance, y, e, R, param))
                     continue;
                 restore_env(e, &se, 1);
                 res = (jl_value_t*)x;

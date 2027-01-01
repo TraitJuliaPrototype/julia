@@ -1046,7 +1046,7 @@ JL_DLLEXPORT int jl_has_open_set(jl_value_t *v);
 // The supertype of `d` that names a set in a parameter, of its own or of a supertype's (`Box{X}` of `S <: Box{X}`), or NULL: a
 // question about `d` meets it on the way up, with no set named in `d` or in the other type. What `d` is through a set above it
 // is asked at a type that names that set.
-STATIC_INLINE jl_datatype_t *jl_super_naming_set(jl_datatype_t *d) JL_NOTSAFEPOINT
+STATIC_INLINE jl_datatype_t *jl_super_naming_set(jl_datatype_t *d JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
 {
     jl_datatype_t *s = d->super;
     return s == NULL || s == jl_any_type || !s->has_open_set || s->name->open_set ? NULL : s;
