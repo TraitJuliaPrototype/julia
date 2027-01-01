@@ -3599,6 +3599,8 @@ JL_DLLEXPORT void jl_create_system_image(void **_native_data, jl_array_t *workli
     }
     if (_native_data != NULL)
         native_functions = *_native_data;
+    if (!worklist)
+        jl_atomic_store_release(&jl_package_uses, jl_package_uses_kept(1));     // (the code is made: this process ends with its image)
 
     // Make sure we don't run any Julia code concurrently after this point
     // since it will invalidate our serialization preparations
@@ -3662,7 +3664,7 @@ JL_DLLEXPORT void jl_create_system_image(void **_native_data, jl_array_t *workli
         }
         // which package uses which (compiler §7.1), as a pair whose home is the type of its list, before the two that follow
         {
-            jl_svec_t *uses = jl_package_uses_here();
+            jl_svec_t *uses = jl_package_uses_kept(0);
             JL_GC_PUSH1(&uses);
             if (jl_svec_len(uses) > 0) {
                 jl_array_ptr_1d_push(ext_memberships, (jl_value_t*)jl_simplevector_type);

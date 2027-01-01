@@ -434,8 +434,9 @@ JL_DLLEXPORT void jl_note_package_use(jl_module_t *user, jl_module_t *used)
     JL_GC_POP();
 }
 
-// The uses an image keeps: of the packages made in this process
-jl_svec_t *jl_package_uses_here(void)
+// The uses an image keeps: of the packages made in this process, and a system image (`all`) of every package. `Main`'s are the
+// session's own: a session that starts from a system image says its own
+jl_svec_t *jl_package_uses_kept(int all)
 {
     jl_svec_t *uses = jl_atomic_load_acquire(&jl_package_uses);
     jl_svec_t *here = jl_emptysvec;
@@ -445,7 +446,7 @@ jl_svec_t *jl_package_uses_here(void)
         here = fill ? jl_alloc_svec(n) : here;
         n = 0;
         for (size_t i = 0; uses != NULL && i < jl_svec_len(uses); i += 2) {
-            if (jl_svecref(uses, i) == (jl_value_t*)jl_main_module || jl_object_in_image(jl_svecref(uses, i)))
+            if (jl_svecref(uses, i) == (jl_value_t*)jl_main_module || (!all && jl_object_in_image(jl_svecref(uses, i))))
                 continue;
             if (fill) {
                 jl_svecset(here, n, jl_svecref(uses, i));
@@ -458,16 +459,42 @@ jl_svec_t *jl_package_uses_here(void)
     return here;
 }
 
-// Whom a declared result binds (compiler §7.1): of an operation that is a function of the trait's own package, every trait code that
-// calls it; of another package's function, the code of the trait's package and of a package that uses it. Every module uses Base.
-JL_DLLEXPORT int jl_declared_result_binds(jl_module_t *user, jl_typename_t *set, jl_value_t *f)
+// Whether the type `t` names the trait `set`, or a trait declared below it, at any depth: as the traits are declared, by no membership
+static int names_set(jl_value_t *t, jl_typename_t *set) JL_NOTSAFEPOINT
+{
+    if (!jl_has_open_set_in(t))
+        return 0;
+    if (jl_is_unionall(t)) {
+        jl_tvar_t *v = ((jl_unionall_t*)t)->var;
+        return names_set(v->lb, set) || names_set(v->ub, set) || names_set(((jl_unionall_t*)t)->body, set);
+    }
+    if (jl_is_uniontype(t))
+        return names_set(((jl_uniontype_t*)t)->a, set) || names_set(((jl_uniontype_t*)t)->b, set);
+    if (jl_is_vararg(t))
+        return ((jl_vararg_t*)t)->T != NULL && names_set(((jl_vararg_t*)t)->T, set);
+    if (!jl_is_datatype(t))                             // (a variable: read where its `where` stands)
+        return 0;
+    jl_datatype_t *s = ((jl_datatype_t*)t)->name->open_set ? (jl_datatype_t*)t : NULL;
+    for (; s != NULL && s != jl_any_type; s = s->super)
+        if (s->name == set)
+            return 1;
+    for (size_t i = 0; i < jl_nparams(t); i++)
+        if (names_set(jl_tparam(t, i), set))
+            return 1;
+    return 0;
+}
+
+// Whom a declared result binds (compiler §7.1), by what the source of the calling method `m` says: of an operation that is a function of
+// the trait's own package, every trait code that calls it; of another package's function, the code of the trait's package, of a package
+// that uses it, and a method whose signature names the trait. Every module uses Base.
+JL_DLLEXPORT int jl_declared_result_binds(jl_method_t *m, jl_typename_t *set, jl_value_t *f)
 {
     jl_module_t *of = package_root(set->module);
     jl_value_t *ft = jl_unwrap_unionall(jl_is_type(f) ? f : jl_typeof(f));
-    user = package_root(user);
+    jl_module_t *user = package_root(m->module);
     return user == of || of == jl_base_module || of == jl_core_module ||
         (jl_is_datatype(ft) && package_root(((jl_datatype_t*)ft)->name->module) == of) ||
-        package_uses(jl_atomic_load_acquire(&jl_package_uses), user, of);
+        package_uses(jl_atomic_load_acquire(&jl_package_uses), user, of) || names_set(m->sig, set);
 }
 
 static void index_entry(jl_membership_t *en)

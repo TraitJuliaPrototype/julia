@@ -492,7 +492,7 @@ extern jl_genericmemory_t *jl_set_entries JL_GLOBALLY_ROOTED; // the entries at 
 extern jl_genericmemory_t *jl_operation_sets JL_GLOBALLY_ROOTED; // the sets of each operation (datatype.c)
 extern _Atomic(jl_svec_t*) jl_package_uses JL_GLOBALLY_ROOTED; // which package uses which (datatype.c)
 JL_DLLEXPORT void jl_note_package_use(jl_module_t *user, jl_module_t *used);
-jl_svec_t *jl_package_uses_here(void);
+jl_svec_t *jl_package_uses_kept(int all);
 jl_module_t *jl_module_root(jl_module_t *m) JL_NOTSAFEPOINT;
 extern _Atomic(jl_svec_t*) jl_activated_entries JL_GLOBALLY_ROOTED; // the entries images activated (datatype.c)
 extern jl_genericmemory_t *jl_absence_sigs JL_GLOBALLY_ROOTED; // each set's absence signatures (datatype.c)
