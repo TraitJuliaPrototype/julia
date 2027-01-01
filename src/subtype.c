@@ -6433,8 +6433,9 @@ static int might_intersect_concrete(jl_value_t *a)
         // naming one must not be dismissed as unable to meet a concrete.
         // (The subtype_env fast path above still answers direct members by
         // subtype; this arm is the composed/transitive route's conservativity,
-        // intersected down by the entry arms below. Closed world unaffected.)
-        if (((jl_datatype_t*)a)->name->open_set)
+        // intersected down by the entry arms below. Closed world unaffected.) Nor one that
+        // names an intersection of sets.
+        if (((jl_datatype_t*)a)->name->open_set || jl_is_all_type(a))
             return 1;
         int tpl = jl_is_tuple_type(a);
         int i, n = jl_nparams(a);
