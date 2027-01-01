@@ -118,6 +118,11 @@ end
 # so that error messages and types print in their usual way.
 Core.Compiler.closed_verify_world!(Base.get_world_counter())
 
+# What follows is the build's, not the program's: the library's hooks judge a definition for its author, and are not asked about
+# these (each replacement in Base would end the hooks' own code, and have it compiled again for the next)
+ccall(:jl_set_method_definition_hook, Cvoid, (Any,), nothing)
+ccall(:jl_set_check_ended_hook, Cvoid, (Any,), nothing)
+
 # Apply hacks
 
 if Base.JLOptions().trim != 0

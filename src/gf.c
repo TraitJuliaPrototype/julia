@@ -404,8 +404,8 @@ static int mi_policy_uncached(jl_method_instance_t *mi) JL_NOTSAFEPOINT
 {
     jl_value_t *def = mi->def.value;
     if (jl_is_method(def))
-        return jl_method_policy((jl_method_t*)def);
-    if (jl_is_module(def) && jl_options.trim == JL_TRIM_NO) {
+        return jl_method_run_policy((jl_method_t*)def);
+    if (jl_is_module(def)) {
         int8_t mf = ((jl_module_t*)def)->facts;
         if (mf == 1)
             return JL_POLICY_FACTS;
@@ -472,7 +472,7 @@ JL_DLLEXPORT void jl_mi_policy_clear(jl_method_instance_t *mi) JL_NOTSAFEPOINT
 }
 JL_DLLEXPORT int jl_mi_policy_at(jl_method_instance_t *mi, int reach) JL_NOTSAFEPOINT
 {
-    return mi_policy_facts_at(mi, reach);
+    return !jl_infers_trimmed_output() && mi_policy_facts_at(mi, reach);
 }
 // A CodeInstance of Julia's own owner records the policy it was compiled in; a lookup takes only
 // one of the policy wanted. The policy is a mask: whether the code is compiled by facts, and whether it
@@ -492,11 +492,10 @@ STATIC_INLINE int ci_policy_is(jl_code_instance_t *ci, int policy) JL_NOTSAFEPOI
 // JL_POLICY_FOR_OUTPUT for the code of a closed build's output
 int jl_policy_mask(jl_method_instance_t *mi, int policy) JL_NOTSAFEPOINT
 {
-    int output = policy >= JL_POLICY_FOR_OUTPUT - 1;
-    if (output)
-        policy -= JL_POLICY_FOR_OUTPUT;
+    if (policy >= JL_POLICY_FOR_OUTPUT - 1)
+        return JL_CODE_OUTPUT; // an output has no facts policy (compiler §2.6)
     int facts = policy < 0 ? mi_policy_facts_at(mi, JL_REACH_RUNTIME) : policy != 0;
-    return (facts ? JL_CODE_FACTS : 0) | (output ? JL_CODE_OUTPUT : 0);
+    return facts ? JL_CODE_FACTS : 0;
 }
 // The owner of a CodeInstance changed: a program's check, at its end, leaves what holds for every program to the checks
 // after it (`closed_keep!`, compiler §7.6). Neither owner is Julia's, so no code that runs is looked up under either
@@ -513,7 +512,7 @@ JL_DLLEXPORT void jl_ci_set_policy(jl_code_instance_t *ci, int facts) JL_NOTSAFE
         return;
     if (facts >= JL_POLICY_FOR_OUTPUT - 1) {
         jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_OUTPUT);
-        facts -= JL_POLICY_FOR_OUTPUT;
+        facts = 0; // an output has no facts policy (compiler §2.6)
     }
     if (facts < 0)
         return;
@@ -599,7 +598,9 @@ STATIC_INLINE int member_code_dropped(jl_code_instance_t *m)
 // if inference doesn't occur (or can't finish), returns NULL instead
 jl_code_instance_t *jl_type_infer(jl_method_instance_t *mi, size_t world, uint8_t source_mode, uint8_t trim_mode)
 {
-    return jl_type_infer_policy(mi, world, source_mode, trim_mode, mi_policy_facts_at(mi, JL_REACH_RUNTIME));
+    // (code to run is a session's, whatever build this task has in progress)
+    return jl_type_infer_policy(mi, world, source_mode, trim_mode, source_mode == SOURCE_MODE_ABI ?
+                                mi_policy_facts_at(mi, JL_REACH_RUNTIME) : jl_mi_policy_at(mi, JL_REACH_RUNTIME));
 }
 // the same, for code of a policy (compiler §2.3)
 jl_code_instance_t *jl_type_infer_policy(jl_method_instance_t *mi, size_t world, uint8_t source_mode, uint8_t trim_mode, int facts)
@@ -8117,11 +8118,10 @@ JL_DLLEXPORT jl_value_t *jl_rettype_inferred(jl_value_t *owner, jl_method_instan
 // policy of its own has code of that policy only
 JL_DLLEXPORT jl_value_t *jl_rettype_inferred_policy(jl_value_t *owner, jl_method_instance_t *mi, size_t min_world, size_t max_world, int policy) JL_NOTSAFEPOINT
 {
-    int output = policy >= JL_POLICY_FOR_OUTPUT - 1;
-    if (output)
-        policy -= JL_POLICY_FOR_OUTPUT;
+    if (policy >= JL_POLICY_FOR_OUTPUT - 1) // an output has no facts policy (compiler §2.6)
+        return (jl_value_t*)_jl_rettype_inferred(owner, mi, min_world, max_world, JL_CODE_OUTPUT);
     int facts = mi_policy_facts_at(mi, policy < 0 ? JL_REACH_RUNTIME : policy ? JL_REACH_FACTS : JL_REACH_PLAIN);
-    return (jl_value_t*)_jl_rettype_inferred(owner, mi, min_world, max_world, facts | (output ? JL_CODE_OUTPUT : 0));
+    return (jl_value_t*)_jl_rettype_inferred(owner, mi, min_world, max_world, facts);
 }
 
 JL_DLLEXPORT jl_value_t *jl_rettype_inferred_native(jl_method_instance_t *mi, size_t min_world, size_t max_world) JL_NOTSAFEPOINT

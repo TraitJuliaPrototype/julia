@@ -803,10 +803,8 @@ static int method_is_builtin(jl_method_t *m) JL_NOTSAFEPOINT
 // whatever its methods' flags say (facts §6.4); then the method's flag: always facts, or a boundary,
 // which takes the policy of the code that reaches it; then its module's: flag 1 facts; a neutral
 // method plain, and under the test bed the policy of the code that reaches it. A builtin is plain.
-JL_DLLEXPORT int jl_method_policy(jl_method_t *m) JL_NOTSAFEPOINT
+int jl_method_run_policy(jl_method_t *m) JL_NOTSAFEPOINT
 {
-    if (jl_options.trim != JL_TRIM_NO)
-        return JL_POLICY_PLAIN; // a trimmed build has no facts policy (compiler §2.6)
     if (m->module->facts == 2)
         return compiler_by_facts() && !method_is_builtin(m) ? JL_POLICY_CALLER : JL_POLICY_PLAIN;
     if (jl_method_declares_facts(m))
@@ -823,6 +821,18 @@ JL_DLLEXPORT int jl_method_declares_facts(jl_method_t *m) JL_NOTSAFEPOINT
 {
     int flag = m->facts & 3;
     return m->module->facts != 2 && (flag == 2 || jl_method_fully_typed(m) != 0 || (flag != 1 && m->module->facts == 1));
+}
+// Whether this task infers a trimmed build's output, which has no facts policy (compiler §2.6). The code that the
+// build's process runs is a session's (compiler §7.6) and keeps its methods' policies, so the machine code of the
+// packages' images serves it.
+int jl_infers_trimmed_output(void) JL_NOTSAFEPOINT
+{
+    return jl_options.trim != JL_TRIM_NO && jl_current_task->closed_active != jl_nothing;
+}
+// the same policy as the compiler asks for it, for the code it makes
+JL_DLLEXPORT int jl_method_policy(jl_method_t *m) JL_NOTSAFEPOINT
+{
+    return jl_infers_trimmed_output() ? JL_POLICY_PLAIN : jl_method_run_policy(m);
 }
 // whether a method's code is compiled by facts whoever reaches it
 JL_DLLEXPORT int jl_method_is_facts(jl_method_t *m) JL_NOTSAFEPOINT
