@@ -139,7 +139,8 @@ function typejoin(@nospecialize(a), @nospecialize(b))
             for i = 1:n
                 ai, bi = aps[i], bps[i]
                 if ai === bi || (isa(ai,Type) && isa(bi,Type) && invoke(subtype_declared, Tuple{Any, Any}, ai, bi) && invoke(subtype_declared, Tuple{Any, Any}, bi, ai))
-                    aprimary = aprimary{ai}
+                    # (`ai` met the bounds when `a` was made: no membership is asked again, compiler §4.9)
+                    aprimary = ccall(:jl_apply_type_given, Any, (Any, Any), aprimary, ai)
                 else
                     aprimary = aprimary::UnionAll
                     # pushfirst!(vars, aprimary.var)

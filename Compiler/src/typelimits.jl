@@ -861,7 +861,9 @@ end
                             end
                         end
                         if usep
-                            widen = rewrap_unionall(wr{p...}, wr)
+                            # (`wr{p...}`, whose parameters met the bounds when `ti` and `tj` were made: no membership is asked)
+                            for pk in p; widen = ccall(:jl_apply_type_given, Any, (Any, Any), widen, pk); end
+                            widen = rewrap_unionall(widen, wr)
                             widen <: wr || (widen = wr) # sometimes there are cross-constraints on wr that we may lose in this process, but that would cause future calls to this to need to return Any, which is undesirable
                         end
                         simplify[j] = !usep
