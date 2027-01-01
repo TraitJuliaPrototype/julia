@@ -2269,10 +2269,8 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
 // whatever joins or leaves a set (compiler §5.5).
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 {
-    // (where neither names a set, no membership can matter: no set is under a plain type. An evaluation at compile time asks
-    // in world 1 all the same, which counts no question, `membership_asked`: its answer is used)
-    jl_task_t *ct = query_task();
-    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b) && (ct == NULL || !ct->ptls->in_pure_callback))
+    // (where neither names a set, no membership can matter: no set is under a plain type)
+    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
         return jl_subtype(a, b);
     jl_declared_t last = declared_begin();
     int r = jl_subtype(a, b);
@@ -3549,8 +3547,9 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
                     return 1;
                 return 0;
             }
-            if (!iscov && !((jl_datatype_t*)x)->hasfreetypevars) {
+            if (!iscov && !((jl_datatype_t*)x)->hasfreetypevars && !jl_is_unionall(((jl_datatype_t*)x)->name->wrapper)) {
                 // by transitivity, if `wrapper <: y`, then `x <: y` if x is a leaf type of its name
+                // (a wrapper with variables never says so, and its bounds would ask a membership)
                 if (obvious_subtype(((jl_datatype_t*)x)->name->wrapper, y, y0, subtype) && *subtype)
                     return 1;
             }
