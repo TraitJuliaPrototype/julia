@@ -88,7 +88,7 @@ typedef struct jl_varbinding_t {
     // moved outside ours.
     jl_array_t *innervars;
     struct jl_varbinding_t *prev;
-    int8_t given; // its value met the bounds because a type made with it exists (meets_by_making); asked at any other place
+    jl_datatype_t *given; // the type whose making met the bounds for its value (meets_by_making); asked at any other place
 } jl_varbinding_t;
 
 typedef struct jl_ivarbinding_t {
@@ -132,6 +132,7 @@ typedef struct jl_stenv_t {
     // parameter's place (made_bound)
     jl_datatype_t *made;
     size_t made_at;
+    jl_datatype_t *giving; // while a bound that this type gives is compared: what else it gave holds there
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -889,7 +890,8 @@ static int reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e);
 // and no membership is asked. A bound that is tighter than the wrapper's own is asked as any other.
 
 // The bound that the wrapper of `t` puts on its parameter `i` (the upper or the lower), at the parameters of `t`; NULL where
-// it asks no open set, and where making `t` did not ask it: a free variable in the parameter or in the bound.
+// it asks no open set and names no parameter, and where making `t` did not ask it: a free variable in the parameter or in
+// the bound.
 static jl_value_t *made_bound(jl_datatype_t *t, size_t i, int upper)
 {
     jl_value_t *w = t->name->wrapper, *p = jl_tparam(t, i);
@@ -898,16 +900,19 @@ static jl_value_t *made_bound(jl_datatype_t *t, size_t i, int upper)
     jl_value_t *b = upper ? ((jl_unionall_t*)w)->var->ub : ((jl_unionall_t*)w)->var->lb;
     if (b == (upper ? (jl_value_t*)jl_any_type : jl_bottom_type) || !jl_is_type(p) || jl_has_free_typevars(p))
         return NULL;
+    int names = 0;
     JL_GC_PUSH1(&b);
     w = t->name->wrapper;
     for (size_t j = 0; j < i && b != NULL; j++) { // a bound that names the parameters before it
         jl_tvar_t *v = ((jl_unionall_t*)w)->var;
-        if (jl_has_typevar(b, v))
+        if (jl_has_typevar(b, v)) {
+            names = 1;
             b = jl_substitute_var_nothrow(b, v, jl_tparam(t, j), 1);
+        }
         w = ((jl_unionall_t*)w)->body;
     }
     JL_GC_POP();
-    return b != NULL && !jl_has_free_typevars(b) && (jl_has_open_set_in(b) || jl_has_open_set_in(p)) ? b : NULL;
+    return b != NULL && !jl_has_free_typevars(b) && (names || jl_has_open_set_in(b) || jl_has_open_set_in(p)) ? b : NULL;
 }
 
 // Questions by the declared types: no membership entry is in force in world 1, since each is declared in a later one. The
@@ -953,8 +958,11 @@ static int meets_by_making(jl_varbinding_t *vb, jl_value_t *x, jl_datatype_t *t,
     else if (ub != NULL || lb != NULL) {
         jl_savedenv_t se; // (a question at a bound that names other variables binds them)
         save_env(e, &se, 1);
+        jl_datatype_t *last = e->giving;
+        e->giving = t;
         int gu = ub != NULL && subtype_ccheck_declared(ub, vb->ub, e, vb);
         int gl = lb != NULL && vb->lb != jl_bottom_type && subtype_ccheck_declared(vb->lb, lb, e, vb);
+        e->giving = last;
         ans = (gu || gl) && (gu || subtype_ccheck(x, vb->ub, e, vb)) && (gl || subtype_ccheck(vb->lb, x, e, vb));
         if (!ans)
             restore_env(e, &se, 1);
@@ -962,7 +970,7 @@ static int meets_by_making(jl_varbinding_t *vb, jl_value_t *x, jl_datatype_t *t,
     }
     if (ans) {
         vb->lb = vb->ub = x;
-        vb->given = !e->intersection;
+        vb->given = e->intersection ? NULL : t;
     }
     JL_GC_POP();
     return ans;
@@ -972,7 +980,7 @@ static int meets_by_making(jl_varbinding_t *vb, jl_value_t *x, jl_datatype_t *t,
 // (`Tuple{W{Int,X}, X} where X<:Marked`): they are asked there, whichever place the walk meets first.
 static int given_holds(jl_varbinding_t *vb, jl_stenv_t *e)
 {
-    return !vb->given || (subtype_ccheck(vb->ub, vb->var->ub, e, vb) && subtype_ccheck(vb->var->lb, vb->lb, e, vb));
+    return vb->given == NULL || vb->given == e->giving || (subtype_ccheck(vb->ub, vb->var->ub, e, vb) && subtype_ccheck(vb->var->lb, vb->lb, e, vb));
 }
 
 // check that type var `b` is <: `a`, and update b's upper bound.
@@ -2261,7 +2269,10 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
 // whatever joins or leaves a set (compiler §5.5).
 JL_DLLEXPORT int jl_subtype_declared(jl_value_t *a, jl_value_t *b)
 {
-    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b))
+    // (where neither names a set, no membership can matter: no set is under a plain type. An evaluation at compile time asks
+    // in world 1 all the same, which counts no question, `membership_asked`: its answer is used)
+    jl_task_t *ct = query_task();
+    if (!jl_has_open_set_in(a) && !jl_has_open_set_in(b) && (ct == NULL || !ct->ptls->in_pure_callback))
         return jl_subtype(a, b);
     jl_declared_t last = declared_begin();
     int r = jl_subtype(a, b);
@@ -3298,6 +3309,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->entryinst = 0;
     e->made = NULL;
     e->made_at = 0;
+    e->giving = NULL;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;

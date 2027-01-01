@@ -1054,6 +1054,7 @@ typedef struct {
 void jl_swap_type_state(jl_type_state_t *s) JL_NOTSAFEPOINT;
 jl_value_t *jl_apply_type_asking(jl_value_t *tc, jl_value_t **params, size_t n);
 JL_DLLEXPORT jl_value_t *jl_apply_type_noted(jl_value_t *head, jl_array_t *params);
+JL_DLLEXPORT jl_value_t *jl_apply_type_given(jl_value_t *u, jl_value_t *p);
 JL_DLLEXPORT int jl_is_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_open_set(jl_value_t *T);
 JL_DLLEXPORT void jl_set_standin(jl_value_t *T);

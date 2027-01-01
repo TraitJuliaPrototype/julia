@@ -1749,10 +1749,37 @@ JL_EXTENSION struct _jl_typestack_t {
 static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow);
 static jl_svec_t *inst_ftypes(jl_svec_t *p, jl_typeenv_t *env, jl_typestack_t *stack, int cacheable);
 
+// What a type that exists gives, its parameters or itself under another name for a variable, met the bounds when that type
+// was made: no membership is asked again (subtype.c, made_bound), so what is built of it is the same in every world. The
+// bounds are asked by the declared types (no entry is live in world 1), and one that a membership can meet holds.
+typedef struct { size_t world; int making; } jl_given_t;
+static jl_given_t given_begin(void) JL_NOTSAFEPOINT
+{
+    int making = jl_set_making_fields(1);
+    jl_given_t last = {jl_set_membership_query_world(1), making};
+    return last;
+}
+static void given_end(jl_given_t last) JL_NOTSAFEPOINT
+{
+    jl_set_membership_query_world(last.world);
+    jl_set_making_fields(last.making);
+}
+
+// `t` at `val` for the variable of `env`
+static jl_value_t *inst_var(jl_value_t *t, jl_typeenv_t *env, int nothrow)
+{
+    if (!jl_is_typevar(env->val))
+        return inst_type_w_(t, env, NULL, 1, nothrow);
+    jl_given_t last = given_begin(); // (a handler restores it)
+    t = inst_type_w_(t, env, NULL, 1, nothrow);
+    given_end(last);
+    return t;
+}
+
 JL_DLLEXPORT jl_value_t *jl_instantiate_unionall(jl_unionall_t *u, jl_value_t *p)
 {
     jl_typeenv_t env = { u->var, p, NULL };
-    return inst_type_w_(u->body, &env, NULL, 1, 0);
+    return inst_var(u->body, &env, 0);
 }
 
 jl_unionall_t *jl_rename_unionall(jl_unionall_t *u)
@@ -1773,7 +1800,7 @@ jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t 
         return t;
     nothrow = jl_is_typevar(val) ? 0 : nothrow;
     jl_typeenv_t env = { var, val, NULL };
-    return inst_type_w_(t, &env, NULL, 1, nothrow);
+    return inst_var(t, &env, nothrow);
 }
 
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val)
@@ -1781,7 +1808,7 @@ jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val)
     if (val == (jl_value_t*)var)
         return t;
     jl_typeenv_t env = { var, val, NULL };
-    return inst_type_w_(t, &env, NULL, 1, 0);
+    return inst_var(t, &env, 0);
 }
 
 jl_value_t *jl_unwrap_unionall(jl_value_t *v)
@@ -2509,6 +2536,15 @@ int jl_instance_holds(jl_value_t *t, jl_value_t **given, size_t n)
             jl_rethrow();
     }
     return holds;
+}
+
+// `u{p}` for the join of types that exist: `p` is a parameter of one of them, and `u` their wrapper at the parameters before it
+JL_DLLEXPORT jl_value_t *jl_apply_type_given(jl_value_t *u, jl_value_t *p)
+{
+    jl_given_t last = given_begin(); // (a handler restores it)
+    jl_value_t *t = jl_apply_type1(u, p);
+    given_end(last);
+    return t;
 }
 
 // The answer of `Core.apply_type(head, params...)` for inference: the type, `nothing` where it throws, and where a bound
