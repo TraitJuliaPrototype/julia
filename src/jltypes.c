@@ -2201,6 +2201,38 @@ void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable)
     dt->hash = typekey_hash(dt->name, jl_svec_data(dt->parameters), l, cacheable);
 }
 
+// Whether `dt` occurs in `t`; the types on the way to it get the bit that `dt` has now.
+static int mark_naming(jl_value_t *t, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    int in = 0;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
+        in |= mark_naming(((jl_unionall_t*)t)->var->lb, dt) | mark_naming(((jl_unionall_t*)t)->var->ub, dt);
+    if (jl_is_uniontype(t))
+        return in | mark_naming(((jl_uniontype_t*)t)->a, dt) | mark_naming(((jl_uniontype_t*)t)->b, dt);
+    if (jl_is_vararg(t))
+        return in | (((jl_vararg_t*)t)->T != NULL && mark_naming(((jl_vararg_t*)t)->T, dt));
+    if (!jl_is_datatype(t) || t == (jl_value_t*)dt)
+        return in | (t == (jl_value_t*)dt);
+    int below = 0;
+    for (size_t i = 0; i < jl_nparams(t); i++)
+        below |= mark_naming(jl_tparam(t, i), dt);
+    if (below)
+        ((jl_datatype_t*)t)->has_open_set = 1;
+    return in | below;
+}
+
+// `dt` has its supertype now: it names the sets that a closed one names in its parameters. So do the types made before, for
+// that supertype, that name `dt` (`S <: Box{Vector{S}, X}`).
+void jl_add_super_sets(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    jl_datatype_t *super = dt->has_open_set ? NULL : jl_super_naming_set(dt, NULL);
+    if (super == NULL)
+        return;
+    dt->has_open_set = 1;
+    for (size_t i = 0; i < jl_nparams(super); i++)
+        mark_naming(jl_tparam(super, i), dt);
+}
+
 static int check_datatype_parameters(jl_typename_t *tn, jl_value_t **params, size_t np, int nothrow)
 {
     jl_value_t *wrapper = tn->wrapper;
@@ -3058,6 +3090,7 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         }
         ndt->super = (jl_datatype_t *)super;
         jl_gc_wb(ndt, ndt->super);
+        jl_add_super_sets(ndt);
     }
     jl_svec_t *ftypes = dt->types;
     if (ftypes == NULL)
@@ -3590,6 +3623,7 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
 
         ndt->super = (jl_datatype_t*)inst_type_w_((jl_value_t*)t->super, &env[n - 1], &top, 1, 0);
         jl_gc_wb(ndt, ndt->super);
+        jl_add_super_sets(ndt);
     }
 
     if (t->types != jl_emptysvec) {

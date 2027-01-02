@@ -1053,6 +1053,27 @@ STATIC_INLINE int jl_has_open_set_in(jl_value_t *v) JL_NOTSAFEPOINT
 JL_DLLEXPORT int jl_has_open_set(jl_value_t *v);
 JL_DLLEXPORT uint8_t jl_result_within(jl_value_t *r, jl_value_t *T); // a declared result's test (builtins.c, compiler §7.1)
 JL_DLLEXPORT int jl_result_has_open_place(jl_value_t *T);
+// The names whose supertypes a walk is reading, from the innermost out. A type may name itself there (`S <: Box{S,X}`), and the
+// walk would not end: what a declaration says of its supertypes is read once on a way down, and the parameters of each
+// application where it stands.
+typedef struct _jl_climb_t {
+    jl_typename_t *name;
+    const struct _jl_climb_t *up;
+} jl_climb_t;
+// The supertype of `d` that names a set in a parameter, of its own or of a supertype's (`Box{X}` of `S <: Box{X}`), or NULL: a
+// question about `d` meets it on the way up, with no set named in `d` or in the other type. What `d` is through a set above it
+// is asked at a type that names that set. NULL too where the walk reads the supertypes of `d`'s name already.
+STATIC_INLINE jl_datatype_t *jl_super_naming_set(jl_datatype_t *d JL_PROPAGATES_ROOT, const jl_climb_t *up) JL_NOTSAFEPOINT
+{
+    jl_datatype_t *s = d->super;
+    if (s == NULL || s == jl_any_type || !s->has_open_set || s->name->open_set)
+        return NULL;
+    for (; up != NULL; up = up->up)
+        if (up->name == d->name)
+            return NULL;
+    return s;
+}
+void jl_add_super_sets(jl_datatype_t *dt) JL_NOTSAFEPOINT;
 // applications whose bounds ask an open set (jltypes.c; compiler §4.8)
 JL_DLLEXPORT int jl_applies_bounds(jl_value_t *t, int given) JL_NOTSAFEPOINT;
 void jl_add_declared_bounds(jl_datatype_t *dt);

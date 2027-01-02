@@ -1832,6 +1832,13 @@ int jl_membership_holds_at(jl_value_t *x, jl_value_t *y, size_t world)
     return ans;
 }
 
+// The next type above `d` whose TypeName may hold an entry for what is under it, or NULL. `Any` is under no set, and holds the
+// entries of its type value (`Type{Any}`): a walk meets them where it starts at `Any`, a parameter.
+static jl_datatype_t *next_with_entries(jl_datatype_t *d JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    return d == jl_any_type || d->super == jl_any_type ? NULL : d->super;
+}
+
 // The world range over which the memberships that a question about t can read
 // are what they are in `world`: each entry on a TypeName reachable from t, through
 // parameters, supertypes and entries' instances, narrows [*lo, *hi] to the worlds
@@ -1862,7 +1869,7 @@ static int membership_range_visit(jl_value_t *t, size_t world, size_t *lo, size_
     int found = 0;
     for (size_t i = 0; i < jl_nparams(dt); i++)
         found |= membership_range_visit(jl_tparam(dt, i), world, lo, hi, seen);
-    for (jl_datatype_t *d = dt; d != NULL && d != jl_any_type; d = d->super) {
+    for (jl_datatype_t *d = dt; d != NULL; d = next_with_entries(d)) {
         size_t i;
         for (i = 0; i < seen->len; i++)
             if (seen->items[i] == d->name)
@@ -1914,7 +1921,7 @@ JL_DLLEXPORT int jl_type_has_memberships(jl_value_t *t) JL_NOTSAFEPOINT
         return jl_type_has_memberships(((jl_vararg_t*)t)->T);
     if (!jl_is_datatype(t))
         return 0;
-    for (jl_datatype_t *d = (jl_datatype_t*)t; d != NULL && d != jl_any_type; d = d->super)
+    for (jl_datatype_t *d = (jl_datatype_t*)t; d != NULL; d = next_with_entries(d))
         if (jl_svec_len(jl_typename_memberships(d->name)) != 0)
             return 1;
     for (size_t i = 0; i < jl_nparams(t); i++)
@@ -1944,7 +1951,7 @@ int jl_membership_range_is_fast(size_t world) JL_NOTSAFEPOINT
     return world != 0 && world >= jl_atomic_load_acquire(&membership_last_change);
 }
 
-static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT;
+static void open_sets_in(jl_value_t *t, arraylist_t *out, const jl_climb_t *up) JL_NOTSAFEPOINT;
 
 // whether a kind of type object (`DataType`, `UnionAll`, `Union`, `Type{T}` with a free `T`) is at a covariant place
 // of `t`: an argument, a union's component, a tuple's element (compiler §4.10)
@@ -2088,7 +2095,7 @@ JL_DLLEXPORT int jl_membership_world_range(jl_value_t *t, jl_value_t *sig, size_
         if (sig != NULL && jl_type_has_kind(t)) {
             arraylist_t sets;
             arraylist_new(&sets, 0);
-            open_sets_in(sig, &sets);
+            open_sets_in(sig, &sets, NULL);
             for (size_t i = 0; i < sets.len; i++)
                 found |= value_entries_range((jl_typename_t*)sets.items[i], world, lo, hi, 0);
             arraylist_free(&sets);
@@ -2097,25 +2104,25 @@ JL_DLLEXPORT int jl_membership_world_range(jl_value_t *t, jl_value_t *sig, size_
     return found;
 }
 
-// the TypeNames of the open sets that occur in t: through parameters, unions, UnionAlls (a
+// the TypeNames of the open sets that occur in t: through parameters, its own and its supertypes', unions, UnionAlls (a
 // variable's lower and upper bound), varargs and an intersection's components
-static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
+static void open_sets_in(jl_value_t *t, arraylist_t *out, const jl_climb_t *up) JL_NOTSAFEPOINT
 {
     if (t == NULL)
         return;
     if (jl_is_unionall(t)) {
-        open_sets_in(((jl_unionall_t*)t)->var->lb, out);
-        open_sets_in(((jl_unionall_t*)t)->var->ub, out);
-        open_sets_in(((jl_unionall_t*)t)->body, out);
+        open_sets_in(((jl_unionall_t*)t)->var->lb, out, up);
+        open_sets_in(((jl_unionall_t*)t)->var->ub, out, up);
+        open_sets_in(((jl_unionall_t*)t)->body, out, up);
         return;
     }
     if (jl_is_uniontype(t)) {
-        open_sets_in(((jl_uniontype_t*)t)->a, out);
-        open_sets_in(((jl_uniontype_t*)t)->b, out);
+        open_sets_in(((jl_uniontype_t*)t)->a, out, up);
+        open_sets_in(((jl_uniontype_t*)t)->b, out, up);
         return;
     }
     if (jl_is_vararg(t)) {
-        open_sets_in(jl_unwrap_vararg(t), out);
+        open_sets_in(jl_unwrap_vararg(t), out, up);
         return;
     }
     if (!jl_is_datatype(t) || !((jl_datatype_t*)t)->has_open_set)
@@ -2130,7 +2137,11 @@ static void open_sets_in(jl_value_t *t, arraylist_t *out) JL_NOTSAFEPOINT
             arraylist_push(out, tn);
     }
     for (size_t i = 0; i < jl_nparams(t); i++)
-        open_sets_in(jl_tparam(t, i), out);
+        open_sets_in(jl_tparam(t, i), out, up);
+    jl_climb_t here = {((jl_datatype_t*)t)->name, up};
+    for (jl_datatype_t *d = (jl_datatype_t*)t; (d = jl_super_naming_set(d, up)) != NULL; here.name = d->name)
+        for (size_t i = 0; i < jl_nparams(d); i++)
+            open_sets_in(jl_tparam(d, i), out, &here);
 }
 
 // the entries live in `world` on a TypeName reachable from t (through parameters, a variable's
@@ -2160,7 +2171,7 @@ static void membership_entries_visit(jl_value_t *t, size_t world, arraylist_t *t
     jl_datatype_t *dt = (jl_datatype_t*)t;
     for (size_t i = 0; i < jl_nparams(dt); i++)
         membership_entries_visit(jl_tparam(dt, i), world, targets, out, seen);
-    for (jl_datatype_t *d = dt; d != NULL && d != jl_any_type; d = d->super) {
+    for (jl_datatype_t *d = dt; d != NULL; d = next_with_entries(d)) {
         size_t i;
         for (i = 0; i < seen->len; i++)
             if (seen->items[i] == d->name)
@@ -2213,8 +2224,8 @@ static void asked_sets_in(jl_value_t *t, arraylist_t *out, arraylist_t *seen) JL
             return;
     arraylist_push(seen, t);
     jl_datatype_t *dt = (jl_datatype_t*)t;
-    open_sets_in(dt->name->wrapper, out);
-    open_sets_in(t, out);
+    open_sets_in(dt->name->wrapper, out, NULL);
+    open_sets_in(t, out, NULL);
     for (size_t i = 0; i < jl_nparams(dt); i++)
         asked_sets_in(jl_tparam(dt, i), out, seen);
     asked_sets_in((jl_value_t*)dt->super, out, seen);
@@ -2254,8 +2265,8 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
     arraylist_new(&out, 0);
     arraylist_new(&seen, 0);
     arraylist_new(&asked, 0);
-    open_sets_in(X, &targets);
-    open_sets_in(S, &targets);
+    open_sets_in(X, &targets, NULL);
+    open_sets_in(S, &targets, NULL);
     for (size_t n = 0, na = 0; n < targets.len || na < asked.len; ) {
         n = targets.len;
         na = asked.len;
@@ -2265,7 +2276,7 @@ JL_DLLEXPORT jl_value_t *jl_membership_entries_for(jl_value_t *S, jl_value_t *X,
         for (size_t i = 0; i < na; i++)
             membership_entries_visit((jl_value_t*)asked.items[i], world, &targets, &out, &seen);
         for (size_t i = 0; i < out.len; i++) {
-            open_sets_in(((jl_membership_t*)out.items[i])->member, &targets);
+            open_sets_in(((jl_membership_t*)out.items[i])->member, &targets, NULL);
             asked_sets_in(((jl_membership_t*)out.items[i])->instance, &targets, &asked);
         }
     }
@@ -2331,18 +2342,11 @@ JL_DLLEXPORT int jl_could_join(jl_value_t *S, jl_value_t *X)
     if (!jl_is_datatype(su) || !jl_is_datatype(xu))
         return 1; // unknown shapes are conservative
     jl_datatype_t *sud = (jl_datatype_t*)su, *xud = (jl_datatype_t*)xu;
-    if (jl_is_type_type(su) && xud->name->open_set) {
-        // Type{S} joins a set X exactly when S does (the induced entry, §2.8); against any other
-        // type (`Type{<:X}`) the parameters are compared below
-        jl_value_t *tp0 = jl_tparam0((jl_datatype_t*)su);
-        if (jl_is_datatype(tp0) && !jl_has_free_typevars(tp0))
-            return jl_could_join(tp0, X);
-    }
     if (xud->name->open_set && sud->name != xud->name) {
         if (sud->name == jl_datatype_type->name || sud->name == jl_type_typename ||
             sud->name == jl_unionall_type->name || sud->name == jl_uniontype_type->name)
             return 1; // type objects of every kind (`Dict` is a UnionAll): a later entry for Type{S}
-                      // answers (compiler §4.10)
+                      // answers, whether S itself could join or not (`Type{X}` in X; compiler §4.10)
         // a differently-headed S could join the family later unless it is a Core kind
         return !sud->name->never_member;
     }
@@ -3984,8 +3988,8 @@ int jl_has_intersect_type_not_kind(jl_value_t *t)
     if (jl_is_datatype(t)) {
         if (((jl_datatype_t*)t)->name == jl_type_typename)
             return 1;
-        // a type value is a member of a set by an entry for Type{S}
-        if (((jl_datatype_t*)t)->name->open_set)
+        // a type value is a member of a set by an entry for Type{S}, and so of an intersection that names a set
+        if (((jl_datatype_t*)t)->name->open_set || jl_is_all_type(t))
             return 1;
     }
     return 0;
@@ -4040,10 +4044,10 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
                         }
                     }
                 }
-                else if (!((jl_datatype_t*)t2)->name->open_set) {
+                else if (!((jl_datatype_t*)t2)->name->open_set && !jl_is_all_type(t2)) {
                     return 0;
                 }
-                // a set: a type value is a member by an entry for Type{S}, below
+                // a set, or an intersection of sets: a type value is a member by an entry for Type{S}, below
             }
             if (jl_subtype(jl_typeof(x), t))
                 return 1;
@@ -5422,11 +5426,25 @@ JL_DLLEXPORT jl_value_t *jl_supertrait_instances(jl_value_t *x)
     return (jl_value_t*)out;
 }
 
+// Whether the entry brings a part of the tuple type `x` under `y`, where `x` itself does not match the entry's pattern. Tuple
+// types are covariant, so `Tuple{Any}` holds the member `Tuple{Int}`. The pattern's variables have no one value there: the
+// instance keeps them, and the caller takes back what the walk bound.
+static int entry_holds_part(jl_value_t *x, jl_value_t *member, jl_value_t *instance, jl_value_t *y, jl_stenv_t *e, int R, int param)
+{
+    if (jl_has_empty_intersection(x, member))
+        return 0;
+    e->entryinst++;
+    jl_value_t *ii = R ? intersect(y, instance, e, param) : intersect(instance, y, e, param);
+    e->entryinst--;
+    return ii != jl_bottom_type;
+}
+
 // x ∩ y for an open set y (R: y is the left side) where the chains missed. As
 // intersect_sub_datatype does with a supertype, intersect the instance of each
 // live entry of x and of the types on its chain with y: x meets y when one of
 // them does. With variables in x the match cannot be decided here, and x is the
 // answer when an entry of x's could lead to y (intersection may over-approximate).
+// So it is where x is a tuple type and the member a part of it.
 static jl_value_t *intersect_membership(jl_datatype_t *x, jl_value_t *y, jl_stenv_t *e, int R, int param)
 {
     // inside an invariant parameter two types meet only where they are equal by their declared
@@ -5462,8 +5480,15 @@ static jl_value_t *intersect_membership(jl_datatype_t *x, jl_value_t *y, jl_sten
                 break;
             }
             inst = membership_instance((jl_value_t*)xd, en);
-            if (inst == NULL)
-                continue;
+            if (inst == NULL) {
+                JL_GC_PROMISE_ROOTED(en); // (entries are never removed from a TypeName's list)
+                // (a tuple type holds others of its name: the member may be one of them)
+                if (!jl_is_tuple_type(xd) || !entry_holds_part((jl_value_t*)xd, en->member, en->instance, y, e, R, param))
+                    continue;
+                restore_env(e, &se, 1);
+                res = (jl_value_t*)x;
+                break;
+            }
             e->entryinst++;
             jl_value_t *ii = R ? intersect(y, inst, e, param) : intersect(inst, y, e, param);
             e->entryinst--;
@@ -6412,8 +6437,9 @@ static int might_intersect_concrete(jl_value_t *a)
         // naming one must not be dismissed as unable to meet a concrete.
         // (The subtype_env fast path above still answers direct members by
         // subtype; this arm is the composed/transitive route's conservativity,
-        // intersected down by the entry arms below. Closed world unaffected.)
-        if (((jl_datatype_t*)a)->name->open_set)
+        // intersected down by the entry arms below. Closed world unaffected.) Nor one that
+        // names an intersection of sets.
+        if (((jl_datatype_t*)a)->name->open_set || jl_is_all_type(a))
             return 1;
         int tpl = jl_is_tuple_type(a);
         int i, n = jl_nparams(a);

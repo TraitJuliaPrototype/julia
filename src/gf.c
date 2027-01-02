@@ -6403,21 +6403,21 @@ static void bound_variable_targets(jl_value_t *member, jl_array_t *sets, jl_arra
 
 // Whether the type names one of `sets`, and whether a type of the member can be in it: it names the member's own name, a
 // name above it, or a name under it. Read from the type alone, so that few calls are asked by subtyping.
-static void call_names(jl_value_t *t, jl_array_t *sets, jl_typename_t *member, int *set, int *memb) JL_NOTSAFEPOINT
+static void call_names(jl_value_t *t, jl_array_t *sets, jl_typename_t *member, int *set, int *memb, const jl_climb_t *up) JL_NOTSAFEPOINT
 {
     if (t == NULL || (*set && *memb))
         return;
     if (jl_is_unionall(t)) {
-        call_names(((jl_unionall_t*)t)->var->lb, sets, member, set, memb);
-        call_names(((jl_unionall_t*)t)->var->ub, sets, member, set, memb);
-        call_names(((jl_unionall_t*)t)->body, sets, member, set, memb);
+        call_names(((jl_unionall_t*)t)->var->lb, sets, member, set, memb, up);
+        call_names(((jl_unionall_t*)t)->var->ub, sets, member, set, memb, up);
+        call_names(((jl_unionall_t*)t)->body, sets, member, set, memb, up);
     }
     else if (jl_is_uniontype(t)) {
-        call_names(((jl_uniontype_t*)t)->a, sets, member, set, memb);
-        call_names(((jl_uniontype_t*)t)->b, sets, member, set, memb);
+        call_names(((jl_uniontype_t*)t)->a, sets, member, set, memb, up);
+        call_names(((jl_uniontype_t*)t)->b, sets, member, set, memb, up);
     }
     else if (jl_is_vararg(t)) {
-        call_names(((jl_vararg_t*)t)->T, sets, member, set, memb);
+        call_names(((jl_vararg_t*)t)->T, sets, member, set, memb, up);
     }
     else if (jl_is_datatype(t)) {
         jl_datatype_t *dt = (jl_datatype_t*)t;
@@ -6431,7 +6431,11 @@ static void call_names(jl_value_t *t, jl_array_t *sets, jl_typename_t *member, i
             for (jl_datatype_t *d = (jl_datatype_t*)jl_unwrap_unionall(member->wrapper); !*memb && d != NULL && d != jl_any_type; d = d->super)
                 *memb = d->name == dt->name;
         for (size_t i = 0; i < jl_nparams(dt); i++)
-            call_names(jl_tparam(dt, i), sets, member, set, memb);
+            call_names(jl_tparam(dt, i), sets, member, set, memb, up);
+        jl_climb_t here = {dt->name, up};
+        for (jl_datatype_t *d = dt; (d = jl_super_naming_set(d, up)) != NULL; here.name = d->name)
+            for (size_t i = 0; i < jl_nparams(d); i++)
+                call_names(jl_tparam(d, i), sets, member, set, memb, &here);
     }
 }
 
@@ -6454,8 +6458,8 @@ static int declared_bound_names(jl_value_t *t, jl_array_t *sets) JL_NOTSAFEPOINT
     if (!jl_is_tuple_type(t)) {
         int set = 0, memb = 1;
         for (jl_value_t *w = ((jl_datatype_t*)t)->name->wrapper; w != NULL && jl_is_unionall(w) && !set; w = ((jl_unionall_t*)w)->body) {
-            call_names(((jl_unionall_t*)w)->var->lb, sets, NULL, &set, &memb);
-            call_names(((jl_unionall_t*)w)->var->ub, sets, NULL, &set, &memb);
+            call_names(((jl_unionall_t*)w)->var->lb, sets, NULL, &set, &memb, NULL);
+            call_names(((jl_unionall_t*)w)->var->ub, sets, NULL, &set, &memb, NULL);
         }
         if (set)
             return 1;
@@ -6636,7 +6640,7 @@ static void related_call_targets(jl_value_t *member, jl_array_t *sets, size_t ma
         for (size_t i = !unnamed; i < jl_array_nrows(asked); i++) {
             call = jl_array_ptr_ref(asked, i);
             int set = 0, memb = mname == NULL;
-            call_names(call, sets, mname, &set, &memb);
+            call_names(call, sets, mname, &set, &memb, NULL);
             if (!memb || !(set || nbounded))
                 continue;
             size_t from = jl_array_nrows(out);
@@ -7609,24 +7613,29 @@ static void membership_unorder_one(jl_method_t *m, jl_method_t *other, size_t wo
 }
 
 // Whether a type names one of the sets `names` (typenames), or is deeper than the walk looks.
-static int names_a_set_of(jl_value_t *v, jl_array_t *names, int depth) JL_NOTSAFEPOINT
+static int names_a_set_of(jl_value_t *v, jl_array_t *names, int depth, const jl_climb_t *up) JL_NOTSAFEPOINT
 {
     if (depth > 8)
         return 1;
     v = jl_unwrap_unionall(v);
     if (jl_is_vararg(v))
-        return jl_unwrap_vararg(v) && names_a_set_of(jl_unwrap_vararg(v), names, depth + 1);
+        return jl_unwrap_vararg(v) && names_a_set_of(jl_unwrap_vararg(v), names, depth + 1, up);
     if (jl_is_typevar(v))
-        return names_a_set_of(((jl_tvar_t*)v)->ub, names, depth + 1);
+        return names_a_set_of(((jl_tvar_t*)v)->ub, names, depth + 1, up);
     if (jl_is_uniontype(v)) // a union's nesting is no depth
-        return names_a_set_of(((jl_uniontype_t*)v)->a, names, depth) || names_a_set_of(((jl_uniontype_t*)v)->b, names, depth);
+        return names_a_set_of(((jl_uniontype_t*)v)->a, names, depth, up) || names_a_set_of(((jl_uniontype_t*)v)->b, names, depth, up);
     if (!jl_is_datatype(v))
         return 0;
     if (((jl_datatype_t*)v)->name->open_set && in_list(names, (jl_value_t*)((jl_datatype_t*)v)->name))
         return 1;
     for (size_t i = 0; i < jl_nparams(v); i++)
-        if (names_a_set_of(jl_tparam(v, i), names, depth + 1))
+        if (names_a_set_of(jl_tparam(v, i), names, depth + 1, up))
             return 1;
+    jl_climb_t here = {((jl_datatype_t*)v)->name, up};
+    for (jl_datatype_t *d = (jl_datatype_t*)v; (d = jl_super_naming_set(d, up)) != NULL; here.name = d->name)
+        for (size_t i = 0; i < jl_nparams(d); i++)
+            if (names_a_set_of(jl_tparam(d, i), names, depth + 1, &here))
+                return 1;
     return 0;
 }
 
@@ -7652,7 +7661,7 @@ static void methods_at_sets(jl_array_t *names, jl_array_t *out)
         jl_sig_lower_bounds((jl_value_t*)m->sig, &lbs, 0);
         int at = sig_places_past_depth((jl_value_t*)m->sig, 0);
         for (size_t j = 0; j < lbs.len && !at; j++)
-            at = names_a_set_of((jl_value_t*)lbs.items[j], names, 0);
+            at = names_a_set_of((jl_value_t*)lbs.items[j], names, 0, NULL);
         arraylist_free(&lbs);
         if (at)
             jl_array_ptr_1d_push(out, (jl_value_t*)m);
@@ -11946,25 +11955,25 @@ static void drop_push(jl_array_t *drops, jl_value_t *set, jl_value_t *member, jl
 }
 
 // every membership of the sets named in `t` at any depth
-static void drop_all_sets(jl_value_t *t, jl_array_t *drops, int depth)
+static void drop_all_sets(jl_value_t *t, jl_array_t *drops, int depth, const jl_climb_t *up)
 {
     if (depth > 8 || t == NULL)
         return;
     while (jl_is_unionall(t)) {
-        drop_all_sets(((jl_unionall_t*)t)->var->ub, drops, depth + 1);
-        drop_all_sets(((jl_unionall_t*)t)->var->lb, drops, depth + 1);
+        drop_all_sets(((jl_unionall_t*)t)->var->ub, drops, depth + 1, up);
+        drop_all_sets(((jl_unionall_t*)t)->var->lb, drops, depth + 1, up);
         t = ((jl_unionall_t*)t)->body;
     }
     if (jl_is_typevar(t)) {
-        drop_all_sets(((jl_tvar_t*)t)->ub, drops, depth + 1);
-        drop_all_sets(((jl_tvar_t*)t)->lb, drops, depth + 1);
+        drop_all_sets(((jl_tvar_t*)t)->ub, drops, depth + 1, up);
+        drop_all_sets(((jl_tvar_t*)t)->lb, drops, depth + 1, up);
     }
     else if (jl_is_uniontype(t)) {
-        drop_all_sets(((jl_uniontype_t*)t)->a, drops, depth + 1);
-        drop_all_sets(((jl_uniontype_t*)t)->b, drops, depth + 1);
+        drop_all_sets(((jl_uniontype_t*)t)->a, drops, depth + 1, up);
+        drop_all_sets(((jl_uniontype_t*)t)->b, drops, depth + 1, up);
     }
     else if (jl_is_vararg(t)) {
-        drop_all_sets(jl_unwrap_vararg(t), drops, depth + 1);
+        drop_all_sets(jl_unwrap_vararg(t), drops, depth + 1, up);
     }
     else if (jl_is_datatype(t) && ((jl_datatype_t*)t)->has_open_set) {
         jl_datatype_t *dt = (jl_datatype_t*)t;
@@ -11973,7 +11982,11 @@ static void drop_all_sets(jl_value_t *t, jl_array_t *drops, int depth)
             return;
         }
         for (size_t i = 0; i < jl_nparams(dt); i++)
-            drop_all_sets(jl_tparam(dt, i), drops, depth + 1);
+            drop_all_sets(jl_tparam(dt, i), drops, depth + 1, up);
+        jl_climb_t here = {dt->name, up};
+        for (jl_datatype_t *d = dt; (d = jl_super_naming_set(d, up)) != NULL; here.name = d->name)
+            for (size_t i = 0; i < jl_nparams(d); i++)
+                drop_all_sets(jl_tparam(d, i), drops, depth + 1, &here);
     }
 }
 
@@ -12162,8 +12175,8 @@ static int drop_position(jl_value_t *q, jl_value_t *m, jl_array_t *drops, int de
     return DROP_FINAL;
 every:
     // no one pair says what a membership would change
-    drop_all_sets(q, drops, 0);
-    drop_all_sets(m, drops, 0);
+    drop_all_sets(q, drops, 0, NULL);
+    drop_all_sets(m, drops, 0, NULL);
     return DROP_EVERY;
 }
 
@@ -12290,8 +12303,8 @@ static int grow_position(jl_value_t *q, jl_value_t *m, jl_array_t *drops, int de
     if (r == DROP_FINAL && (ties_parts(q) || ties_parts(m)))
         r = DROP_EVERY;
     if (r == DROP_EVERY) {
-        drop_all_sets(q, drops, 0);
-        drop_all_sets(m, drops, 0);
+        drop_all_sets(q, drops, 0, NULL);
+        drop_all_sets(m, drops, 0, NULL);
     }
 done:
     JL_GC_POP();
@@ -12330,8 +12343,8 @@ static void drop_signature(jl_value_t *q, jl_value_t *m, jl_array_t *drops)
         jl_array_del_end(drops, jl_array_nrows(drops) - at);
         int k = drop_tuple(q, m, drops, 0);
         if (k == DROP_FINAL || (k == DROP_WALKED && r >= DROP_PAIRS)) {
-            drop_all_sets(q, drops, 0);
-            drop_all_sets(m, drops, 0);
+            drop_all_sets(q, drops, 0, NULL);
+            drop_all_sets(m, drops, 0, NULL);
         }
     }
     JL_GC_POP();
@@ -12414,13 +12427,13 @@ static void drop_members_in_force(jl_value_t *tn, jl_value_t *member, jl_value_t
         jl_value_t *msig = match->method->sig, *mu = jl_unwrap_unionall(msig);
         p = jl_nparams(mu) == 3 ? jl_tparam(mu, 2) : NULL;
         if (p == NULL || !jl_is_type_type(p)) {
-            drop_all_sets(o, drops, 0);
+            drop_all_sets(o, drops, 0, NULL);
             continue;
         }
         p = jl_rewrap_unionall(jl_tparam0(p), msig);
         // (one that meets `o` is a member at another instance of the set, or meets it in part)
         if (grow_position(o, p, drops, 1) == DROP_FINAL && jl_has_empty_intersection(o, p) && could_meet(o, p))
-            drop_all_sets(o, drops, 0);
+            drop_all_sets(o, drops, 0, NULL);
     }
     JL_GC_POP();
 }

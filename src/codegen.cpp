@@ -3096,7 +3096,9 @@ static jl_value_t *static_apply_type(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> arg
     assert(v[0] == BUILTIN(apply_type));
     size_t last_age = jl_current_task->world_age;
     // call apply_type, but ignore errors. we know that will work in world 1.
+    // (its bounds ask the declared types, whatever world the caller's question is in: nothing records a membership here)
     jl_current_task->world_age = 1;
+    size_t last_query = jl_set_membership_query_world(1);
     jl_value_t *result;
     JL_TRY {
         result = jl_apply(v.data(), nargs);
@@ -3104,6 +3106,7 @@ static jl_value_t *static_apply_type(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> arg
     JL_CATCH {
         result = NULL;
     }
+    jl_set_membership_query_world(last_query);
     jl_current_task->world_age = last_age;
     return result;
 }

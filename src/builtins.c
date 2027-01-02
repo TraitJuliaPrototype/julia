@@ -2477,6 +2477,7 @@ static void jl_set_datatype_super(jl_datatype_t *tt, jl_value_t *super)
          jl_errorf("invalid subtyping in definition of %s: %s.", jl_symbol_name(tt->name->name), error);
     tt->super = (jl_datatype_t*)super;
     jl_gc_wb(tt, tt->super);
+    jl_add_super_sets(tt);
 }
 
 JL_CALLABLE(jl_f__setsuper)
